@@ -1,0 +1,16 @@
+# Binaries
+/bin/
+*.exe
+agent-mcp
+agent-mcp-worker
+
+# Test / build artifacts
+*.out
+*.test
+/tmp/
+
+# OS
+.DS_Store
+
+# Local pipeline state (in case anyone points AGENT_STATE_DIR here)
+/.agent-pipeline/
