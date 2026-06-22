@@ -36,6 +36,7 @@ type SlackInteraction struct {
 type SlackIntakeAdapter struct {
 	Store        *IntakeDiskStore
 	Identity     *SlackIdentityMapper
+	ScopedTicket *ScopedTicketService
 	Handoff      *HandoffService
 	HandoffInput HandoffInput
 	Now          func() time.Time
@@ -84,6 +85,10 @@ func (a SlackIntakeAdapter) HandleInteraction(rawBody []byte) (IntakeCommandResu
 		}
 		return result.Command, nil
 	}
+	if interaction.Command == IntakeCommandApproveScope && a.ScopedTicket != nil {
+		updateIntakeSlackRef(state, interaction)
+		return a.ScopedTicket.ApproveTicket(context.Background(), state, actor, interaction.ActionID, interaction.Text)
+	}
 	result, err := HandleIntakeCommand(state, IntakeCommandInput{
 		ActionID: interaction.ActionID,
 		Command:  interaction.Command,
@@ -107,6 +112,25 @@ func (a SlackIntakeAdapter) HandleInteraction(rawBody []byte) (IntakeCommandResu
 		return IntakeCommandResult{}, err
 	}
 	return result, nil
+}
+
+func updateIntakeSlackRef(state *IntakeState, interaction SlackInteraction) {
+	if state == nil {
+		return
+	}
+	if interaction.TeamID != "" {
+		state.Slack.TeamID = interaction.TeamID
+	}
+	if interaction.ChannelID != "" {
+		state.Slack.ChannelID = interaction.ChannelID
+	}
+	if interaction.MessageTS != "" {
+		state.Slack.ParentTS = interaction.MessageTS
+	}
+	if thread := firstNonEmptyIntake(interaction.ThreadTS, interaction.MessageTS); thread != "" {
+		state.Slack.ThreadTS = thread
+	}
+	state.Slack.LastActionID = interaction.ActionID
 }
 
 func ParseSlackInteraction(rawBody []byte) (SlackInteraction, error) {

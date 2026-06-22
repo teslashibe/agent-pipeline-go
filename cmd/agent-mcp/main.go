@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -165,7 +163,7 @@ func handlePipelineRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallT
 	if err := disk.WriteConfig(cfg.PipelineID, cfg); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	if err := startWorker(cfg.PipelineID, false); err != nil {
+	if err := pipeline.StartWorker(ctx, cfg.PipelineID, false, pipeline.WorkerStarterConfig{}); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	return jsonResult(map[string]any{
@@ -206,7 +204,7 @@ func handlePipelineResume(ctx context.Context, req mcp.CallToolRequest) (*mcp.Ca
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	if err := startWorker(id, true); err != nil {
+	if err := pipeline.StartWorker(ctx, id, true, pipeline.WorkerStarterConfig{}); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	return jsonResult(map[string]any{"pipeline_id": id, "status": "running"})
@@ -241,7 +239,7 @@ func handlePipelineCommand(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	if result.Resume {
-		if err := startWorker(id, true); err != nil {
+		if err := pipeline.StartWorker(ctx, id, true, pipeline.WorkerStarterConfig{}); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 	}
@@ -303,7 +301,7 @@ func handleHandoffRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 			if err := disk.WriteConfig(cfg.PipelineID, cfg); err != nil {
 				return "", err
 			}
-			if err := startWorker(cfg.PipelineID, false); err != nil {
+			if err := pipeline.StartWorker(ctx, cfg.PipelineID, false, pipeline.WorkerStarterConfig{}); err != nil {
 				return "", err
 			}
 			return cfg.PipelineID, nil
@@ -371,37 +369,6 @@ func pipelineConfigFromRequest(req mcp.CallToolRequest) pipeline.PipelineConfig 
 
 func providerArg(req mcp.CallToolRequest) pipeline.Provider {
 	return pipeline.Provider(firstNonEmpty(req.GetString("provider", ""), os.Getenv("AGENT_DEFAULT_PROVIDER"), "claude"))
-}
-
-func startWorker(pipelineID string, resume bool) error {
-	bin, err := workerBin()
-	if err != nil {
-		return err
-	}
-	args := []string{"-pipeline", pipelineID}
-	if resume {
-		args = append(args, "-resume")
-	}
-	cmd := exec.Command(bin, args...)
-	configureDetachedWorker(cmd)
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start worker: %w", err)
-	}
-	return cmd.Process.Release()
-}
-
-func workerBin() (string, error) {
-	if v := strings.TrimSpace(os.Getenv("AGENT_WORKER_BIN")); v != "" {
-		return v, nil
-	}
-	if path, err := exec.LookPath("agent-mcp-worker"); err == nil {
-		return path, nil
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(filepath.Dir(exe), "agent-mcp-worker"), nil
 }
 
 func jsonResult(v any) (*mcp.CallToolResult, error) {
