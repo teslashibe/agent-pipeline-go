@@ -100,6 +100,19 @@ Dashboard:
 | `AGENT_DASHBOARD_STATE_DIRS` | Optional comma-separated state roots. |
 | `AGENT_DASHBOARD_STATE_GLOBS` | Optional comma-separated state root glob patterns. |
 
+Runtime monitor:
+
+| Variable | Purpose |
+|---|---|
+| `AGENT_RUNTIME_MONITOR_KUBE_CONTEXT` | Optional kube context for `agent_runtime_monitor_run`; omitted in-cluster when the default context is sufficient. |
+| `AGENT_RUNTIME_MONITOR_NAMESPACE` | Namespace to inspect; defaults to `default`. |
+| `AGENT_RUNTIME_MONITOR_APP_SELECTORS` | Comma-separated label selectors, such as `app=agent-pipeline`. |
+| `AGENT_RUNTIME_MONITOR_HEALTH_ENDPOINTS` | Comma-separated HTTP(S) health endpoints to probe. |
+| `AGENT_RUNTIME_MONITOR_INCLUDE_FLUX` | Set `true` to collect Flux CLI or Flux CRD status evidence. |
+| `AGENT_RUNTIME_MONITOR_OPTIONAL` | Set `true` only when missing kube access should warn instead of blocking. |
+| `AGENT_RUNTIME_MONITOR_TAIL_LINES` | Recent log line count; defaults to `120`. |
+| `AGENT_RUNTIME_MONITOR_SINCE` | Recent log window; defaults to `15m`. |
+
 ## Secrets And Volumes
 
 Required secrets depend on the selected command:
@@ -117,6 +130,11 @@ Required secrets depend on the selected command:
 Mount the repository checkout at `AGENT_REPO_DIR`. For production workers, mount
 state and worktrees as persistent volumes so resume and cancel operations can
 survive a pod restart.
+
+`agent_runtime_monitor_run` requires `kubectl` on `PATH` and, when Flux evidence
+is desired, either the `flux` CLI or Flux toolkit CRDs readable through
+`kubectl`. The runtime monitor identity should be read-only; see
+[`docs/runtime-monitor.md`](./runtime-monitor.md) for RBAC and command details.
 
 ## Headless Codex CLI Auth
 

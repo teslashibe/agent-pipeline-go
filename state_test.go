@@ -93,6 +93,7 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 				Summary: "go test ./... passed", CommandsRun: []QARuntimeCommand{{Command: "go test ./...", Status: QARuntimeReportPassed}},
 				Steps:                 []QARuntimeStep{{Name: "backend.run", Status: QARuntimeReportPassed, Summary: "commands passed"}},
 				Assertions:            []QARuntimeAssertion{{Name: "commands pass", Expected: "passed", Actual: "passed", Status: QARuntimeReportPassed}},
+				Findings:              []QARuntimeFinding{{Severity: "warning", Title: "runtime event warning", Resource: "pod/agent", Command: "kubectl get events -o json"}},
 				Evidence:              []QARuntimeEvidence{{Kind: "command", Summary: "all packages passed"}},
 				Artifacts:             []QARuntimeArtifact{{Name: "test-log", Kind: "log", Path: "artifacts/go-test.log"}},
 				RecommendedNextAction: "proceed",
@@ -127,7 +128,7 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 	if roundTrip.Release == nil || roundTrip.Release.Tag != "v1.2.4" || roundTrip.Release.Deployment == nil || roundTrip.Release.Deployment.ID != "deploy-42" || len(roundTrip.Release.AuditEvents) != 1 {
 		t.Fatalf("release round trip = %#v", roundTrip.Release)
 	}
-	if roundTrip.QARuntime == nil || len(roundTrip.QARuntime.Reports) != 1 || roundTrip.QARuntime.Reports[0].Lane != QARuntimeLaneBackendTest || roundTrip.QARuntime.Reports[0].CommandsRun[0].Command != "go test ./..." || roundTrip.QARuntime.Reports[0].Steps[0].Name != "backend.run" || roundTrip.QARuntime.Reports[0].Assertions[0].Name != "commands pass" {
+	if roundTrip.QARuntime == nil || len(roundTrip.QARuntime.Reports) != 1 || roundTrip.QARuntime.Reports[0].Lane != QARuntimeLaneBackendTest || roundTrip.QARuntime.Reports[0].CommandsRun[0].Command != "go test ./..." || roundTrip.QARuntime.Reports[0].Steps[0].Name != "backend.run" || roundTrip.QARuntime.Reports[0].Assertions[0].Name != "commands pass" || roundTrip.QARuntime.Reports[0].Findings[0].Resource != "pod/agent" || roundTrip.QARuntime.Reports[0].Findings[0].Command != "kubectl get events -o json" {
 		t.Fatalf("QA/runtime round trip = %#v", roundTrip.QARuntime)
 	}
 	if states := d.ListStates(); len(states) != 1 {

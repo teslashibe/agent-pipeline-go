@@ -48,6 +48,7 @@ This repo now contains the generic pipeline library plus the `agent-mcp`,
 | `agent_backend_test_run` | Run the backend QA/runtime lane and optionally persist the report on a pipeline state. |
 | `agent_live_harness_run` | Run the live harness QA/runtime lane in fixture, sandbox, or live mode and optionally persist the report on a pipeline state. |
 | `agent_ui_review_run` | Run the UI review QA/runtime lane for dashboard and Slack-facing surfaces and optionally persist the report on a pipeline state. |
+| `agent_runtime_monitor_run` | Run the runtime monitor QA/runtime lane with read-only kubectl and optional Flux evidence. |
 | `agent_auth_status` | Check provider auth status. |
 | `agent_auth_login` | Run provider login where supported. |
 | `agent_auth_logout` | Run provider logout where supported. |
@@ -167,6 +168,43 @@ viewport, dashboard-state, Slack payload, and artifact evidence. Custom Slack
 payloads can be supplied as JSON through `slack_payloads` or
 `AGENT_UI_REVIEW_SLACK_PAYLOADS`; live Slack browser automation is intentionally
 out of scope.
+
+## Runtime monitor QA/runtime lane
+
+`agent_runtime_monitor_run` records Kubernetes deployment health evidence with
+read-only `kubectl` commands and optional Flux status checks. The lane captures
+pods, deployments/rollouts, services, ingresses, PVCs, events, recent logs, and
+configured health endpoints. Missing kube context or RBAC fails closed by
+default; set `optional=true` only when runtime access is intentionally absent.
+
+Local report only:
+
+```json
+{
+  "kube_context":"k8s-control",
+  "namespace":"agent-pipeline",
+  "app_selectors":"app=agent-pipeline",
+  "health_endpoints":"https://agent.example.com/healthz",
+  "include_flux":true
+}
+```
+
+Persist a runtime monitor report into a pipeline state and make it required for
+release readiness:
+
+```json
+{
+  "pipeline_id":"agent-pipe-codex-65",
+  "kube_context":"k8s-control",
+  "namespace":"agent-pipeline",
+  "app_selectors":"app=agent-pipeline",
+  "qa_required_lanes":"runtime_monitor"
+}
+```
+
+Findings include severity, resource, command, evidence, and recommended action.
+See [`docs/runtime-monitor.md`](./docs/runtime-monitor.md) for the RBAC contract,
+safe command allowlist, Flux behavior, and k8s-control usage.
 
 ## Local dashboard
 

@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -122,6 +123,23 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("qa_optional_lanes"),
 		mcp.WithString("actor"),
 	), handleUIReviewRun)
+
+	s.AddTool(mcp.NewTool("agent_runtime_monitor_run",
+		mcp.WithDescription("Run the runtime monitor QA/runtime lane with read-only kubectl and optional Flux evidence, and optionally persist its report on a pipeline state."),
+		mcp.WithString("pipeline_id"),
+		mcp.WithString("kube_context"),
+		mcp.WithString("namespace"),
+		mcp.WithString("app_selectors"),
+		mcp.WithString("health_endpoints"),
+		mcp.WithBoolean("include_flux"),
+		mcp.WithBoolean("optional"),
+		mcp.WithInteger("tail_lines"),
+		mcp.WithString("since"),
+		mcp.WithInteger("timeout_seconds"),
+		mcp.WithString("qa_required_lanes"),
+		mcp.WithString("qa_optional_lanes"),
+		mcp.WithString("actor"),
+	), handleRuntimeMonitorRun)
 
 	s.AddTool(mcp.NewTool("agent_release_start",
 		mcp.WithDescription("Start or resume release-agent tag and deployment handoff for a merged PR commit."),
@@ -456,6 +474,43 @@ func handleUIReviewRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallT
 	})
 }
 
+func handleRuntimeMonitorRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	timeout := time.Duration(req.GetInt("timeout_seconds", 0)) * time.Second
+	report, err := pipeline.RunRuntimeMonitorLane(ctx, pipeline.RuntimeMonitorConfig{
+		KubeContext:     firstNonEmpty(req.GetString("kube_context", ""), os.Getenv("AGENT_RUNTIME_MONITOR_KUBE_CONTEXT")),
+		Namespace:       firstNonEmpty(req.GetString("namespace", ""), os.Getenv("AGENT_RUNTIME_MONITOR_NAMESPACE")),
+		AppSelectors:    splitCSVArg(firstNonEmpty(req.GetString("app_selectors", ""), os.Getenv("AGENT_RUNTIME_MONITOR_APP_SELECTORS"))),
+		HealthEndpoints: splitCSVArg(firstNonEmpty(req.GetString("health_endpoints", ""), os.Getenv("AGENT_RUNTIME_MONITOR_HEALTH_ENDPOINTS"))),
+		IncludeFlux:     req.GetBool("include_flux", strings.EqualFold(os.Getenv("AGENT_RUNTIME_MONITOR_INCLUDE_FLUX"), "true")),
+		Optional:        req.GetBool("optional", strings.EqualFold(os.Getenv("AGENT_RUNTIME_MONITOR_OPTIONAL"), "true")),
+		TailLines:       req.GetInt("tail_lines", envInt("AGENT_RUNTIME_MONITOR_TAIL_LINES")),
+		Since:           firstNonEmpty(req.GetString("since", ""), os.Getenv("AGENT_RUNTIME_MONITOR_SINCE")),
+		Timeout:         timeout,
+		Actor:           firstNonEmpty(req.GetString("actor", ""), "mcp"),
+		Now:             time.Now(),
+	})
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	pipelineID := req.GetString("pipeline_id", "")
+	if strings.TrimSpace(pipelineID) == "" {
+		return jsonResult(report)
+	}
+	policy := pipeline.QARuntimeGatePolicy{
+		RequiredLanes: splitCSVArg(req.GetString("qa_required_lanes", "")),
+		OptionalLanes: splitCSVArg(req.GetString("qa_optional_lanes", "")),
+	}
+	st, err := pipeline.NewDiskStore().AppendQARuntimeReport(pipelineID, report, policy, time.Now())
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return jsonResult(map[string]any{
+		"pipeline_id": pipelineID,
+		"report":      report,
+		"summary":     st.QARuntime.Summary,
+	})
+}
+
 func handleReleaseStart(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	workspaceID, err := req.RequireString("workspace")
 	if err != nil {
@@ -699,6 +754,18 @@ func splitCSVArg(s string) []string {
 		}
 	}
 	return out
+}
+
+func envInt(name string) int {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 func statesFromDashboardSnapshot(snap *pipeline.DashboardSnapshot) []*pipeline.PipelineState {

@@ -77,6 +77,8 @@ type QARuntimeFinding struct {
 	Surface           string `json:"surface,omitempty"`
 	Viewport          string `json:"viewport,omitempty"`
 	Component         string `json:"component,omitempty"`
+	Resource          string `json:"resource,omitempty"`
+	Command           string `json:"command,omitempty"`
 	File              string `json:"file,omitempty"`
 	Evidence          string `json:"evidence,omitempty"`
 	RecommendedAction string `json:"recommended_action,omitempty"`
