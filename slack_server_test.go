@@ -147,11 +147,11 @@ func TestSlackHTTPServerRunHandoffStartsPipelines(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("response = %d %s", rec.Code, rec.Body.String())
 	}
-	if len(starter.configs) != 2 {
+	if len(starter.configs) != 1 || starter.configs[0].Repo != "teslashibe/shared-packages" {
 		t.Fatalf("starter configs = %#v", starter.configs)
 	}
 	got, ok := store.ReadState(state.ID)
-	if !ok || got.Status != IntakeStatusHandedOff || len(got.Handoffs) != 2 {
+	if !ok || got.Status != IntakeStatusHandedOff || len(got.Handoffs) != 3 || got.Orchestration == nil {
 		t.Fatalf("state = %#v ok=%v", got, ok)
 	}
 }
