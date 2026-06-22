@@ -109,6 +109,20 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("actor"),
 	), handleLiveHarnessRun)
 
+	s.AddTool(mcp.NewTool("agent_ui_review_run",
+		mcp.WithDescription("Run the UI review QA/runtime lane for dashboard and Slack-facing surfaces and optionally persist its report on a pipeline state."),
+		mcp.WithString("pipeline_id"),
+		mcp.WithString("target_url"),
+		mcp.WithString("routes"),
+		mcp.WithString("viewports"),
+		mcp.WithString("expected_states"),
+		mcp.WithString("artifact_dir"),
+		mcp.WithString("slack_payloads"),
+		mcp.WithString("qa_required_lanes"),
+		mcp.WithString("qa_optional_lanes"),
+		mcp.WithString("actor"),
+	), handleUIReviewRun)
+
 	s.AddTool(mcp.NewTool("agent_release_start",
 		mcp.WithDescription("Start or resume release-agent tag and deployment handoff for a merged PR commit."),
 		mcp.WithString("workspace", mcp.Required()),
@@ -383,6 +397,40 @@ func handleLiveHarnessRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.Ca
 		TargetStateDir: firstNonEmpty(req.GetString("target_state_dir", ""), os.Getenv("AGENT_LIVE_HARNESS_STATE_DIR")),
 		RepoDir:        firstNonEmpty(req.GetString("repo_dir", ""), os.Getenv("AGENT_REPO_DIR"), "."),
 		Commands:       splitCSVArg(firstNonEmpty(req.GetString("commands", ""), os.Getenv("AGENT_LIVE_HARNESS_COMMANDS"))),
+		Actor:          firstNonEmpty(req.GetString("actor", ""), "mcp"),
+		Now:            time.Now(),
+	})
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	pipelineID := req.GetString("pipeline_id", "")
+	if strings.TrimSpace(pipelineID) == "" {
+		return jsonResult(report)
+	}
+	policy := pipeline.QARuntimeGatePolicy{
+		RequiredLanes: splitCSVArg(req.GetString("qa_required_lanes", "")),
+		OptionalLanes: splitCSVArg(req.GetString("qa_optional_lanes", "")),
+	}
+	st, err := pipeline.NewDiskStore().AppendQARuntimeReport(pipelineID, report, policy, time.Now())
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return jsonResult(map[string]any{
+		"pipeline_id": pipelineID,
+		"report":      report,
+		"summary":     st.QARuntime.Summary,
+	})
+}
+
+func handleUIReviewRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	viewports := pipeline.ParseUIReviewViewports(firstNonEmpty(req.GetString("viewports", ""), os.Getenv("AGENT_UI_REVIEW_VIEWPORTS")))
+	report, err := pipeline.RunUIReviewLane(ctx, pipeline.UIReviewConfig{
+		TargetURL:      firstNonEmpty(req.GetString("target_url", ""), os.Getenv("AGENT_UI_REVIEW_TARGET_URL")),
+		Routes:         splitCSVArg(firstNonEmpty(req.GetString("routes", ""), os.Getenv("AGENT_UI_REVIEW_ROUTES"))),
+		Viewports:      viewports,
+		ExpectedStates: splitCSVArg(firstNonEmpty(req.GetString("expected_states", ""), os.Getenv("AGENT_UI_REVIEW_EXPECTED_STATES"))),
+		ArtifactDir:    firstNonEmpty(req.GetString("artifact_dir", ""), os.Getenv("AGENT_UI_REVIEW_ARTIFACT_DIR")),
+		SlackPayloads:  pipeline.ParseUIReviewSlackPayloads(firstNonEmpty(req.GetString("slack_payloads", ""), os.Getenv("AGENT_UI_REVIEW_SLACK_PAYLOADS"))),
 		Actor:          firstNonEmpty(req.GetString("actor", ""), "mcp"),
 		Now:            time.Now(),
 	})

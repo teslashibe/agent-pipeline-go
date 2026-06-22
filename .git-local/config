@@ -1,0 +1,117 @@
+[core]
+	repositoryformatversion = 0
+	filemode = true
+	bare = false
+	logallrefupdates = true
+	ignorecase = true
+	precomposeunicode = true
+[remote "origin"]
+	url = https://github.com/teslashibe/agent-pipeline-go.git
+	fetch = +refs/heads/*:refs/remotes/origin/*
+[branch "main"]
+	remote = origin
+	merge = refs/heads/main
+[branch "feat/multi-provider-pipeline"]
+	vscode-merge-base = origin/main
+	remote = origin
+	merge = refs/heads/feat/multi-provider-pipeline
+[branch "agent-codex-6-1782095723"]
+	remote = origin
+	merge = refs/heads/agent-codex-6-1782095723
+[branch "agent-codex-9-1782096457"]
+	remote = origin
+	merge = refs/heads/agent-codex-9-1782096457
+[branch "agent-codex-7-1782096994"]
+	remote = origin
+	merge = refs/heads/agent-codex-7-1782096994
+[branch "agent-codex-12-1782097586"]
+	remote = origin
+	merge = refs/heads/agent-codex-12-1782097586
+	vscode-merge-base = origin/feat/multi-provider-pipeline
+[branch "agent-codex-15-1782098204"]
+	remote = origin
+	merge = refs/heads/agent-codex-15-1782098204
+	vscode-merge-base = origin/feat/multi-provider-pipeline
+[branch "agent-codex-17-1782098770"]
+	remote = origin
+	merge = refs/heads/agent-codex-17-1782098770
+	vscode-merge-base = origin/feat/multi-provider-pipeline
+[branch "agent-codex-19-1782099355"]
+	remote = origin
+	merge = refs/heads/agent-codex-19-1782099355
+	vscode-merge-base = origin/feat/multi-provider-pipeline
+[branch "agent-codex-30-1782100547"]
+	remote = origin
+	merge = refs/heads/agent-codex-30-1782100547
+[branch "agent-codex-31-1782101177"]
+	remote = origin
+	merge = refs/heads/agent-codex-31-1782101177
+[branch "agent-codex-34-1782102131"]
+	remote = origin
+	merge = refs/heads/agent-codex-34-1782102131
+[branch "agent-codex-20-1782102899"]
+	remote = origin
+	merge = refs/heads/agent-codex-20-1782102899
+	vscode-merge-base = origin/feat/multi-provider-pipeline
+[branch "agent-codex-21-1782103792"]
+	remote = origin
+	merge = refs/heads/agent-codex-21-1782103792
+	vscode-merge-base = origin/feat/multi-provider-pipeline
+[branch "agent-codex-22-1782104464"]
+	remote = origin
+	merge = refs/heads/agent-codex-22-1782104464
+	vscode-merge-base = origin/feat/multi-provider-pipeline
+[branch "agent-codex-23-1782105195"]
+	remote = origin
+	merge = refs/heads/agent-codex-23-1782105195
+	vscode-merge-base = origin/feat/multi-provider-pipeline
+[branch "agent-codex-26-1782105588"]
+	remote = origin
+	merge = refs/heads/agent-codex-26-1782105588
+[branch "agent-codex-24-1782106765"]
+	remote = origin
+	merge = refs/heads/agent-codex-24-1782106765
+	vscode-merge-base = origin/feat/multi-provider-pipeline
+[branch "agent-codex-41-1782106765"]
+	remote = origin
+	merge = refs/heads/agent-codex-41-1782106765
+[branch "agent-codex-47-1782107761"]
+	remote = origin
+	merge = refs/heads/agent-codex-47-1782107761
+[branch "agent-codex-44-1782107761"]
+	remote = origin
+	merge = refs/heads/agent-codex-44-1782107761
+[branch "agent-codex-50-1782109079"]
+	remote = origin
+	merge = refs/heads/agent-codex-50-1782109079
+[branch "agent-codex-51-1782109191"]
+	remote = origin
+	merge = refs/heads/agent-codex-51-1782109191
+[branch "agent-codex-25-1782109191"]
+	remote = origin
+	merge = refs/heads/agent-codex-25-1782109191
+	vscode-merge-base = origin/feat/multi-provider-pipeline
+[branch "agent-codex-9-1782142738"]
+	remote = origin
+	merge = refs/heads/agent-codex-9-1782142738
+[branch "agent-codex-37-1782142738"]
+	remote = origin
+	merge = refs/heads/agent-codex-37-1782142738
+[branch "agent-codex-28-1782142738"]
+	remote = origin
+	merge = refs/heads/agent-codex-28-1782142738
+[branch "agent-codex-27-1782143738"]
+	remote = origin
+	merge = refs/heads/agent-codex-27-1782143738
+[branch "agent-codex-59-1782145339"]
+	remote = origin
+	merge = refs/heads/agent-codex-59-1782145339
+[branch "feat/qa-runtime-agent-team"]
+	remote = origin
+	merge = refs/heads/feat/qa-runtime-agent-team
+[branch "agent-codex-64-1782152869"]
+	remote = origin
+	merge = refs/heads/agent-codex-64-1782152869
+[branch "agent-codex-63-1782153776"]
+	remote = origin
+	merge = refs/heads/agent-codex-63-1782153776

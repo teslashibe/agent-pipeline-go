@@ -68,11 +68,36 @@ func TestEvaluateQARuntimeGatePassesRequiredLiveHarness(t *testing.T) {
 	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
 	summary := EvaluateQARuntimeGate(&QARuntimeState{Reports: []QARuntimeReport{{
 		ID: "harness-1", Lane: QARuntimeLaneLiveHarness, Status: QARuntimeReportPassed, Summary: "live harness passed",
-		Steps:      []QARuntimeStep{{Name: "intake.open", Status: QARuntimeReportPassed}},
-		Assertions: []QARuntimeAssertion{{Name: "release handoff reaches done", Expected: "completed", Actual: "completed", Status: QARuntimeReportPassed}},
+		Steps:       []QARuntimeStep{{Name: "intake.open", Status: QARuntimeReportPassed}},
+		Assertions:  []QARuntimeAssertion{{Name: "release handoff reaches done", Expected: "completed", Actual: "completed", Status: QARuntimeReportPassed}},
 		CompletedAt: now,
 	}}}, QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneLiveHarness}}, now)
 	if !summary.Eligible || summary.Status != QARuntimeGatePassed || len(summary.Required) != 1 || summary.Required[0].Lane != QARuntimeLaneLiveHarness {
 		t.Fatalf("summary = %#v, want required live harness passed", summary)
+	}
+}
+
+func TestEvaluateQARuntimeGateBlocksRequiredUIReviewFinding(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	summary := EvaluateQARuntimeGate(&QARuntimeState{Reports: []QARuntimeReport{{
+		ID: "ui-1", Lane: QARuntimeLaneUIReview, RoleName: "UI review", Status: QARuntimeReportFailed,
+		Summary: "mobile dashboard overlap",
+		Findings: []QARuntimeFinding{{
+			Severity:          "critical",
+			Title:             "Dashboard primary action overlaps status badge",
+			Surface:           "dashboard",
+			Viewport:          "mobile:390x844",
+			Evidence:          "artifacts/mobile-dashboard.png",
+			RecommendedAction: "fix responsive table wrapping",
+			Blocking:          true,
+		}},
+		CompletedAt: now,
+	}}}, QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneUIReview}}, now)
+	if summary.Eligible || summary.Status != QARuntimeGateBlocked {
+		t.Fatalf("summary = %#v, want blocked", summary)
+	}
+	if len(summary.Required) != 1 || !summary.Required[0].Blocking || !strings.Contains(summary.Required[0].Reason, "mobile dashboard overlap") {
+		t.Fatalf("required lane = %#v", summary.Required)
 	}
 }
