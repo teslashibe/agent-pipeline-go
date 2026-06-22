@@ -102,6 +102,28 @@ mount the same persisted state directory as the MCP/worker runtime, use
 read-only GitHub credentials, and continue to expose read-only endpoints only.
 See [`docs/dashboard.md`](./docs/dashboard.md) for details.
 
+## Production container
+
+The production image is built from [`Dockerfile`](./Dockerfile) and published to
+GHCR by [`container.yml`](./.github/workflows/container.yml):
+
+```text
+ghcr.io/teslashibe/agent-pipeline-go
+```
+
+The image includes `agent-slack-server`, `agent-mcp`, `agent-mcp-worker`,
+`agent-dashboard`, `git`, `gh`, Node.js, and the Codex CLI. It runs as non-root
+UID/GID `10001:10001` and creates writable runtime paths under
+`/var/lib/agent-pipeline` plus provider auth/cache paths under `/home/agent`.
+
+Pull requests build and smoke-test the image without publishing. Pushes to
+`main` publish `main` and `sha-<git-sha>` tags. Semver tags such as `v1.2.3`
+publish `1.2.3`, `1.2`, and `sha-<git-sha>`.
+
+See [`docs/container.md`](./docs/container.md) for the k8s-control contract,
+required env vars, secrets, volume mounts, writable paths, provider CLI contract,
+and release tag policy.
+
 ## Workspace Registry
 
 Workspace routing is declared in [`agent-workspaces.yaml`](./agent-workspaces.yaml).
@@ -180,7 +202,8 @@ user IDs, GitHub logins, and neutral role identifiers persisted in state.
 - `git` and `gh` (authenticated) on PATH.
 - Whichever provider CLIs you intend to use, each logged in:
   `claude`, `codex`, `gemini`, `opencode`.
-- Go 1.25.x to build.
+- Go 1.25.x to build from source. The production container includes built
+  binaries and does not require Go at runtime.
 
 ## Environment
 

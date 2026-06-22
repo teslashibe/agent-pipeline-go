@@ -98,8 +98,8 @@ single-root behavior and reads `AGENT_STATE_DIR`.
 
 ## Later deployment
 
-The current command is a local dashboard, not an internet-facing service. A
-future deployment should:
+The current command is packaged in the production container, but it remains a
+local dashboard, not an internet-facing service. A deployment should:
 
 - keep the dashboard behind authenticated internal access;
 - use a read-only GitHub token or GitHub App permissions for issue and PR reads;
@@ -107,6 +107,9 @@ future deployment should:
   by workers;
 - preserve read-only HTTP endpoints only;
 - expose `/healthz` for readiness/liveness;
+- run `agent-dashboard -smoke -skip-github` for offline image smoke checks;
+- bind through a localhost sidecar or proxy if Kubernetes needs service exposure,
+  because the binary rejects non-local listen addresses;
 - add structured logs and metrics for failed reads and stale pipeline state;
 - keep Slack callbacks, approval actions, merge operations, and worker job
   creation in separate authenticated services.
