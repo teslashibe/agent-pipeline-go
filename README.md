@@ -102,6 +102,8 @@ each entry describes the product workspace without hardcoded app logic:
   scoped-ticket repo impact.
 - `default_agent_role` and `roles` map neutral roles such as `scoping_agent`,
   `approver`, and `pipeline_runner` to configured actors or agent providers.
+- `ticket.mode` controls whether final scope rewrites the source issue
+  (`update_source`) or creates a linked implementation issue (`child_issue`).
 - `pipeline` sets declarative defaults such as `provider`, `base_branch`, and
   `max_review_iterations`.
 
