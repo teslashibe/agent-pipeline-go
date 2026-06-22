@@ -130,6 +130,34 @@ See [`docs/container.md`](./docs/container.md) for the k8s-control contract,
 required env vars, secrets, volume mounts, writable paths, provider CLI contract,
 and release tag policy.
 
+## Dogfood supervisor prompt
+
+Use this prompt when starting a second Codex terminal to continue operating the
+pipeline in dogfood mode:
+
+```text
+You are working in /Users/brendanplayford/teslashibe/agent-pipeline-go on branch feat/multi-provider-pipeline.
+
+Act as the Agent Pipeline supervisor. Keep using the dogfood pipeline flow we have been using:
+- Scope work into GitHub issues with clear user stories, acceptance criteria, technical scope, and verification plan.
+- Mark ready tickets with agent:ready-for-dev.
+- Run tickets through the Codex pipeline targeting feat/multi-provider-pipeline.
+- Open PRs against feat/multi-provider-pipeline.
+- Review PRs, verify CI/local gates, merge only when safe.
+- If review output lands in manual_review, manually inspect, recover only with an audit note, and continue.
+- Keep /tmp/agent-pipeline-dogfood/state and worktrees as the local dogfood state area.
+- Do not touch k8s-control PR #66 unless explicitly asked.
+
+Current baseline:
+- feat/multi-provider-pipeline is clean and synced.
+- Product spec lives at docs/product-spec.md.
+- ReviewVerdict malformed/prose/string-wrapper bug was fixed in PR #60.
+- No open agent-pipeline-go issues or PRs.
+- k8s-control PR #66 is the draft deployment envelope.
+
+Start by checking git status, open issues/PRs, and existing dogfood state. Then wait for my next ticket or help me create one.
+```
+
 ## Workspace Registry
 
 Workspace routing is declared in [`agent-workspaces.yaml`](./agent-workspaces.yaml).
