@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +81,12 @@ func TestScopedTicketServiceFinalizeUpdatesSourceIssue(t *testing.T) {
 	}
 	if !gh.hasLabel("teslashibe/verum", 123, ScopedTicketLabel) {
 		t.Fatalf("labels = %#v, want scoped ticket label on source issue", gh.labels)
+	}
+	if state.StructuredGraph == nil || len(state.ScopePackets) != 2 {
+		t.Fatalf("structured graph = %#v packets=%#v, want two-node graph", state.StructuredGraph, state.ScopePackets)
+	}
+	if got := state.StructuredGraph.MergeOrder; !reflect.DeepEqual(got, []string{"teslashibe-shared-packages", "teslashibe-verum"}) {
+		t.Fatalf("merge order = %#v", got)
 	}
 	if _, ok := store.ReadState(state.ID); !ok {
 		t.Fatal("state was not persisted")
@@ -161,13 +168,22 @@ func scopedTicketDraftFixture() ScopedTicketDraft {
 			"Update checkout renewal entitlement refresh.",
 			"Add regression coverage for renewed subscriptions.",
 		},
-		RepoImpacts: []RepoImpact{{
-			Repo:       "teslashibe/verum",
-			Role:       "primary",
-			ChangeType: "app",
-			OwnerRole:  IntakeRoleMaintainer,
-			DependsOn:  "teslashibe/shared-packages",
-		}},
+		RepoImpacts: []RepoImpact{
+			{
+				Repo:         "teslashibe/shared-packages",
+				Role:         "dependency",
+				ChangeType:   "shared_package",
+				OwnerRole:    IntakeRoleMaintainer,
+				Verification: "go test ./...",
+			},
+			{
+				Repo:       "teslashibe/verum",
+				Role:       "primary",
+				ChangeType: "app",
+				OwnerRole:  IntakeRoleMaintainer,
+				DependsOn:  "teslashibe/shared-packages",
+			},
+		},
 		ExecutionGraph:   []GraphEdge{{From: "teslashibe/shared-packages", To: "teslashibe/verum"}},
 		OutOfScope:       []string{"Billing provider migration."},
 		VerificationPlan: []string{"go test ./...", "Manual renewal checkout in staging."},
