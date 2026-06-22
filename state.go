@@ -131,6 +131,7 @@ func (d *DiskStore) AppendQARuntimeReport(id string, report QARuntimeReport, pol
 	st.QARuntime.Reports = append(st.QARuntime.Reports, report)
 	summary := EvaluateQARuntimeGate(st.QARuntime, QARuntimeGatePolicy{}, now)
 	st.QARuntime.Summary = &summary
+	st.MergeEligibility = EvaluatePipelineMergeEligibility(st, now)
 	if err := d.WriteState(st, 0); err != nil {
 		return nil, err
 	}

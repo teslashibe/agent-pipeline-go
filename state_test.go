@@ -200,3 +200,48 @@ func TestDiskStoreAppendQARuntimeReportPersistsBackendSummary(t *testing.T) {
 		t.Fatalf("blocking reasons = %#v", roundTrip.QARuntime.Summary.BlockingReasons)
 	}
 }
+
+func TestDiskStoreAppendQARuntimeReportRecomputesMergeEligibility(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	d := &DiskStore{dir: t.TempDir()}
+	if err := d.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	state := &PipelineState{
+		ID:       "p1",
+		Repo:     "o/r",
+		Issue:    7,
+		Status:   PipelineStatusCompleted,
+		Stage:    "done",
+		PRNumber: 12,
+		Review:   &ReviewVerdict{AllMet: true, Summary: "all criteria met"},
+		Checks:   &PipelineCheckSummary{Status: "passed", Passed: true},
+		Approval: &PipelineApprovalState{Status: PipelineApprovalApproved, Actor: "octo", DecidedAt: now},
+	}
+	state.MergeEligibility = EvaluatePipelineMergeEligibility(state, now)
+	if state.MergeEligibility == nil || !state.MergeEligibility.Eligible {
+		t.Fatalf("initial merge eligibility = %#v", state.MergeEligibility)
+	}
+	if err := d.WriteState(state, 0); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+
+	report := QARuntimeReport{
+		ID: "harness-1", Lane: QARuntimeLaneLiveHarness, Status: QARuntimeReportFailed, Summary: "live harness failed",
+		Findings:    []QARuntimeFinding{{Severity: "critical", Title: "approval transition failed", Blocking: true}},
+		CompletedAt: now,
+	}
+	st, err := d.AppendQARuntimeReport("p1", report, QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneLiveHarness}}, now)
+	if err != nil {
+		t.Fatalf("AppendQARuntimeReport: %v", err)
+	}
+	if st.MergeEligibility == nil || st.MergeEligibility.Eligible || !strings.Contains(st.MergeEligibility.Reason, "live harness failed") {
+		t.Fatalf("merge eligibility after append = %#v", st.MergeEligibility)
+	}
+	roundTrip, ok := d.ReadState("p1")
+	if !ok || roundTrip.MergeEligibility == nil || roundTrip.MergeEligibility.Eligible {
+		t.Fatalf("round trip merge eligibility = %#v ok=%v", roundTrip, ok)
+	}
+}
