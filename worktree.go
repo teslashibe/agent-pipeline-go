@@ -104,8 +104,42 @@ func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
+// GitStatusShort returns the porcelain short status for dir.
+func GitStatusShort(ctx context.Context, dir string) (string, error) {
+	return gitRun(ctx, dir, "status", "--short")
+}
+
+// HasLocalChanges reports whether dir has tracked or untracked worktree changes.
+func HasLocalChanges(ctx context.Context, dir string) (bool, error) {
+	out, err := GitStatusShort(ctx, dir)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) != "", nil
+}
+
+// CommitAndPush stages all local changes, commits them, and pushes the current
+// branch to origin. Callers should only use this for explicit opt-in fallback.
+func CommitAndPush(ctx context.Context, dir, message string) error {
+	if strings.TrimSpace(message) == "" {
+		message = "Commit provider changes"
+	}
+	if out, err := gitRun(ctx, dir, "add", "-A"); err != nil {
+		return fmt.Errorf("git add: %w: %s", err, out)
+	}
+	if out, err := gitRun(ctx, dir, "commit", "-m", message); err != nil {
+		return fmt.Errorf("git commit: %w: %s", err, out)
+	}
+	if out, err := gitRun(ctx, dir, "push", "-u", "origin", "HEAD"); err != nil {
+		return fmt.Errorf("git push: %w: %s", err, out)
+	}
+	return nil
+}
+
 // gitRun runs git with a bounded timeout in dir.
-func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
+var gitRun = realGitRun
+
+func realGitRun(ctx context.Context, dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)

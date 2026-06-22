@@ -58,6 +58,10 @@ type PipelineConfig struct {
 
 	// Remove worktree on terminal state. Default false (keep for inspection).
 	RemoveWorktree bool `json:"remove_worktree,omitempty"`
+
+	// AutoCommitProviderChanges lets the orchestrator stage, commit, and push
+	// provider worktree changes after a successful code/fix stage. Default false.
+	AutoCommitProviderChanges bool `json:"auto_commit_provider_changes,omitempty"`
 }
 
 // PipelineState is the live status of a pipeline run.
@@ -487,6 +491,10 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			return
 		}
 	}
+	if err := ensureRemoteBranchReady(ctx, gh, cfg, state, wt, "code", issue); err != nil {
+		fail("code", err.Error())
+		return
+	}
 	setStage("review")
 
 	// ---- Step 5: review / fix loop ------------------------------------
@@ -507,14 +515,8 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		var prNumber int
 		var prURL string
 		if iter == 1 && state.PRNumber == 0 {
-			// Verify the code agent actually committed and pushed. If not,
-			// fail early with a clear message instead of a confusing gh error.
-			hasCommits, cerr := gh.BranchHasCommits(ctx, cfg.Repo, state.Branch, cfg.BaseBranch)
-			if cerr != nil {
-				log.Printf("pipeline %s: verify branch commits: %v", state.ID, cerr)
-			}
-			if !hasCommits {
-				fail("review", fmt.Sprintf("code agent did not push any commits to %s (branch has no commits ahead of %s). The code stage must commit and push before the PR can be opened.", state.Branch, cfg.BaseBranch))
+			if err := ensureRemoteBranchReady(ctx, gh, cfg, state, wt, "code", issue); err != nil {
+				fail("review", err.Error())
 				return
 			}
 			pr, err := gh.OpenPR(ctx, cfg.Repo, CreatePRRequest{
@@ -608,10 +610,116 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			fail("fix", fmt.Sprintf("fix run (iter %d): %v", iter, err))
 			return
 		}
+		if err := ensureRemoteBranchReady(ctx, gh, cfg, state, wt, "fix", issue); err != nil {
+			fail("fix", err.Error())
+			return
+		}
 		setStage("review")
 	}
 
 	fail("review", "review loop exited unexpectedly")
+}
+
+type branchCommitChecker interface {
+	BranchHasCommits(ctx context.Context, repo, branch, base string) (bool, error)
+}
+
+func ensureRemoteBranchReady(ctx context.Context, gh branchCommitChecker, cfg PipelineConfig, state *PipelineState, wt *Worktree, stage string, issue *Issue) error {
+	if gh == nil {
+		return fmt.Errorf("verify branch handoff: gh client is required")
+	}
+	if wt == nil || wt.Path == "" {
+		return fmt.Errorf("verify branch handoff: worktree path is required")
+	}
+	branch := state.Branch
+	if branch == "" {
+		branch = wt.Branch
+	}
+	if branch == "" {
+		return fmt.Errorf("verify branch handoff: branch is required")
+	}
+
+	status, err := GitStatusShort(ctx, wt.Path)
+	if err != nil {
+		return fmt.Errorf("inspect worktree before review: %v", err)
+	}
+	if strings.TrimSpace(status) != "" {
+		if !cfg.AutoCommitProviderChanges {
+			return dirtyWorktreeHandoffError(stage, cfg, wt.Path, branch, status, issue)
+		}
+		msg := fallbackCommitMessage(stage, cfg, issue)
+		if err := CommitAndPush(ctx, wt.Path, msg); err != nil {
+			return fmt.Errorf("%s stage left local changes and auto-commit fallback failed: %v\n\n%s", stage, err, handoffRecoveryDetails(stage, cfg, wt.Path, branch, status, issue))
+		}
+		status, err = GitStatusShort(ctx, wt.Path)
+		if err != nil {
+			return fmt.Errorf("inspect worktree after auto-commit fallback: %v", err)
+		}
+		if strings.TrimSpace(status) != "" {
+			return fmt.Errorf("%s stage auto-commit fallback completed but the worktree is still dirty.\n\n%s", stage, handoffRecoveryDetails(stage, cfg, wt.Path, branch, status, issue))
+		}
+	}
+
+	hasCommits, err := gh.BranchHasCommits(ctx, cfg.Repo, branch, cfg.BaseBranch)
+	if err != nil {
+		log.Printf("pipeline %s: verify branch commits: %v", state.ID, err)
+	}
+	if hasCommits {
+		return nil
+	}
+	status, statusErr := GitStatusShort(ctx, wt.Path)
+	if statusErr != nil {
+		return fmt.Errorf("branch %s is not remotely ahead of %s and worktree inspection failed: %v", branch, cfg.BaseBranch, statusErr)
+	}
+	if strings.TrimSpace(status) != "" {
+		return dirtyWorktreeHandoffError(stage, cfg, wt.Path, branch, status, issue)
+	}
+	return fmt.Errorf("%s stage completed, but branch %s has no commits ahead of %s on GitHub and the local worktree is clean.\n\nWorktree: %s\nBranch: %s\nSuggested recovery command: %s",
+		stage, branch, cfg.BaseBranch, wt.Path, branch, recoveryCommand(wt.Path, branch, fallbackCommitMessage(stage, cfg, issue)))
+}
+
+func dirtyWorktreeHandoffError(stage string, cfg PipelineConfig, worktreePath, branch, status string, issue *Issue) error {
+	return fmt.Errorf("%s stage left local changes, but branch %s has no verified remote handoff for review.\n\n%s", stage, branch, handoffRecoveryDetails(stage, cfg, worktreePath, branch, status, issue))
+}
+
+func handoffRecoveryDetails(stage string, cfg PipelineConfig, worktreePath, branch, status string, issue *Issue) string {
+	return fmt.Sprintf("Worktree: %s\nBranch: %s\nBase branch: %s\n\ngit status --short:\n%s\n\nSuggested recovery command: %s",
+		worktreePath, branch, cfg.BaseBranch, strings.TrimRight(status, "\n"), recoveryCommand(worktreePath, branch, fallbackCommitMessage(stage, cfg, issue)))
+}
+
+func recoveryCommand(worktreePath, branch, message string) string {
+	return fmt.Sprintf("cd %s && git add -A && git commit -m %q && git push -u origin %s", shellQuote(worktreePath), message, shellQuote(branch))
+}
+
+func fallbackCommitMessage(stage string, cfg PipelineConfig, issue *Issue) string {
+	if issue != nil && issue.Number > 0 {
+		if stage == "fix" {
+			return fmt.Sprintf("Fix issue #%d review findings", issue.Number)
+		}
+		return fmt.Sprintf("Implement issue #%d", issue.Number)
+	}
+	if cfg.IssueNumber > 0 {
+		if stage == "fix" {
+			return fmt.Sprintf("Fix issue #%d review findings", cfg.IssueNumber)
+		}
+		return fmt.Sprintf("Implement issue #%d", cfg.IssueNumber)
+	}
+	if stage == "fix" {
+		return "Fix review findings"
+	}
+	return "Implement provider changes"
+}
+
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	if strings.IndexFunc(s, func(r rune) bool {
+		return !(r == '/' || r == '.' || r == '-' || r == '_' || r == ':' || r == '@' || r == '+' || r == '=' || r == ',' || r == '%' || r == '~' || r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z')
+	}) == -1 {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }
 
 // runStage runs one provider invocation with the stage timeout and registers
