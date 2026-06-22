@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -33,9 +34,11 @@ type SlackInteraction struct {
 }
 
 type SlackIntakeAdapter struct {
-	Store    *IntakeDiskStore
-	Identity *SlackIdentityMapper
-	Now      func() time.Time
+	Store        *IntakeDiskStore
+	Identity     *SlackIdentityMapper
+	Handoff      *HandoffService
+	HandoffInput HandoffInput
+	Now          func() time.Time
 }
 
 func (a SlackIntakeAdapter) HandleInteraction(rawBody []byte) (IntakeCommandResult, error) {
@@ -69,6 +72,17 @@ func (a SlackIntakeAdapter) HandleInteraction(rawBody []byte) (IntakeCommandResu
 	now := time.Now()
 	if a.Now != nil {
 		now = a.Now()
+	}
+	if interaction.Command == IntakeCommandRunPipeline && a.Handoff != nil {
+		input := a.HandoffInput
+		input.ActionID = interaction.ActionID
+		input.Actor = actor
+		input.Body = interaction.Text
+		result, err := a.Handoff.Start(context.Background(), state, input)
+		if err != nil {
+			return IntakeCommandResult{}, err
+		}
+		return result.Command, nil
 	}
 	result, err := HandleIntakeCommand(state, IntakeCommandInput{
 		ActionID: interaction.ActionID,

@@ -85,6 +85,26 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("role"),
 	), handlePipelineCommand)
 
+	s.AddTool(mcp.NewTool("agent_handoff_run",
+		mcp.WithDescription("Validate an approved scoped ticket handoff and start its workspace pipeline."),
+		mcp.WithString("intake_id", mcp.Required()),
+		mcp.WithBoolean("dry_run"),
+		mcp.WithString("action_id"),
+		mcp.WithString("body"),
+		mcp.WithString("slack_user_id"),
+		mcp.WithString("github_login"),
+		mcp.WithString("role"),
+		mcp.WithString("workspace_registry"),
+		mcp.WithString("repo_dir"),
+		mcp.WithString("worktree_parent"),
+		mcp.WithString("rules_dir"),
+		mcp.WithBoolean("inject_all"),
+		mcp.WithBoolean("remove_worktree"),
+		mcp.WithBoolean("auto_commit_provider_changes"),
+		mcp.WithInteger("stage_timeout_minutes"),
+		mcp.WithInteger("timeout_minutes"),
+	), handleHandoffRun)
+
 	s.AddTool(mcp.NewTool("agent_auth_status",
 		mcp.WithDescription("Check provider authentication status."),
 		mcp.WithString("provider"),
@@ -224,6 +244,74 @@ func handlePipelineCommand(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 		if err := startWorker(id, true); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
+	}
+	return jsonResult(result)
+}
+
+func handleHandoffRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	intakeID, err := req.RequireString("intake_id")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	intakeStore := pipeline.NewIntakeDiskStore()
+	state, ok := intakeStore.ReadState(intakeID)
+	if !ok {
+		return mcp.NewToolResultError("intake state not found"), nil
+	}
+	registryPath := firstNonEmpty(req.GetString("workspace_registry", ""), os.Getenv("AGENT_WORKSPACE_REGISTRY"), pipeline.DefaultWorkspaceRegistryPath)
+	workspaces, err := pipeline.LoadWorkspaceRegistry(registryPath)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	actionID := req.GetString("action_id", "")
+	if actionID == "" {
+		actionID = fmt.Sprintf("mcp_handoff_%d", time.Now().UnixNano())
+	}
+	role := req.GetString("role", pipeline.IntakeRolePipelineRunner)
+	input := pipeline.HandoffInput{
+		ActionID:                  actionID,
+		Body:                      req.GetString("body", ""),
+		DryRun:                    req.GetBool("dry_run", false),
+		RepoDir:                   firstNonEmpty(req.GetString("repo_dir", ""), os.Getenv("AGENT_REPO_DIR")),
+		WorktreeParent:            firstNonEmpty(req.GetString("worktree_parent", ""), os.Getenv("AGENT_WORKTREE_PARENT")),
+		RulesDir:                  firstNonEmpty(req.GetString("rules_dir", ""), os.Getenv("AGENT_RULES_DIR")),
+		InjectAll:                 req.GetBool("inject_all", strings.EqualFold(os.Getenv("AGENT_INJECT_ALL_RULES"), "true")),
+		RemoveWorktree:            req.GetBool("remove_worktree", false),
+		AutoCommitProviderChanges: req.GetBool("auto_commit_provider_changes", strings.EqualFold(os.Getenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES"), "true")),
+		Actor: pipeline.SlackActor{
+			SlackUserID: firstNonEmpty(req.GetString("slack_user_id", ""), "mcp"),
+			GitHubLogin: firstNonEmpty(req.GetString("github_login", ""), "mcp"),
+			Roles:       []string{role},
+		},
+	}
+	if mins := req.GetInt("stage_timeout_minutes", 0); mins > 0 {
+		input.StageTimeout = time.Duration(mins) * time.Minute
+	}
+	if mins := req.GetInt("timeout_minutes", 0); mins > 0 {
+		input.Timeout = time.Duration(mins) * time.Minute
+	}
+	disk := pipeline.NewDiskStore()
+	service := pipeline.HandoffService{
+		GitHub:     pipeline.NewGH(""),
+		Store:      intakeStore,
+		Workspaces: workspaces,
+		Starter: pipeline.PipelineStarterFunc(func(_ context.Context, cfg pipeline.PipelineConfig) (string, error) {
+			cfg.PipelineID = fmt.Sprintf("agent-pipe-%s-%d-%d", cfg.Provider, cfg.IssueNumber, time.Now().UnixNano())
+			if err := disk.EnsureDir(); err != nil {
+				return "", err
+			}
+			if err := disk.WriteConfig(cfg.PipelineID, cfg); err != nil {
+				return "", err
+			}
+			if err := startWorker(cfg.PipelineID, false); err != nil {
+				return "", err
+			}
+			return cfg.PipelineID, nil
+		}),
+	}
+	result, err := service.Start(ctx, state, input)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	return jsonResult(result)
 }

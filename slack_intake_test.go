@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -97,6 +98,90 @@ func TestSlackIntakeAdapterHandleInteraction(t *testing.T) {
 	}
 	if duplicate.Status != "duplicate" {
 		t.Fatalf("duplicate = %#v", duplicate)
+	}
+}
+
+func TestSlackIntakeAdapterRunPipelineUsesHandoff(t *testing.T) {
+	t.Parallel()
+
+	payloads := readSlackFixturePayloads(t)
+	raw, err := json.Marshal(payloads[3])
+	if err != nil {
+		t.Fatalf("Marshal run payload: %v", err)
+	}
+	store := NewIntakeDiskStoreAt(t.TempDir())
+	state := handoffStateFixture(t, IntakeStatusApprovedForDev)
+	if err := store.WriteState(state); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	starter := &fakePipelineStarter{ids: []string{"pipe-shared", "pipe-verum"}}
+	adapter := SlackIntakeAdapter{
+		Store: store,
+		Identity: NewSlackIdentityMapper([]SlackUserMapping{{
+			SlackUserID: "U123",
+			GitHubLogin: "runner-login",
+			Roles:       []string{IntakeRolePipelineRunner},
+		}}),
+		Handoff: &HandoffService{
+			GitHub: &fakeHandoffGitHub{issues: map[string]*Issue{
+				"teslashibe/verum#123": {Number: 123, Labels: []string{ReadyForDevLabel}},
+			}},
+			Store:   store,
+			Starter: starter,
+			Now:     func() time.Time { return time.Date(2026, 6, 22, 13, 0, 0, 0, time.UTC) },
+		},
+		HandoffInput: handoffInputFixture(false),
+	}
+	result, err := adapter.HandleInteraction([]byte("payload=" + url.QueryEscape(string(raw))))
+	if err != nil {
+		t.Fatalf("HandleInteraction: %v", err)
+	}
+	if result.Command != IntakeCommandRunPipeline || result.State != IntakeStatusHandedOff {
+		t.Fatalf("result = %#v", result)
+	}
+	got, ok := store.ReadState(state.ID)
+	if !ok || got.Status != IntakeStatusHandedOff || len(got.Handoffs) != 2 {
+		t.Fatalf("state = %#v ok=%v", got, ok)
+	}
+	if len(starter.configs) != 2 {
+		t.Fatalf("starter configs = %#v", starter.configs)
+	}
+	if got.AuditEvents[len(got.AuditEvents)-1].PipelineID != "pipe-verum" {
+		t.Fatalf("AuditEvents = %#v", got.AuditEvents)
+	}
+}
+
+func TestSlackIntakeAdapterRunPipelineBlocksRawReport(t *testing.T) {
+	t.Parallel()
+
+	payloads := readSlackFixturePayloads(t)
+	raw, err := json.Marshal(payloads[3])
+	if err != nil {
+		t.Fatalf("Marshal run payload: %v", err)
+	}
+	store := NewIntakeDiskStoreAt(t.TempDir())
+	state := scopedTicketStateFixture(IntakeStatusScoping)
+	state.Version = 5
+	if err := store.WriteState(state); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	adapter := SlackIntakeAdapter{
+		Store: store,
+		Identity: NewSlackIdentityMapper([]SlackUserMapping{{
+			SlackUserID: "U123",
+			GitHubLogin: "runner-login",
+			Roles:       []string{IntakeRolePipelineRunner},
+		}}),
+		Handoff: &HandoffService{
+			GitHub:  &fakeHandoffGitHub{},
+			Store:   store,
+			Starter: &fakePipelineStarter{},
+		},
+		HandoffInput: handoffInputFixture(false),
+	}
+	_, err = adapter.HandleInteraction([]byte("payload=" + url.QueryEscape(string(raw))))
+	if err == nil || !strings.Contains(err.Error(), "not allowed from state scoping") {
+		t.Fatalf("error = %v, want state gate", err)
 	}
 }
 
