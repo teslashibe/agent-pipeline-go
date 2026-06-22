@@ -1110,7 +1110,7 @@ func runStage(ctx context.Context, cfg PipelineConfig, store *pipelineStore, pid
 	// retry up to cfg.RateLimitRetries times before propagating the error.
 	backoff := cfg.RateLimitBackoff
 	for attempt := 0; ; attempt++ {
-		res, err := runProviderStage(stageCtx, cfg, stage, workDir, prompt)
+		res, err := runProviderStageFunc(stageCtx, cfg, stage, workDir, prompt)
 		if err == nil {
 			return res, nil
 		}
