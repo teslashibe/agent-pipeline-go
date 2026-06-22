@@ -33,6 +33,7 @@ type IntakeState struct {
 	ExecutionGraph       []GraphEdge                    `json:"execution_graph,omitempty"`
 	StructuredGraph      *ExecutionGraph                `json:"structured_graph,omitempty"`
 	ScopePackets         []ScopePacket                  `json:"scope_packets,omitempty"`
+	Handoffs             []HandoffRecord                `json:"handoffs,omitempty"`
 	AuditEvents          []AuditEvent                   `json:"audit_events,omitempty"`
 	ProcessedActions     map[string]IntakeCommandResult `json:"processed_actions,omitempty"`
 	CreatedAt            time.Time                      `json:"created_at"`
@@ -55,6 +56,19 @@ type TicketRef struct {
 	Repo        string `json:"repo"`
 	IssueNumber int    `json:"issue_number"`
 	URL         string `json:"url,omitempty"`
+}
+
+type HandoffRecord struct {
+	ActionID   string         `json:"action_id"`
+	PipelineID string         `json:"pipeline_id,omitempty"`
+	Repo       string         `json:"repo"`
+	Issue      int            `json:"issue"`
+	Provider   Provider       `json:"provider,omitempty"`
+	NodeID     string         `json:"node_id,omitempty"`
+	DryRun     bool           `json:"dry_run,omitempty"`
+	StartedAt  time.Time      `json:"started_at"`
+	Scope      ScopePacket    `json:"scope"`
+	Config     PipelineConfig `json:"config"`
 }
 
 type RepoImpact struct {
