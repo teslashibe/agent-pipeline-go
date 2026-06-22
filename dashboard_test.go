@@ -112,6 +112,57 @@ func TestDashboardCollectorCanSkipGitHub(t *testing.T) {
 	}
 }
 
+func TestDashboardBlockerShowsBoundedHandoffDiagnostics(t *testing.T) {
+	t.Parallel()
+	store := &DiskStore{dir: t.TempDir()}
+	if err := store.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	state := &PipelineState{
+		ID:        "handoff",
+		Repo:      "teslashibe/agent-pipeline-go",
+		Issue:     34,
+		Status:    "failed",
+		Stage:     "code",
+		UpdatedAt: now,
+		StartedAt: now.Add(-time.Hour),
+		Error:     strings.Repeat("large handoff error ", 40),
+		Handoff: &HandoffDiagnostics{
+			LocalHead:         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			RemoteHead:        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			BaseHead:          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			AheadBy:           0,
+			BehindBy:          0,
+			CompareStatus:     "identical",
+			SuggestedRecovery: strings.Repeat("git push ", 40),
+		},
+	}
+	if err := store.WriteState(state, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := (DashboardCollector{Store: store, SkipGitHub: true, ErrorLimit: 160, Now: func() time.Time { return now }}).Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(snap.Blockers) != 1 {
+		t.Fatalf("blockers = %#v", snap.Blockers)
+	}
+	summary := snap.Blockers[0].Summary
+	for _, want := range []string{"handoff diagnostics", "local_head=bbbbbbbbbbbb", "remote_head=bbbbbbbbbbbb", "base_head=aaaaaaaaaaaa", "ahead_by=0"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("summary missing %q: %q", want, summary)
+		}
+	}
+	if len([]rune(summary)) > 160 {
+		t.Fatalf("summary length = %d, want <= 160: %q", len([]rune(summary)), summary)
+	}
+	if snap.Pipelines[0].Handoff == nil || snap.Pipelines[0].HandoffSummary == "" {
+		t.Fatalf("pipeline handoff = %#v summary=%q", snap.Pipelines[0].Handoff, snap.Pipelines[0].HandoffSummary)
+	}
+}
+
 func TestSummarizeDashboardErrorIsRuneSafe(t *testing.T) {
 	t.Parallel()
 	got, truncated := summarizeDashboardError("αβγδεζηθ", 6)

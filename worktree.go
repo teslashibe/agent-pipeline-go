@@ -109,6 +109,27 @@ func GitStatusShort(ctx context.Context, dir string) (string, error) {
 	return gitRun(ctx, dir, "status", "--short")
 }
 
+// GitRevParse resolves one revision to its commit SHA.
+func GitRevParse(ctx context.Context, dir, rev string) (string, error) {
+	out, err := gitRun(ctx, dir, "rev-parse", "--verify", rev)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// FetchBranchRefs refreshes origin/<branch> and origin/<base> in a worktree.
+func FetchBranchRefs(ctx context.Context, dir, branch, base string) error {
+	specs := []string{
+		fmt.Sprintf("%s:refs/remotes/origin/%s", branch, branch),
+		fmt.Sprintf("%s:refs/remotes/origin/%s", base, base),
+	}
+	if out, err := gitRun(ctx, dir, append([]string{"fetch", "origin"}, specs...)...); err != nil {
+		return fmt.Errorf("git fetch origin %s %s: %w: %s", branch, base, err, out)
+	}
+	return nil
+}
+
 // HasLocalChanges reports whether dir has tracked or untracked worktree changes.
 func HasLocalChanges(ctx context.Context, dir string) (bool, error) {
 	out, err := GitStatusShort(ctx, dir)

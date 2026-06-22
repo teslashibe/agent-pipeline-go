@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os/exec"
 	"strings"
 	"time"
@@ -116,6 +117,16 @@ type PullRequest struct {
 	IsDraft bool   `json:"isDraft"`
 }
 
+// BranchCompare is the subset of GitHub compare state used for branch handoff.
+type BranchCompare struct {
+	AheadBy      int    `json:"ahead_by"`
+	BehindBy     int    `json:"behind_by"`
+	Status       string `json:"status,omitempty"`
+	BaseHeadSHA  string `json:"base_head_sha,omitempty"`
+	HeadSHA      string `json:"head_sha,omitempty"`
+	MergeBaseSHA string `json:"merge_base_sha,omitempty"`
+}
+
 // ListRecentPRs lists recent pull requests for dashboard display. It is
 // read-only and uses `gh pr list --json`.
 func (g *GHClient) ListRecentPRs(ctx context.Context, repo string, limit int) ([]DashboardPR, error) {
@@ -181,11 +192,56 @@ func (g *GHClient) ReadyPR(ctx context.Context, repo string, number int) error {
 // BranchHasCommits reports whether branch has at least one commit on origin
 // beyond base. Used to verify the code agent actually pushed before opening a PR.
 func (g *GHClient) BranchHasCommits(ctx context.Context, repo, branch, base string) (bool, error) {
-	out, err := g.run(ctx, "api", fmt.Sprintf("repos/%s/compare/%s...%s", repo, base, branch), "--jq", ".ahead_by")
+	compare, err := g.CompareBranch(ctx, repo, branch, base)
 	if err != nil {
-		return false, fmt.Errorf("gh: compare %s...%s: %w: %s", base, branch, err, out)
+		return false, err
 	}
-	return strings.TrimSpace(out) != "0" && strings.TrimSpace(out) != "", nil
+	return compare.AheadBy > 0, nil
+}
+
+// CompareBranch returns GitHub's compare state for base...branch.
+func (g *GHClient) CompareBranch(ctx context.Context, repo, branch, base string) (*BranchCompare, error) {
+	out, err := g.run(ctx, "api", fmt.Sprintf("repos/%s/compare/%s", repo, compareRefsPath(base, branch)))
+	if err != nil {
+		return nil, fmt.Errorf("gh: compare %s...%s: %w: %s", base, branch, err, out)
+	}
+	compare, err := parseBranchCompare(out)
+	if err != nil {
+		return nil, fmt.Errorf("gh: parse compare %s...%s: %w", base, branch, err)
+	}
+	return compare, nil
+}
+
+func compareRefsPath(base, branch string) string {
+	return url.PathEscape(base + "..." + branch)
+}
+
+func parseBranchCompare(out string) (*BranchCompare, error) {
+	var raw struct {
+		AheadBy  int    `json:"ahead_by"`
+		BehindBy int    `json:"behind_by"`
+		Status   string `json:"status"`
+		Base     struct {
+			SHA string `json:"sha"`
+		} `json:"base_commit"`
+		Head struct {
+			SHA string `json:"sha"`
+		} `json:"head_commit"`
+		MergeBase struct {
+			SHA string `json:"sha"`
+		} `json:"merge_base_commit"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return nil, err
+	}
+	return &BranchCompare{
+		AheadBy:      raw.AheadBy,
+		BehindBy:     raw.BehindBy,
+		Status:       raw.Status,
+		BaseHeadSHA:  raw.Base.SHA,
+		HeadSHA:      raw.Head.SHA,
+		MergeBaseSHA: raw.MergeBase.SHA,
+	}, nil
 }
 
 // CommentPR posts a comment on a PR.

@@ -16,6 +16,36 @@ func TestPRNumberFromURL(t *testing.T) {
 	}
 }
 
+func TestParseBranchCompare(t *testing.T) {
+	t.Parallel()
+	compare, err := parseBranchCompare(`{
+		"status":"ahead",
+		"ahead_by":2,
+		"behind_by":1,
+		"base_commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		"head_commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+		"merge_base_commit":{"sha":"cccccccccccccccccccccccccccccccccccccccc"}
+	}`)
+	if err != nil {
+		t.Fatalf("parseBranchCompare: %v", err)
+	}
+	if compare.AheadBy != 2 || compare.BehindBy != 1 || compare.Status != "ahead" {
+		t.Fatalf("compare = %#v", compare)
+	}
+	if compare.BaseHeadSHA == "" || compare.HeadSHA == "" || compare.MergeBaseSHA == "" {
+		t.Fatalf("compare SHAs = %#v, want populated", compare)
+	}
+}
+
+func TestCompareRefsPathEscapesSlashedBranchNames(t *testing.T) {
+	t.Parallel()
+	got := compareRefsPath("feat/multi-provider-pipeline", "agent-codex-34-1782102131")
+	want := "feat%2Fmulti-provider-pipeline...agent-codex-34-1782102131"
+	if got != want {
+		t.Fatalf("compareRefsPath = %q, want %q", got, want)
+	}
+}
+
 func TestParseDashboardIssues(t *testing.T) {
 	t.Parallel()
 	issues, err := parseDashboardIssues(`[{"number":31,"title":"Dash","url":"https://github.com/o/r/issues/31","state":"OPEN","updatedAt":"2026-06-22T12:00:00Z","labels":[{"name":"agent:intake-blocked"}],"author":{"login":"octo"}}]`)

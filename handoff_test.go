@@ -6,43 +6,71 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeBranchChecker struct {
-	results []bool
+	results []*BranchCompare
+	errs    []error
 	calls   int
 }
 
 func (f *fakeBranchChecker) BranchHasCommits(_ context.Context, _, _, _ string) (bool, error) {
+	compare, err := f.CompareBranch(context.Background(), "", "", "")
+	if err != nil {
+		return false, err
+	}
+	return compare.AheadBy > 0, nil
+}
+
+func (f *fakeBranchChecker) CompareBranch(_ context.Context, _, _, _ string) (*BranchCompare, error) {
 	if f.calls >= len(f.results) {
 		f.calls++
-		return false, nil
+		return &BranchCompare{}, nil
+	}
+	if f.calls < len(f.errs) && f.errs[f.calls] != nil {
+		err := f.errs[f.calls]
+		f.calls++
+		return nil, err
 	}
 	result := f.results[f.calls]
 	f.calls++
+	if result == nil {
+		result = &BranchCompare{}
+	}
 	return result, nil
 }
 
 func TestEnsureRemoteBranchReadyCleanWorktreeNoRemoteCommits(t *testing.T) {
+	restoreDelay := stubHandoffRetryDelay(t, 0)
+	defer restoreDelay()
+
 	restore := stubGitRun(t, []gitCall{
 		{args: []string{"status", "--short"}, out: ""},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/agent-codex-12-1"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/main"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
 		{args: []string{"status", "--short"}, out: ""},
 	})
 	defer restore()
 
-	gh := &fakeBranchChecker{results: []bool{false}}
-	err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12})
+	gh := &fakeBranchChecker{results: []*BranchCompare{{AheadBy: 0, BehindBy: 0, Status: "identical"}}}
+	state := handoffTestState()
+	err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), state, handoffTestWorktree(), "code", &Issue{Number: 12})
 	if err == nil {
 		t.Fatal("expected error")
 	}
 	msg := err.Error()
-	for _, want := range []string{"has no commits ahead of main", "Worktree: /tmp/provider wt", "Branch: agent-codex-12-1", "Suggested recovery command:"} {
+	for _, want := range []string{"has no commits ahead of main", "Worktree: /tmp/provider wt", "Branch: agent-codex-12-1", "Local HEAD:", "Remote HEAD:", "Base HEAD:", "ahead_by=0", "Suggested recovery command:"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("error missing %q:\n%s", want, msg)
 		}
 	}
+	if state.Handoff == nil || state.Handoff.LocalHead == "" || state.Handoff.RemoteHead == "" || state.Handoff.BaseHead == "" || state.Handoff.SuggestedRecovery == "" {
+		t.Fatalf("handoff diagnostics = %#v, want populated fields", state.Handoff)
+	}
 	if gh.calls != 1 {
-		t.Fatalf("BranchHasCommits calls = %d, want 1", gh.calls)
+		t.Fatalf("CompareBranch calls = %d, want 1", gh.calls)
 	}
 }
 
@@ -53,7 +81,7 @@ func TestEnsureRemoteBranchReadyDirtyWorktreeFallbackDisabled(t *testing.T) {
 	})
 	defer restore()
 
-	gh := &fakeBranchChecker{results: []bool{false}}
+	gh := &fakeBranchChecker{results: []*BranchCompare{{AheadBy: 0}}}
 	err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12})
 	if err == nil {
 		t.Fatal("expected error")
@@ -65,22 +93,121 @@ func TestEnsureRemoteBranchReadyDirtyWorktreeFallbackDisabled(t *testing.T) {
 		}
 	}
 	if gh.calls != 0 {
-		t.Fatalf("BranchHasCommits calls = %d, want 0", gh.calls)
+		t.Fatalf("CompareBranch calls = %d, want 0", gh.calls)
 	}
 }
 
 func TestEnsureRemoteBranchReadyPushedBranchWithCommits(t *testing.T) {
 	restore := stubGitRun(t, []gitCall{
 		{args: []string{"status", "--short"}, out: ""},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/agent-codex-12-1"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/main"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
 	})
 	defer restore()
 
-	gh := &fakeBranchChecker{results: []bool{true}}
+	gh := &fakeBranchChecker{results: []*BranchCompare{{AheadBy: 1, BehindBy: 0, Status: "ahead"}}}
+	state := handoffTestState()
+	state.Handoff = &HandoffDiagnostics{LocalHead: "stale"}
+	if err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), state, handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
+		t.Fatalf("ensureRemoteBranchReady: %v", err)
+	}
+	if state.Handoff != nil {
+		t.Fatalf("handoff diagnostics = %#v, want cleared after success", state.Handoff)
+	}
+	if gh.calls != 1 {
+		t.Fatalf("CompareBranch calls = %d, want 1", gh.calls)
+	}
+}
+
+func TestEnsureRemoteBranchReadyRetriesStaleCompareThenSucceeds(t *testing.T) {
+	restoreDelay := stubHandoffRetryDelay(t, 0)
+	defer restoreDelay()
+
+	restore := stubGitRun(t, []gitCall{
+		{args: []string{"status", "--short"}, out: ""},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/agent-codex-12-1"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/main"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
+		{args: []string{"fetch", "origin", "agent-codex-12-1:refs/remotes/origin/agent-codex-12-1", "main:refs/remotes/origin/main"}, out: ""},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/agent-codex-12-1"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/main"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
+	})
+	defer restore()
+
+	gh := &fakeBranchChecker{results: []*BranchCompare{
+		{AheadBy: 0, BehindBy: 0, Status: "identical"},
+		{AheadBy: 1, BehindBy: 0, Status: "ahead"},
+	}}
 	if err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
 		t.Fatalf("ensureRemoteBranchReady: %v", err)
 	}
-	if gh.calls != 1 {
-		t.Fatalf("BranchHasCommits calls = %d, want 1", gh.calls)
+	if gh.calls != 2 {
+		t.Fatalf("CompareBranch calls = %d, want 2", gh.calls)
+	}
+}
+
+func TestEnsureRemoteBranchReadyRetriesWhenLocalRemoteDisagree(t *testing.T) {
+	restoreDelay := stubHandoffRetryDelay(t, 0)
+	defer restoreDelay()
+
+	restore := stubGitRun(t, []gitCall{
+		{args: []string{"status", "--short"}, out: ""},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "cccccccccccccccccccccccccccccccccccccccc\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/agent-codex-12-1"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/main"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
+		{args: []string{"fetch", "origin", "agent-codex-12-1:refs/remotes/origin/agent-codex-12-1", "main:refs/remotes/origin/main"}, out: ""},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "cccccccccccccccccccccccccccccccccccccccc\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/agent-codex-12-1"}, out: "cccccccccccccccccccccccccccccccccccccccc\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/main"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
+	})
+	defer restore()
+
+	gh := &fakeBranchChecker{results: []*BranchCompare{
+		{AheadBy: 1, BehindBy: 0, Status: "ahead"},
+		{AheadBy: 1, BehindBy: 0, Status: "ahead"},
+	}}
+	if err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
+		t.Fatalf("ensureRemoteBranchReady: %v", err)
+	}
+	if gh.calls != 2 {
+		t.Fatalf("CompareBranch calls = %d, want 2", gh.calls)
+	}
+}
+
+func TestPRCreationRecoveryAfterStaleCompare(t *testing.T) {
+	restoreDelay := stubHandoffRetryDelay(t, 0)
+	defer restoreDelay()
+
+	restore := stubGitRun(t, []gitCall{
+		{args: []string{"status", "--short"}, out: ""},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/agent-codex-12-1"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/main"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
+		{args: []string{"fetch", "origin", "agent-codex-12-1:refs/remotes/origin/agent-codex-12-1", "main:refs/remotes/origin/main"}, out: ""},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/agent-codex-12-1"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/main"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
+	})
+	defer restore()
+
+	gh := &fakeBranchChecker{results: []*BranchCompare{
+		{AheadBy: 0, BehindBy: 0, Status: "identical"},
+		{AheadBy: 1, BehindBy: 0, Status: "ahead"},
+	}}
+	state := handoffTestState()
+
+	// This is the same handoff gate run immediately before OpenPR. A nil error
+	// means the pipeline continues to PR creation after the stale compare clears.
+	if err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), state, handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
+		t.Fatalf("ensureRemoteBranchReady before PR creation: %v", err)
+	}
+	if state.Handoff != nil {
+		t.Fatalf("handoff diagnostics = %#v, want no blocker after retry success", state.Handoff)
+	}
+	if gh.calls != 2 {
+		t.Fatalf("CompareBranch calls = %d, want 2", gh.calls)
 	}
 }
 
@@ -91,30 +218,39 @@ func TestEnsureRemoteBranchReadyFallbackEnabledCommitsPushesAndRechecks(t *testi
 		{args: []string{"commit", "-m", "Implement issue #12"}, out: "[agent-codex-12-1 abc] Implement issue #12\n"},
 		{args: []string{"push", "-u", "origin", "HEAD"}, out: ""},
 		{args: []string{"status", "--short"}, out: ""},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/agent-codex-12-1"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/main"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
 	})
 	defer restore()
 
-	gh := &fakeBranchChecker{results: []bool{true}}
+	gh := &fakeBranchChecker{results: []*BranchCompare{{AheadBy: 1, Status: "ahead"}}}
 	if err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(true), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
 		t.Fatalf("ensureRemoteBranchReady: %v", err)
 	}
 	if gh.calls != 1 {
-		t.Fatalf("BranchHasCommits calls = %d, want 1", gh.calls)
+		t.Fatalf("CompareBranch calls = %d, want 1", gh.calls)
 	}
 }
 
 func TestEnsureRemoteBranchReadyFallbackEnabledButRemoteStillNotAhead(t *testing.T) {
+	restoreDelay := stubHandoffRetryDelay(t, 0)
+	defer restoreDelay()
+
 	restore := stubGitRun(t, []gitCall{
 		{args: []string{"status", "--short"}, out: " M pipeline.go\n"},
 		{args: []string{"add", "-A"}, out: ""},
 		{args: []string{"commit", "-m", "Fix issue #12 review findings"}, out: "[agent-codex-12-1 abc] Fix issue #12 review findings\n"},
 		{args: []string{"push", "-u", "origin", "HEAD"}, out: ""},
 		{args: []string{"status", "--short"}, out: ""},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/agent-codex-12-1"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/main"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
 		{args: []string{"status", "--short"}, out: ""},
 	})
 	defer restore()
 
-	gh := &fakeBranchChecker{results: []bool{false}}
+	gh := &fakeBranchChecker{results: []*BranchCompare{{AheadBy: 0}}}
 	err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(true), handoffTestState(), handoffTestWorktree(), "fix", &Issue{Number: 12})
 	if err == nil {
 		t.Fatal("expected error")
@@ -166,6 +302,15 @@ func stubGitRun(t *testing.T, calls []gitCall) func() {
 		if len(got) != len(calls) {
 			t.Fatalf("git calls = %#v, want %d calls", got, len(calls))
 		}
+	}
+}
+
+func stubHandoffRetryDelay(t *testing.T, delay time.Duration) func() {
+	t.Helper()
+	original := handoffRetryDelay
+	handoffRetryDelay = delay
+	return func() {
+		handoffRetryDelay = original
 	}
 }
 

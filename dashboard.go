@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -50,26 +51,28 @@ type DashboardSnapshot struct {
 
 // DashboardPipeline is a compact, UI-ready view of PipelineState.
 type DashboardPipeline struct {
-	ID             string     `json:"id"`
-	Repo           string     `json:"repo"`
-	Issue          int        `json:"issue"`
-	Status         string     `json:"status"`
-	DisplayStatus  string     `json:"display_status"`
-	Stage          string     `json:"stage"`
-	Iteration      int        `json:"iteration,omitempty"`
-	Branch         string     `json:"branch,omitempty"`
-	PRNumber       int        `json:"pr_number,omitempty"`
-	PRURL          string     `json:"pr_url,omitempty"`
-	WorkerPID      int        `json:"worker_pid,omitempty"`
-	WorkerAlive    bool       `json:"worker_alive"`
-	WorkerStatus   string     `json:"worker_status"`
-	StartedAt      time.Time  `json:"started_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	EndedAt        *time.Time `json:"ended_at,omitempty"`
-	StateFile      string     `json:"state_file"`
-	ErrorSummary   string     `json:"error_summary,omitempty"`
-	ErrorTruncated bool       `json:"error_truncated,omitempty"`
-	BlockingIssues []string   `json:"blocking_issues,omitempty"`
+	ID             string              `json:"id"`
+	Repo           string              `json:"repo"`
+	Issue          int                 `json:"issue"`
+	Status         string              `json:"status"`
+	DisplayStatus  string              `json:"display_status"`
+	Stage          string              `json:"stage"`
+	Iteration      int                 `json:"iteration,omitempty"`
+	Branch         string              `json:"branch,omitempty"`
+	PRNumber       int                 `json:"pr_number,omitempty"`
+	PRURL          string              `json:"pr_url,omitempty"`
+	WorkerPID      int                 `json:"worker_pid,omitempty"`
+	WorkerAlive    bool                `json:"worker_alive"`
+	WorkerStatus   string              `json:"worker_status"`
+	StartedAt      time.Time           `json:"started_at"`
+	UpdatedAt      time.Time           `json:"updated_at"`
+	EndedAt        *time.Time          `json:"ended_at,omitempty"`
+	StateFile      string              `json:"state_file"`
+	ErrorSummary   string              `json:"error_summary,omitempty"`
+	ErrorTruncated bool                `json:"error_truncated,omitempty"`
+	HandoffSummary string              `json:"handoff_summary,omitempty"`
+	Handoff        *HandoffDiagnostics `json:"handoff,omitempty"`
+	BlockingIssues []string            `json:"blocking_issues,omitempty"`
 }
 
 // DashboardIssue is a queued GitHub issue shown on the dashboard.
@@ -152,7 +155,7 @@ func (c DashboardCollector) Collect(ctx context.Context) (*DashboardSnapshot, er
 			snap.RunningCount++
 		}
 		if item.DisplayStatus == "failed" || item.DisplayStatus == "blocked" || item.ErrorSummary != "" || len(item.BlockingIssues) > 0 {
-			summary := firstNonEmptyDashboard(item.ErrorSummary, strings.Join(item.BlockingIssues, "; "), item.DisplayStatus)
+			summary := firstNonEmptyDashboard(item.HandoffSummary, item.ErrorSummary, strings.Join(item.BlockingIssues, "; "), item.DisplayStatus)
 			snap.Blockers = append(snap.Blockers, DashboardBlocker{
 				Source:    "pipeline",
 				Pipeline:  item.ID,
@@ -200,6 +203,7 @@ func (c DashboardCollector) Collect(ctx context.Context) (*DashboardSnapshot, er
 
 func dashboardPipelineFromState(store *DiskStore, st *PipelineState, errLimit int) DashboardPipeline {
 	summary, truncated := summarizeDashboardError(st.Error, errLimit)
+	handoffSummary := summarizeHandoffDiagnostics(st.Handoff, errLimit)
 	blockers := append([]string(nil), reviewBlockingIssues(st)...)
 	return DashboardPipeline{
 		ID:             st.ID,
@@ -221,6 +225,8 @@ func dashboardPipelineFromState(store *DiskStore, st *PipelineState, errLimit in
 		StateFile:      store.StateFilePath(st.ID),
 		ErrorSummary:   summary,
 		ErrorTruncated: truncated,
+		HandoffSummary: handoffSummary,
+		Handoff:        st.Handoff,
 		BlockingIssues: blockers,
 	}
 }
@@ -275,6 +281,40 @@ func summarizeDashboardError(s string, max int) (string, bool) {
 	}
 	out := truncateRunes(s, max)
 	return out, utf8.RuneCountInString(s) > utf8.RuneCountInString(out)
+}
+
+func summarizeHandoffDiagnostics(d *HandoffDiagnostics, max int) string {
+	if d == nil {
+		return ""
+	}
+	parts := []string{
+		fmt.Sprintf("handoff diagnostics: local_head=%s", shortSHA(d.LocalHead)),
+		fmt.Sprintf("remote_head=%s", shortSHA(d.RemoteHead)),
+		fmt.Sprintf("base_head=%s", shortSHA(d.BaseHead)),
+		fmt.Sprintf("ahead_by=%d", d.AheadBy),
+		fmt.Sprintf("behind_by=%d", d.BehindBy),
+	}
+	if d.CompareStatus != "" {
+		parts = append(parts, "compare_status="+d.CompareStatus)
+	}
+	if d.CompareError != "" {
+		parts = append(parts, "compare_error="+d.CompareError)
+	}
+	if d.FetchError != "" {
+		parts = append(parts, "fetch_error="+d.FetchError)
+	}
+	if d.SuggestedRecovery != "" {
+		parts = append(parts, "suggested_recovery="+d.SuggestedRecovery)
+	}
+	return truncateRunes(strings.Join(parts, " "), max)
+}
+
+func shortSHA(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 12 && !strings.HasPrefix(s, "error:") {
+		return s[:12]
+	}
+	return s
 }
 
 func truncateRunes(s string, max int) string {
