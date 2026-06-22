@@ -47,6 +47,7 @@ Pipeline rows show:
 - whether the row is the latest known run for its issue;
 - the state root and state file path for the row;
 - concise error summaries;
+- QA/runtime gate status summaries when reports exist;
 - recovery summaries when GitHub outcome data proves a failed run was handled.
 
 Status normalization distinguishes `running`, `failed`, `completed`,
@@ -68,9 +69,15 @@ find.
 
 Known blockers include only unresolved current failures, provider-output
 manual-review gates, blocked latest runs, latest runs with blocking review
-issues, and active running rows whose recorded worker PID is no longer alive.
+issues, required QA/runtime gate failures, and active running rows whose
+recorded worker PID is no longer alive.
 Historical and recovered failures remain visible in the pipeline table but are
 not counted as blockers.
+
+QA/runtime summaries come from `PipelineState.qa_runtime`. Required lanes block
+release handoff when missing or failed; optional lanes are shown for audit
+context without making the pipeline row a blocker. The supervisor panel also
+shows the top QA/runtime gate summaries from the dry-run decision engine.
 
 Provider-output failures are not product-code failures. They mean the review
 agent did not produce a valid `ReviewVerdict` object even after a strict JSON

@@ -13,6 +13,8 @@ The goal is a Slack-to-done development loop: the human chats at the beginning t
 - Coding agent: plans, implements, tests, fixes, and opens PRs.
 - Supervisor agent: manages queue flow, handoffs, recovery, and lane orchestration.
 - Release agent: prepares tag/release handoff for the k8s deployment pipeline.
+- QA/runtime agents: validate UI, live harness, backend behavior, and runtime
+  health after PR creation and before release handoff.
 
 ## Core Workflow
 
@@ -39,8 +41,10 @@ The goal is a Slack-to-done development loop: the human chats at the beginning t
 13. The supervisor monitors status, retries safe failures, and escalates unsafe failures.
 14. Slack receives pipeline status and approval actions.
 15. Human approves, requests changes, pauses, resumes, cancels, or recovers.
-16. The supervisor records the final decision and hands release-ready work to the release agent.
-17. Once approved, the release agent prepares release/tag handoff for k8s deployment.
+16. The supervisor requests any configured QA/runtime lanes and aggregates their
+    required/optional gate reports.
+17. The supervisor records the final decision and hands release-ready work to the release agent.
+18. Once approved, the release agent prepares release/tag handoff for k8s deployment.
 
 ## Supervisor Agent
 
@@ -123,6 +127,17 @@ The pipeline opens a clean PR targeting the feature branch.
 ### Validation
 
 CI and local gates validate the change.
+
+Optional QA/runtime lanes can add focused post-PR validation before release
+handoff:
+
+- `ui_review` checks dashboard and Slack-facing UI behavior.
+- `live_harness` validates the Slack-to-done or equivalent harness path.
+- `backend_test` runs focused service and state-machine tests.
+- `runtime_monitor` checks deployment/runtime health signals.
+
+Required lanes block release handoff when missing or failed. Optional lanes are
+summarized for audit visibility without blocking readiness.
 
 ### Human Approval
 

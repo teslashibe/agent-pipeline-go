@@ -131,6 +131,8 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithInteger("stale_after_minutes"),
 		mcp.WithInteger("hardening_threshold"),
 		mcp.WithString("expected_base_branch"),
+		mcp.WithString("qa_required_lanes"),
+		mcp.WithString("qa_optional_lanes"),
 	), handleSupervisorRun)
 
 	s.AddTool(mcp.NewTool("agent_auth_status",
@@ -169,7 +171,11 @@ func handleSupervisorRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.Cal
 		Repo:               repo,
 		EligibleLabels:     queueLabels,
 		ExpectedBaseBranch: req.GetString("expected_base_branch", "main"),
-		Now:                snap.GeneratedAt,
+		QARuntimePolicy: pipeline.QARuntimeGatePolicy{
+			RequiredLanes: splitCSVArg(req.GetString("qa_required_lanes", "")),
+			OptionalLanes: splitCSVArg(req.GetString("qa_optional_lanes", "")),
+		},
+		Now: snap.GeneratedAt,
 	}
 	if mins := req.GetInt("stale_after_minutes", 0); mins > 0 {
 		cfg.StaleAfter = time.Duration(mins) * time.Minute

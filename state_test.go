@@ -1,6 +1,9 @@
 package pipeline
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
 
 func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 	t.Parallel()
@@ -81,6 +84,16 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 				DeploymentID: "deploy-42",
 			}},
 		},
+		QARuntime: &QARuntimeState{
+			Policy: QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneBackendTest}, OptionalLanes: []string{QARuntimeLaneUIReview}},
+			Reports: []QARuntimeReport{{
+				ID: "qa-backend-1", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportPassed,
+				Summary: "go test ./... passed", CommandsRun: []QARuntimeCommand{{Command: "go test ./...", Status: QARuntimeReportPassed}},
+				Evidence:              []QARuntimeEvidence{{Kind: "command", Summary: "all packages passed"}},
+				Artifacts:             []QARuntimeArtifact{{Name: "test-log", Kind: "log", Path: "artifacts/go-test.log"}},
+				RecommendedNextAction: "proceed",
+			}},
+		},
 	}
 	if err := d.WriteState(st, 0); err != nil {
 		t.Fatalf("WriteState: %v", err)
@@ -110,6 +123,9 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 	if roundTrip.Release == nil || roundTrip.Release.Tag != "v1.2.4" || roundTrip.Release.Deployment == nil || roundTrip.Release.Deployment.ID != "deploy-42" || len(roundTrip.Release.AuditEvents) != 1 {
 		t.Fatalf("release round trip = %#v", roundTrip.Release)
 	}
+	if roundTrip.QARuntime == nil || len(roundTrip.QARuntime.Reports) != 1 || roundTrip.QARuntime.Reports[0].Lane != QARuntimeLaneBackendTest || roundTrip.QARuntime.Reports[0].CommandsRun[0].Command != "go test ./..." {
+		t.Fatalf("QA/runtime round trip = %#v", roundTrip.QARuntime)
+	}
 	if states := d.ListStates(); len(states) != 1 {
 		t.Fatalf("ListStates len = %d, want 1", len(states))
 	}
@@ -126,5 +142,17 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 	d.Delete("p1")
 	if _, ok := d.ReadState("p1"); ok {
 		t.Fatal("state still exists after delete")
+	}
+}
+
+func TestPipelineStateLoadsLegacyJSONWithoutQARuntime(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`{"pipeline_id":"legacy","repo":"o/r","issue":7,"status":"completed","stage":"done"}`)
+	var st PipelineState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatalf("unmarshal legacy state: %v", err)
+	}
+	if st.ID != "legacy" || st.QARuntime != nil {
+		t.Fatalf("legacy state = %#v", st)
 	}
 }

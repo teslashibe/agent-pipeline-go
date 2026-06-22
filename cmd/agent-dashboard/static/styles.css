@@ -124,6 +124,10 @@ main {
   border-bottom: 1px solid var(--line);
 }
 
+.sublist {
+  border-top: 1px solid var(--line);
+}
+
 .table-wrap {
   overflow-x: auto;
 }
@@ -198,7 +202,8 @@ td:nth-child(8) {
 
 .status-completed,
 .status-merged,
-.status-open {
+.status-open,
+.status-passed {
   color: #166534;
   background: #dcfce7;
   border-color: #bbf7d0;
@@ -240,6 +245,7 @@ td:nth-child(8) {
 .status-cancelled,
 .status-queued,
 .status-info,
+.status-pending,
 .status-unknown {
   color: #374151;
   background: #f3f4f6;

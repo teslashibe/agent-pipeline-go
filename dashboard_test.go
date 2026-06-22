@@ -137,6 +137,40 @@ func TestDashboardCollectorBuildsReadOnlySnapshot(t *testing.T) {
 	}
 }
 
+func TestDashboardCollectorProjectsQARuntimeSummary(t *testing.T) {
+	t.Parallel()
+	store := NewDiskStoreAt(t.TempDir())
+	if err := store.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	state := &PipelineState{
+		ID: "qa", Repo: "o/r", Issue: 44, PRNumber: 12, Status: PipelineStatusCompleted, Stage: "done", StartedAt: now.Add(-time.Hour), UpdatedAt: now,
+		QARuntime: &QARuntimeState{
+			Policy: QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneBackendTest}},
+			Reports: []QARuntimeReport{{
+				ID: "backend-1", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportFailed, Summary: "go test failed", CompletedAt: now,
+			}},
+		},
+	}
+	if err := store.WriteState(state, 0); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := (DashboardCollector{Store: store, SkipGitHub: true, Now: func() time.Time { return now }}).Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(snap.Pipelines) != 1 || snap.Pipelines[0].QARuntimeStatus != QARuntimeGateBlocked || !snap.Pipelines[0].QARuntimeBlocking {
+		t.Fatalf("pipeline QA/runtime projection = %#v", snap.Pipelines)
+	}
+	if len(snap.Blockers) != 1 || !strings.Contains(snap.Blockers[0].Summary, "go test failed") {
+		t.Fatalf("blockers = %#v", snap.Blockers)
+	}
+	if len(snap.Supervisor.QARuntimeGates) != 1 || snap.Supervisor.QARuntimeGates[0].Summary.Status != QARuntimeGateBlocked {
+		t.Fatalf("supervisor QA/runtime gates = %#v", snap.Supervisor.QARuntimeGates)
+	}
+}
+
 func TestDashboardCollectorLoadsMultipleStateRootsAndMarksLatest(t *testing.T) {
 	t.Parallel()
 	root1 := NewDiskStoreAt(t.TempDir())

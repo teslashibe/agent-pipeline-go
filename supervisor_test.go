@@ -144,3 +144,32 @@ func TestEvaluateSupervisorProducesDryRunDecisions(t *testing.T) {
 		t.Fatalf("report = %#v", report)
 	}
 }
+
+func TestEvaluateSupervisorIncludesQARuntimeGateDecisions(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	report := EvaluateSupervisor(SupervisorSnapshot{
+		Repo: "o/r",
+		PipelineStates: []*PipelineState{{
+			ID: "pipe", Repo: "o/r", Issue: 3, PRNumber: 9, Status: PipelineStatusCompleted, Stage: "done", UpdatedAt: now,
+			QARuntime: &QARuntimeState{Reports: []QARuntimeReport{{
+				ID: "ui-1", Lane: QARuntimeLaneUIReview, Status: QARuntimeReportFailed, Summary: "button overlap", CompletedAt: now,
+			}}},
+		}},
+	}, SupervisorConfig{
+		Repo: "o/r", Now: now,
+		QARuntimePolicy: QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneUIReview}, OptionalLanes: []string{QARuntimeLaneRuntimeMonitor}},
+	})
+	if len(report.QARuntimeGates) != 1 || report.QARuntimeGates[0].Summary.Eligible {
+		t.Fatalf("QA/runtime gates = %#v", report.QARuntimeGates)
+	}
+	found := false
+	for _, decision := range report.Decisions {
+		if decision.Type == SupervisorDecisionQARuntimeGate && decision.Action == SupervisorRecoveryRequestHumanInput && strings.Contains(decision.Reason, "button overlap") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("decisions = %#v, want QA/runtime human input decision", report.Decisions)
+	}
+}
