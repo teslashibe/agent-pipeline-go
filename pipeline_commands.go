@@ -253,6 +253,9 @@ func EvaluatePipelineMergeEligibility(state *PipelineState, now time.Time) *Pipe
 	} else if state.Checks != nil && state.Checks.Failed {
 		eligible = false
 		reason = firstNonEmptyIntake(state.Checks.BlockingReason, "checks failed")
+	} else if qa := QARuntimeGateSummaryForState(state, now); qa.Status != "" && !qa.Eligible {
+		eligible = false
+		reason = "QA/runtime gates blocked: " + strings.Join(qa.BlockingReasons, "; ")
 	} else if state.Approval == nil || state.Approval.Status != PipelineApprovalApproved {
 		eligible = false
 		reason = "approval is pending"

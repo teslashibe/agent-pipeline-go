@@ -53,7 +53,7 @@ function renderPipelines(rows, repo) {
   if (!rows.length) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
-    td.colSpan = 10;
+    td.colSpan = 11;
     td.className = "empty";
     td.textContent = "No pipeline state files found.";
     tr.appendChild(td);
@@ -75,6 +75,7 @@ function renderPipelines(rows, repo) {
       `${text(row.worker_status)}${row.worker_pid ? ` (${row.worker_pid})` : ""}`,
       fmtTime(row.updated_at),
       source,
+      row.qa_runtime_status ? badge(row.qa_runtime_status) : document.createTextNode("-"),
       detail
     ];
     cells.forEach((cell, index) => {
@@ -189,7 +190,9 @@ function renderErrors(items) {
 
 function renderSupervisor(supervisor) {
   const root = byId("supervisor-decisions");
+  const qaRoot = byId("qa-runtime-gates");
   clear(root);
+  clear(qaRoot);
   const decisions = supervisor?.decisions || [];
   if (!decisions.length) {
     const empty = document.createElement("div");
@@ -211,6 +214,23 @@ function renderSupervisor(supervisor) {
     body.append(title, meta);
     el.append(body, badge(item.severity || "queued"));
     root.appendChild(el);
+  }
+  const gates = supervisor?.qa_runtime_gates || [];
+  if (!gates.length) return;
+  for (const gate of gates) {
+    const el = document.createElement("div");
+    el.className = "item";
+    const body = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "item-title";
+    title.textContent = `${gate.pipeline_id || "pipeline"} ${gate.pr_number ? `PR #${gate.pr_number}` : gate.issue ? `#${gate.issue}` : ""}`;
+    const meta = document.createElement("div");
+    meta.className = "item-meta";
+    const reasons = gate.summary?.blocking_reasons?.join("; ") || gate.summary?.recommended_next_action || "no QA/runtime blockers";
+    meta.textContent = `QA/runtime · ${text(gate.repo)} · ${reasons}`;
+    body.append(title, meta);
+    el.append(body, badge(gate.summary?.status || "unknown"));
+    qaRoot.appendChild(el);
   }
 }
 

@@ -65,10 +65,11 @@ type DashboardSnapshot struct {
 
 // DashboardSupervisor exposes the read-only supervisor dry-run summary.
 type DashboardSupervisor struct {
-	Owner         string               `json:"owner,omitempty"`
-	LastDecision  string               `json:"last_decision,omitempty"`
-	DecisionCount int                  `json:"decision_count"`
-	Decisions     []SupervisorDecision `json:"decisions,omitempty"`
+	Owner          string                    `json:"owner,omitempty"`
+	LastDecision   string                    `json:"last_decision,omitempty"`
+	DecisionCount  int                       `json:"decision_count"`
+	Decisions      []SupervisorDecision      `json:"decisions,omitempty"`
+	QARuntimeGates []SupervisorQARuntimeGate `json:"qa_runtime_gates,omitempty"`
 }
 
 // DashboardStateSource describes one state root used to build a snapshot.
@@ -114,6 +115,9 @@ type DashboardPipeline struct {
 	ReleaseStatus       string              `json:"release_status,omitempty"`
 	ReleaseDeploymentID string              `json:"release_deployment_id,omitempty"`
 	ReleaseSummary      string              `json:"release_summary,omitempty"`
+	QARuntimeStatus     string              `json:"qa_runtime_status,omitempty"`
+	QARuntimeSummary    string              `json:"qa_runtime_summary,omitempty"`
+	QARuntimeBlocking   bool                `json:"qa_runtime_blocking,omitempty"`
 	BlockingIssues      []string            `json:"blocking_issues,omitempty"`
 }
 
@@ -279,11 +283,16 @@ func dashboardSupervisorSummary(report SupervisorReport) DashboardSupervisor {
 	if len(decisions) > 5 {
 		decisions = decisions[:5]
 	}
+	qaGates := append([]SupervisorQARuntimeGate(nil), report.QARuntimeGates...)
+	if len(qaGates) > 5 {
+		qaGates = qaGates[:5]
+	}
 	return DashboardSupervisor{
-		Owner:         report.CurrentOwner,
-		LastDecision:  report.LastDecision,
-		DecisionCount: len(report.Decisions),
-		Decisions:     decisions,
+		Owner:          report.CurrentOwner,
+		LastDecision:   report.LastDecision,
+		DecisionCount:  len(report.Decisions),
+		Decisions:      decisions,
+		QARuntimeGates: qaGates,
 	}
 }
 
@@ -294,6 +303,11 @@ func dashboardPipelineFromState(store *DiskStore, st *PipelineState, errLimit in
 	reviewOutputSummary := summarizeReviewOutputDiagnostics(st.ReviewOutput, errLimit)
 	recoverySummary := summarizePipelineRecovery(st.Recovery, errLimit)
 	blockers := append([]string(nil), reviewBlockingIssues(st)...)
+	qaSummary := QARuntimeGateSummaryForState(st, st.UpdatedAt)
+	qaText := summarizeQARuntimeGate(qaSummary, errLimit)
+	if qaSummary.Status != "" && !qaSummary.Eligible {
+		blockers = append(blockers, qaSummary.BlockingReasons...)
+	}
 	return DashboardPipeline{
 		ID:                  st.ID,
 		Repo:                st.Repo,
@@ -326,6 +340,9 @@ func dashboardPipelineFromState(store *DiskStore, st *PipelineState, errLimit in
 		ReleaseStatus:       releaseStatus(st.Release),
 		ReleaseDeploymentID: releaseDeploymentID(st.Release),
 		ReleaseSummary:      releaseSummary,
+		QARuntimeStatus:     qaSummary.Status,
+		QARuntimeSummary:    qaText,
+		QARuntimeBlocking:   qaSummary.Status != "" && !qaSummary.Eligible,
 		BlockingIssues:      blockers,
 	}
 }
@@ -471,6 +488,9 @@ func dashboardPRMerged(pr DashboardPR) bool {
 }
 
 func dashboardPipelineBlocks(item DashboardPipeline) bool {
+	if item.QARuntimeBlocking {
+		return true
+	}
 	switch item.DisplayStatus {
 	case "historical_failed", "recovered", "completed", "cancelled":
 		return false
@@ -593,6 +613,20 @@ func summarizeReleaseState(rel *ReleaseState, max int) string {
 	}
 	if len(parts) == 0 {
 		return ""
+	}
+	return truncateRunes(strings.Join(parts, ": "), max)
+}
+
+func summarizeQARuntimeGate(summary QARuntimeGateSummary, max int) string {
+	if summary.Status == "" {
+		return ""
+	}
+	parts := []string{"QA/runtime " + summary.Status}
+	if len(summary.BlockingReasons) > 0 {
+		parts = append(parts, strings.Join(summary.BlockingReasons, "; "))
+	}
+	if summary.RecommendedNextAction != "" {
+		parts = append(parts, summary.RecommendedNextAction)
 	}
 	return truncateRunes(strings.Join(parts, ": "), max)
 }

@@ -25,6 +25,8 @@ func RenderSupervisorSlackMessage(decision SupervisorDecision) string {
 		return fmt.Sprintf("Supervisor recovery decision for %s: %s. %s", subject, decision.Action, decision.Reason)
 	case SupervisorDecisionMergeGate:
 		return fmt.Sprintf("Supervisor merge gate for %s: %s. %s", subject, decision.Action, decision.Reason)
+	case SupervisorDecisionQARuntimeGate:
+		return fmt.Sprintf("Supervisor QA/runtime gate for %s: %s. %s", subject, decision.Action, decision.Reason)
 	case SupervisorDecisionHardeningTicket:
 		return fmt.Sprintf("Supervisor recommends a hardening ticket for %s: %s", subject, decision.Reason)
 	case SupervisorDecisionHumanInput:

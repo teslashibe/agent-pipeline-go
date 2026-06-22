@@ -12,6 +12,7 @@ const (
 	SupervisorDecisionRunMonitor      = "run.monitor"
 	SupervisorDecisionRecover         = "run.recover"
 	SupervisorDecisionMergeGate       = "pr.merge_gate"
+	SupervisorDecisionQARuntimeGate   = "qa_runtime.gate"
 	SupervisorDecisionHardeningTicket = "hardening.ticket"
 	SupervisorDecisionHumanInput      = "human.input"
 
@@ -51,6 +52,7 @@ type SupervisorConfig struct {
 	StaleAfter         time.Duration
 	HardeningThreshold int
 	ExpectedBaseBranch string
+	QARuntimePolicy    QARuntimeGatePolicy
 	Now                time.Time
 }
 
@@ -69,6 +71,7 @@ type SupervisorReport struct {
 	Queue            []QueueCandidate          `json:"queue"`
 	Runs             []RunObservation          `json:"runs"`
 	PRGates          []PRGateResult            `json:"pr_gates"`
+	QARuntimeGates   []SupervisorQARuntimeGate `json:"qa_runtime_gates,omitempty"`
 	Failures         []FailureClassification   `json:"failures"`
 	HardeningTickets []HardeningTicketPlan     `json:"hardening_tickets"`
 	Decisions        []SupervisorDecision      `json:"decisions"`
@@ -150,6 +153,14 @@ type PRGateResult struct {
 	Gates           map[string]string `json:"gates,omitempty"`
 }
 
+type SupervisorQARuntimeGate struct {
+	Repo       string               `json:"repo,omitempty"`
+	Issue      int                  `json:"issue,omitempty"`
+	PipelineID string               `json:"pipeline_id,omitempty"`
+	PRNumber   int                  `json:"pr_number,omitempty"`
+	Summary    QARuntimeGateSummary `json:"summary"`
+}
+
 type FailureClassification struct {
 	Repo              string `json:"repo,omitempty"`
 	Issue             int    `json:"issue,omitempty"`
@@ -183,8 +194,9 @@ func EvaluateSupervisor(snapshot SupervisorSnapshot, cfg SupervisorConfig) Super
 	for _, gate := range snapshot.PRGates {
 		prGates = append(prGates, EvaluatePRMergeGate(gate, cfg))
 	}
+	qaGates := EvaluateSupervisorQARuntimeGates(snapshot.PipelineStates, cfg)
 	hardening := PlanHardeningTickets(failures, cfg)
-	decisions := supervisorDecisions(queue, runs, prGates, hardening, now, true)
+	decisions := supervisorDecisions(queue, runs, prGates, qaGates, hardening, now, true)
 	events := make([]SupervisorDecisionEvent, 0, len(decisions))
 	for _, decision := range decisions {
 		events = append(events, SupervisorDecisionEvent{
@@ -198,9 +210,31 @@ func EvaluateSupervisor(snapshot SupervisorSnapshot, cfg SupervisorConfig) Super
 	}
 	return SupervisorReport{
 		GeneratedAt: now, Repo: repo, DryRun: true, Queue: queue, Runs: runs,
-		PRGates: prGates, Failures: failures, HardeningTickets: hardening,
+		PRGates: prGates, QARuntimeGates: qaGates, Failures: failures, HardeningTickets: hardening,
 		Decisions: decisions, CurrentOwner: "supervisor", LastDecision: last, Events: events,
 	}
+}
+
+func EvaluateSupervisorQARuntimeGates(states []*PipelineState, cfg SupervisorConfig) []SupervisorQARuntimeGate {
+	cfg = normalizeSupervisorConfig(cfg)
+	out := []SupervisorQARuntimeGate{}
+	hasConfigPolicy := len(cfg.QARuntimePolicy.RequiredLanes) > 0 || len(cfg.QARuntimePolicy.OptionalLanes) > 0
+	for _, st := range states {
+		if st == nil {
+			continue
+		}
+		if st.QARuntime == nil && (!hasConfigPolicy || st.PRNumber == 0) {
+			continue
+		}
+		summary := EvaluateQARuntimeGate(st.QARuntime, cfg.QARuntimePolicy, cfg.Now)
+		if summary.Status == "" {
+			continue
+		}
+		out = append(out, SupervisorQARuntimeGate{
+			Repo: st.Repo, Issue: st.Issue, PipelineID: st.ID, PRNumber: st.PRNumber, Summary: summary,
+		})
+	}
+	return out
 }
 
 func SelectSupervisorQueue(issues []DashboardIssue, states []*PipelineState, cfg SupervisorConfig) []QueueCandidate {
@@ -435,7 +469,7 @@ func PlanHardeningTickets(failures []FailureClassification, cfg SupervisorConfig
 	return out
 }
 
-func supervisorDecisions(queue []QueueCandidate, runs []RunObservation, gates []PRGateResult, hardening []HardeningTicketPlan, now time.Time, dryRun bool) []SupervisorDecision {
+func supervisorDecisions(queue []QueueCandidate, runs []RunObservation, gates []PRGateResult, qaGates []SupervisorQARuntimeGate, hardening []HardeningTicketPlan, now time.Time, dryRun bool) []SupervisorDecision {
 	decisions := []SupervisorDecision{}
 	for _, candidate := range queue {
 		if candidate.Selected {
@@ -458,6 +492,13 @@ func supervisorDecisions(queue []QueueCandidate, runs []RunObservation, gates []
 			decisions = append(decisions, SupervisorDecision{Type: SupervisorDecisionMergeGate, Action: SupervisorRecoveryMergeManually, Repo: gate.Repo, PRNumber: gate.Number, Severity: "info", Reason: "PR passed supervisor merge gates", DryRun: dryRun, CreatedAt: now})
 		} else {
 			decisions = append(decisions, SupervisorDecision{Type: SupervisorDecisionMergeGate, Action: SupervisorRecoveryRequestHumanInput, Repo: gate.Repo, PRNumber: gate.Number, Severity: "warning", Reason: strings.Join(gate.BlockingReasons, "; "), DryRun: dryRun, CreatedAt: now})
+		}
+	}
+	for _, gate := range qaGates {
+		if gate.Summary.Eligible {
+			decisions = append(decisions, SupervisorDecision{Type: SupervisorDecisionQARuntimeGate, Action: SupervisorRecoveryNoAction, Repo: gate.Repo, Issue: gate.Issue, PipelineID: gate.PipelineID, PRNumber: gate.PRNumber, Severity: "info", Reason: "QA/runtime gates passed", DryRun: dryRun, CreatedAt: now})
+		} else {
+			decisions = append(decisions, SupervisorDecision{Type: SupervisorDecisionQARuntimeGate, Action: SupervisorRecoveryRequestHumanInput, Repo: gate.Repo, Issue: gate.Issue, PipelineID: gate.PipelineID, PRNumber: gate.PRNumber, Severity: "warning", Reason: strings.Join(gate.Summary.BlockingReasons, "; "), DryRun: dryRun, CreatedAt: now})
 		}
 	}
 	for _, plan := range hardening {

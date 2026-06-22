@@ -111,6 +111,7 @@ type PipelineState struct {
 	Checks           *PipelineCheckSummary            `json:"checks,omitempty"`
 	Approval         *PipelineApprovalState           `json:"approval,omitempty"`
 	MergeEligibility *PipelineMergeEligibility        `json:"merge_eligibility,omitempty"`
+	QARuntime        *QARuntimeState                  `json:"qa_runtime,omitempty"`
 	Events           []PipelineEvent                  `json:"events,omitempty"`
 	AuditEvents      []AuditEvent                     `json:"audit_events,omitempty"`
 	ProcessedActions map[string]PipelineCommandResult `json:"processed_actions,omitempty"`
