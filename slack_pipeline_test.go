@@ -19,6 +19,7 @@ func TestParseSlackPipelineInteractionFixtures(t *testing.T) {
 		PipelineCommandPause,
 		PipelineCommandCancel,
 		PipelineCommandResume,
+		PipelineCommandRecover,
 	}
 	if len(payloads) != len(want) {
 		t.Fatalf("fixture count = %d, want %d", len(payloads), len(want))

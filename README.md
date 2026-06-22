@@ -20,7 +20,7 @@ codegen-go   →   ClaudeCode | Codex | Gemini | OpenCode presets
 ## Status
 
 This repo now contains the generic pipeline library plus the `agent-mcp`,
-`agent-mcp-worker`, and read-only `agent-dashboard` binaries. The original build specs remain in
+`agent-mcp-worker`, `agent-slack-server`, and read-only `agent-dashboard` binaries. The original build specs remain in
 [`docs/specs/`](./docs/specs) for traceability to the tracking epic.
 
 ## Providers
@@ -134,6 +134,47 @@ trigger listens for `issues.labeled`, `issues.edited`, and
 `issue_comment.created`, but sends the intake webhook only when
 `agent:intake-ready` or the configured ready label is present.
 
+## Slack HTTP Server
+
+`cmd/agent-slack-server` exposes the production HTTP surface for Slack callbacks
+and Kubernetes deployment. It verifies Slack's v0 request signature on every
+Slack POST, writes intake state to `AGENT_INTAKE_STATE_DIR`, writes pipeline
+state/config to `AGENT_STATE_DIR`, and reuses the same intake, scoped-ticket,
+handoff, and pipeline command services used by tests and MCP.
+
+Run a local smoke check without Slack or GitHub credentials:
+
+```bash
+go run ./cmd/agent-slack-server -smoke
+```
+
+Routes:
+
+| Route | Purpose |
+|---|---|
+| `GET /healthz` | Liveness/readiness probe for k8s. |
+| `POST /slack/events` | Signed Slack Events endpoint, including URL verification. |
+| `POST /slack/interactivity` | Signed Block Kit/modal actions for intake and pipeline commands. |
+| `POST /slack/commands` | Signed slash-command intake entry point using `owner/repo#number optional title`. |
+
+Slack server configuration:
+
+| Variable | Purpose |
+|---|---|
+| `AGENT_SLACK_ADDR` | Listen address. Defaults to `:8080`. |
+| `AGENT_SLACK_SIGNING_SECRET` | Required Slack signing secret for request verification. |
+| `AGENT_SLACK_BOT_TOKEN` | Bot token used by the Slack Web API client. |
+| `AGENT_SLACK_PUBLIC_URL` | Public Slack workspace URL used when constructing thread permalinks. |
+| `AGENT_SLACK_IDENTITY_MAPPINGS` | JSON array of Slack user mappings: `[{"slack_user_id":"U123","github_login":"octo","roles":["maintainer"]}]`. |
+| `AGENT_SLACK_IDENTITY_FILE` | File containing the same JSON mapping array. Overrides inline mappings. |
+| `AGENT_SLACK_PRESENTATION` | JSON role presentation config for display names/icons/avatars. |
+| `AGENT_SLACK_PRESENTATION_FILE` | File containing the presentation JSON. Overrides inline config. |
+| `AGENT_WORKSPACE_REGISTRY` | Workspace registry path. Defaults to `agent-workspaces.yaml`. |
+| `AGENT_REPO_DIR`, `AGENT_WORKTREE_PARENT`, `AGENT_RULES_DIR`, `AGENT_INJECT_ALL_RULES`, `AGENT_AUTO_COMMIT_PROVIDER_CHANGES`, `AGENT_STAGE_TIMEOUT_MINUTES`, `AGENT_TIMEOUT_MINUTES`, `AGENT_WORKER_BIN` | Handoff and worker settings used when Slack starts a pipeline. |
+
+The presentation config is display-only; authorization always uses mapped Slack
+user IDs, GitHub logins, and neutral role identifiers persisted in state.
+
 ## Prerequisites (at runtime)
 
 - `git` and `gh` (authenticated) on PATH.
@@ -155,6 +196,7 @@ trigger listens for `issues.labeled`, `issues.edited`, and
 | `AGENT_INTAKE_STATE_DIR` | Optional Slack intake state directory; defaults to `AGENT_STATE_DIR/intake` when `AGENT_STATE_DIR` is set, otherwise `~/.agent-pipeline/intake`. |
 | `AGENT_WORKER_BIN` | Override path to `agent-mcp-worker`. |
 | `AGENT_AUTO_COMMIT_PROVIDER_CHANGES` | Set `true` to let the orchestrator stage, commit, and push provider worktree changes after successful code/fix stages. Default is conservative: disabled. |
+| `AGENT_SLACK_*` | Optional Slack HTTP server settings; see Slack HTTP Server above. |
 | `AGENT_DASHBOARD_*` | Optional read-only dashboard settings; see Local dashboard above. |
 
 ## License
