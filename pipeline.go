@@ -86,6 +86,8 @@ type PipelineState struct {
 
 	Review *ReviewVerdict `json:"review,omitempty"`
 
+	ReviewRawOutput string `json:"review_raw_output,omitempty"`
+
 	Error string `json:"error,omitempty"`
 
 	// WorkerPID is the OS PID of the detached worker subprocess running this
@@ -562,6 +564,12 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		reviewPrompt = injectRules(reviewPrompt, cfg, "review")
 		reviewResult, err := runStage(ctx, cfg, store, state.ID, "review", wt.Path, reviewPrompt)
 		if err != nil {
+			if reviewResult != nil {
+				store.mu.Lock()
+				state.ReviewRawOutput = reviewResult.Output
+				store.mu.Unlock()
+				persist()
+			}
 			if cancelled() {
 				return
 			}
@@ -576,14 +584,20 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		verdict, perr := parseReviewVerdictResult(reviewResult)
 		if perr != nil {
 			log.Printf("pipeline %s: parse review verdict (iter %d): %v", state.ID, iter, perr)
-			verdict = &ReviewVerdict{
-				AllMet:         false,
-				Summary:        "review output could not be parsed as JSON; retrying",
-				BlockingIssues: []string{"unparseable review output"},
+			if reviewResult != nil {
+				store.mu.Lock()
+				state.ReviewRawOutput = reviewResult.Output
+				store.mu.Unlock()
+				persist()
 			}
+			fail("review", fmt.Sprintf("retryable review failure (iter %d): could not parse ReviewVerdict JSON object: %v", iter, perr))
+			return
 		}
 		store.mu.Lock()
 		state.Review = verdict
+		if reviewResult != nil {
+			state.ReviewRawOutput = reviewResult.Output
+		}
 		store.mu.Unlock()
 		persist()
 
@@ -1129,13 +1143,12 @@ func buildReviewIterationComment(v *ReviewVerdict, iteration int) string {
 		iteration, status, v.Summary, strings.Join(acLines, "\n"), blocking, suggestions, next)
 }
 
-// parseReviewVerdictResult prefers structured output from codegen.RunJSON and
-// falls back to scraping the text result.
+// parseReviewVerdictResult prefers structured output and falls back to
+// scraping the text result.
 func parseReviewVerdictResult(res *StageResult) (*ReviewVerdict, error) {
 	if res != nil && len(res.StructuredOutput) > 0 {
-		var v ReviewVerdict
-		if err := json.Unmarshal(res.StructuredOutput, &v); err == nil {
-			return &v, nil
+		if v, err := decodeReviewVerdictObject(res.StructuredOutput); err == nil {
+			return v, nil
 		}
 	}
 	if res == nil {
@@ -1173,24 +1186,109 @@ func parseReviewVerdict(raw string) (*ReviewVerdict, error) {
 		}
 	}
 
-	// Try from the first '{' to the matching last '}'.
-	if i := strings.Index(s, "{"); i >= 0 {
-		// Find the last '}' that closes the outermost object.
-		if j := strings.LastIndex(s, "}"); j > i {
-			candidate := s[i : j+1]
-			var v ReviewVerdict
-			if err := json.Unmarshal([]byte(candidate), &v); err == nil {
-				return &v, nil
-			}
+	if strings.HasPrefix(s, "[") {
+		return nil, fmt.Errorf("parse review verdict: expected JSON object, got array (raw length %d)", len(raw))
+	}
+
+	if candidate, ok := extractFirstJSONObject(s); ok {
+		if v, err := decodeReviewVerdictObject([]byte(candidate)); err == nil {
+			return v, nil
+		} else {
+			return nil, fmt.Errorf("parse review verdict: %w (raw length %d)", err, len(raw))
 		}
 	}
 
 	// Last resort: try the whole string.
-	var v ReviewVerdict
-	if err := json.Unmarshal([]byte(s), &v); err != nil {
+	v, err := decodeReviewVerdictObject([]byte(s))
+	if err != nil {
 		return nil, fmt.Errorf("parse review verdict: %w (raw length %d)", err, len(raw))
 	}
+	return v, nil
+}
+
+func decodeReviewVerdictObject(data []byte) (*ReviewVerdict, error) {
+	s := strings.TrimSpace(string(data))
+	if s == "" {
+		return nil, fmt.Errorf("empty review output")
+	}
+	if s[0] != '{' {
+		return nil, fmt.Errorf("expected JSON object for ReviewVerdict, got %s", jsonValueKind(s))
+	}
+	var v ReviewVerdict
+	if err := json.Unmarshal([]byte(s), &v); err != nil {
+		return nil, err
+	}
 	return &v, nil
+}
+
+func jsonValueKind(s string) string {
+	switch s[0] {
+	case '[':
+		return "array"
+	case '"':
+		return "string"
+	case 't', 'f':
+		if strings.HasPrefix(s, "true") || strings.HasPrefix(s, "false") {
+			return "boolean"
+		}
+	case 'n':
+		if strings.HasPrefix(s, "null") {
+			return "null"
+		}
+	default:
+		if s[0] == '-' || (s[0] >= '0' && s[0] <= '9') {
+			return "number"
+		}
+	}
+	return fmt.Sprintf("value starting with %q", s[0])
+}
+
+func extractFirstJSONObject(s string) (string, bool) {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '{' {
+			if end, ok := matchClosingJSON(s, i, '{', '}'); ok {
+				return s[i : end+1], true
+			}
+		}
+		if s[i] == '[' {
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func matchClosingJSON(s string, start int, open, close byte) (int, bool) {
+	depth := 0
+	inString := false
+	escape := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escape {
+				escape = false
+				continue
+			}
+			switch c {
+			case '\\':
+				escape = true
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case open:
+			depth++
+		case close:
+			depth--
+			if depth == 0 {
+				return i, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // Avoid unused-import error if os is not otherwise referenced.

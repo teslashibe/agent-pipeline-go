@@ -26,6 +26,35 @@ func TestParseReviewVerdictResultStructuredAndFallback(t *testing.T) {
 	}
 }
 
+func TestParseReviewVerdictRejectsMalformedAndNonObjectJSON(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "empty array", raw: "[]", want: "expected JSON object"},
+		{name: "malformed object", raw: `{"all_met":`, want: "unexpected end of JSON input"},
+		{name: "no json", raw: "not even close", want: "expected JSON object"},
+		{name: "boolean", raw: "true", want: "expected JSON object"},
+		{name: "array structured", raw: `[{"all_met":true}]`, want: "expected JSON object"},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := parseReviewVerdict(tc.raw)
+			if err == nil {
+				t.Fatal("expected parse error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
 func TestBuildPRBodyMentionsProvider(t *testing.T) {
 	t.Parallel()
 	body := buildPRBody(&Issue{Number: 1, Title: "Do it"}, "## User Stories\n- US 1\n\n## Acceptance Criteria\n- [ ] AC 1", "agent-codex-1-1", ProviderCodex)
