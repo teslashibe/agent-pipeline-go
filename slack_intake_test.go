@@ -140,13 +140,13 @@ func TestSlackIntakeAdapterRunPipelineUsesHandoff(t *testing.T) {
 		t.Fatalf("result = %#v", result)
 	}
 	got, ok := store.ReadState(state.ID)
-	if !ok || got.Status != IntakeStatusHandedOff || len(got.Handoffs) != 2 {
+	if !ok || got.Status != IntakeStatusHandedOff || len(got.Handoffs) != 3 || got.Orchestration == nil {
 		t.Fatalf("state = %#v ok=%v", got, ok)
 	}
-	if len(starter.configs) != 2 {
+	if len(starter.configs) != 1 || starter.configs[0].Repo != "teslashibe/shared-packages" {
 		t.Fatalf("starter configs = %#v", starter.configs)
 	}
-	if got.AuditEvents[len(got.AuditEvents)-1].PipelineID != "pipe-verum" {
+	if got.AuditEvents[1].PipelineID != "pipe-shared" {
 		t.Fatalf("AuditEvents = %#v", got.AuditEvents)
 	}
 }
