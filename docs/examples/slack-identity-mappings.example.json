@@ -1,0 +1,17 @@
+[
+  {
+    "slack_user_id": "U012345MAINTAINER",
+    "github_login": "octo-maintainer",
+    "roles": ["maintainer", "pipeline_runner"]
+  },
+  {
+    "slack_user_id": "U012345PRODUCT",
+    "github_login": "octo-product",
+    "roles": ["product_owner"]
+  },
+  {
+    "slack_user_id": "U012345AUDITOR",
+    "github_login": "octo-auditor",
+    "roles": ["auditor"]
+  }
+]

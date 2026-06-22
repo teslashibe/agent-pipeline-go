@@ -230,6 +230,16 @@ Slack server configuration:
 
 The presentation config is display-only; authorization always uses mapped Slack
 user IDs, GitHub logins, and neutral role identifiers persisted in state.
+Production-shaped examples are checked in:
+
+- [`docs/examples/slack-server.env.example`](./docs/examples/slack-server.env.example)
+- [`docs/examples/slack-identity-mappings.example.json`](./docs/examples/slack-identity-mappings.example.json)
+- [`docs/examples/slack-presentation.example.json`](./docs/examples/slack-presentation.example.json)
+- [`docs/examples/agent-workspaces.example.yaml`](./docs/examples/agent-workspaces.example.yaml)
+
+The identity mapping controls who can approve or operate the pipeline. The
+presentation config controls only Slack display names and icons for agent
+personas.
 
 Before installing the live Slack app or deploying to Kubernetes, complete the
 [`docs/deploy-readiness.md`](./docs/deploy-readiness.md) checklist. For the

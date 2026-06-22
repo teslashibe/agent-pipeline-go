@@ -141,45 +141,19 @@ Required runtime environment:
 
 Example identity mapping:
 
-```json
-[
-  {
-    "slack_user_id": "U123",
-    "github_login": "octo-maintainer",
-    "roles": ["maintainer", "pipeline_runner"]
-  },
-  {
-    "slack_user_id": "U456",
-    "github_login": "product-owner",
-    "roles": ["product_owner"]
-  }
-]
-```
+[`docs/examples/slack-identity-mappings.example.json`](./examples/slack-identity-mappings.example.json)
 
 Example presentation config:
 
-```json
-{
-  "roles": {
-    "supervisor": {
-      "display_name": "Supervisor Cat",
-      "icon_url": "https://example.com/agent-icons/supervisor.png"
-    },
-    "scoping_agent": {
-      "display_name": "Scope Cat",
-      "icon_url": "https://example.com/agent-icons/scope.png"
-    },
-    "pipeline_runner": {
-      "display_name": "Build Cat",
-      "icon_url": "https://example.com/agent-icons/build.png"
-    },
-    "release_agent": {
-      "display_name": "Release Cat",
-      "icon_url": "https://example.com/agent-icons/release.png"
-    }
-  }
-}
-```
+[`docs/examples/slack-presentation.example.json`](./examples/slack-presentation.example.json)
+
+Example workspace registry:
+
+[`docs/examples/agent-workspaces.example.yaml`](./examples/agent-workspaces.example.yaml)
+
+Example runtime environment:
+
+[`docs/examples/slack-server.env.example`](./examples/slack-server.env.example)
 
 ## Production Safety Checks
 

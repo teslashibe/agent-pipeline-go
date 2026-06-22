@@ -1,0 +1,40 @@
+{
+  "roles": {
+    "supervisor": {
+      "display_name": "Supervisor Cat",
+      "icon_url": "https://example.com/agent-icons/supervisor.png"
+    },
+    "scoping_agent": {
+      "display_name": "Scope Cat",
+      "icon_url": "https://example.com/agent-icons/scope.png"
+    },
+    "pipeline_runner": {
+      "display_name": "Build Cat",
+      "icon_url": "https://example.com/agent-icons/build.png"
+    },
+    "review_agent": {
+      "display_name": "Review Cat",
+      "icon_url": "https://example.com/agent-icons/review.png"
+    },
+    "release_agent": {
+      "display_name": "Release Cat",
+      "icon_url": "https://example.com/agent-icons/release.png"
+    },
+    "ui_review_agent": {
+      "display_name": "UI Cat",
+      "icon_url": "https://example.com/agent-icons/ui.png"
+    },
+    "live_harness_agent": {
+      "display_name": "Harness Cat",
+      "icon_url": "https://example.com/agent-icons/harness.png"
+    },
+    "backend_test_agent": {
+      "display_name": "Backend Cat",
+      "icon_url": "https://example.com/agent-icons/backend.png"
+    },
+    "runtime_monitor_agent": {
+      "display_name": "Runtime Cat",
+      "icon_url": "https://example.com/agent-icons/runtime.png"
+    }
+  }
+}
