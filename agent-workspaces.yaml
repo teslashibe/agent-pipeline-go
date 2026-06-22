@@ -1,0 +1,42 @@
+workspaces:
+  - id: verum
+    display_name: Verum
+    slack_channel: "#verum-intake"
+    primary_repo: teslashibe/verum
+    dependency_repos:
+      - teslashibe/shared-packages
+      - teslashibe/agent-pipeline-go
+    default_agent_role: scoping_agent
+    roles:
+      scoping_agent:
+        - codex
+      approver:
+        - maintainer
+        - product_owner
+      pipeline_runner:
+        - maintainer
+    pipeline:
+      provider: codex
+      base_branch: main
+      max_review_iterations: 3
+
+  - id: smore
+    display_name: Smore
+    slack_channel: "#smore-intake"
+    primary_repo: teslashibe/smore
+    dependency_repos:
+      - teslashibe/shared-packages
+      - teslashibe/agent-pipeline-go
+    default_agent_role: scoping_agent
+    roles:
+      scoping_agent:
+        - codex
+      approver:
+        - maintainer
+        - product_owner
+      pipeline_runner:
+        - maintainer
+    pipeline:
+      provider: codex
+      base_branch: main
+      max_review_iterations: 3

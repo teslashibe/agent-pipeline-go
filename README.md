@@ -50,6 +50,26 @@ This repo now contains the generic pipeline library plus the `agent-mcp` and
 
 Provider defaults come from `AGENT_DEFAULT_PROVIDER` and fall back to `claude`.
 
+## Workspace Registry
+
+Workspace routing is declared in [`agent-workspaces.yaml`](./agent-workspaces.yaml).
+The registry is list-based so validation can catch duplicate workspace IDs, and
+each entry describes the product workspace without hardcoded app logic:
+
+- `id`, `display_name`, and `slack_channel` identify the workspace and its
+  intake collaboration target.
+- `primary_repo` and `dependency_repos` define the repo set used for routing and
+  scoped-ticket repo impact.
+- `default_agent_role` and `roles` map neutral roles such as `scoping_agent`,
+  `approver`, and `pipeline_runner` to configured actors or agent providers.
+- `pipeline` sets declarative defaults such as `provider`, `base_branch`, and
+  `max_review_iterations`.
+
+To add a future workspace, add one `workspaces` item with a unique `id`, valid
+GitHub repos in `owner/name` form, all required role mappings, and pipeline
+defaults. The parser in `workspace.go` validates the checked-in registry and can
+be reused by intake or handoff code before starting a pipeline.
+
 ## Prerequisites (at runtime)
 
 - `git` and `gh` (authenticated) on PATH.
