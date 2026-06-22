@@ -40,12 +40,22 @@ plan -> code -> review/fix -> PR -> done
 ```
 
 The review agent writes a structured `ReviewVerdict`. When `ReviewVerdict.AllMet`
-is true, the pipeline marks the draft PR ready for review and completes. State is
-persisted by `DiskStore` in `state.go`, and GitHub operations are wrapped in
-`github.go` through the `gh` CLI. The repository docs describe `cmd/agent-mcp`
-and `cmd/agent-mcp-worker`, but those directories are not present in this
-checkout; the code-change map below treats them as intended components from the
-existing design.
+is true, the pipeline marks the draft PR ready for review, records check and
+approval-request events, and completes without merging. State is persisted by
+`DiskStore` in `state.go`, and GitHub operations are wrapped in `github.go`
+through the `gh` CLI. The repository already includes `cmd/agent-mcp`,
+`cmd/agent-mcp-worker`, `cmd/agent-slack-server`, `pipeline_commands.go`,
+`pipeline_events.go`, and `slack_pipeline.go`; the code-change map below
+describes the minimal future implementation work across those components.
+
+## Implementation boundary
+
+This issue is a scoping/specification change. It defines the merge contract and
+Slack control loop before enabling live merge behavior. The implementation PR
+for this issue should not add a live Slack app, Slack credentials, callback
+deployment, GitHub merge execution, or production auto-merge defaults. Future
+code changes should be fakeable and testable, but are intentionally deferred
+until this contract is reviewed.
 
 ## Proposed pipeline extension
 
@@ -244,7 +254,7 @@ Required Slack-originated actions:
 
 | Slack action | Pipeline command | Effect |
 |---|---|---|
-| Approve merge | `approve_merge` | Records actor/source, marks approval approved, resumes merge evaluation if other gates pass. |
+| Approve merge | `approve_merge` | Records actor/source, marks approval approved, resumes merge evaluation if other gates pass. Existing `approve` command handling should be aliased or migrated to this explicit merge command. |
 | Request changes | `request_changes` | Records feedback, comments on PR, moves pipeline back to `fix` or pauses for manual resume based on config. |
 | Pause | `pause` | Marks pipeline paused without losing state; in-flight provider stage should be cancelled safely when applicable. |
 | Cancel | `cancel` | Cancels worker/process group and records actor/source. This is terminal unless a future design adds reopen semantics. |
@@ -310,8 +320,8 @@ Future `cmd/agent-mcp` wiring should:
 
 - expose merge config on `agent_pipeline_run`;
 - include gate, approval, and merge state in `agent_pipeline_status`;
-- add command tools or extend existing tools for approval, request changes,
-  pause, cancel, resume, and feedback;
+- extend the existing `agent_pipeline_command` tool for `approve_merge`,
+  `request_changes`, `pause`, `cancel`, `resume`, and `add_feedback`;
 - keep `agent_pipeline_cancel` and `agent_pipeline_resume` behavior compatible
   with current state files.
 
