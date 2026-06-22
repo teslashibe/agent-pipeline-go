@@ -1,0 +1,104 @@
+name: agent intake trigger
+
+on:
+  issues:
+    types: [labeled, edited]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  intake:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send intake request
+        uses: actions/github-script@v7
+        env:
+          AGENT_INTAKE_URL: ${{ secrets.AGENT_INTAKE_URL }}
+          AGENT_INTAKE_TOKEN: ${{ secrets.AGENT_INTAKE_TOKEN }}
+          AGENT_INTAKE_READY_LABEL: ${{ vars.AGENT_INTAKE_READY_LABEL || 'agent:intake-ready' }}
+          AGENT_WORKSPACE_HINT: ${{ vars.AGENT_WORKSPACE_HINT }}
+          AGENT_PRIMARY_REPO: ${{ vars.AGENT_PRIMARY_REPO }}
+          AGENT_CANDIDATE_REPOS: ${{ vars.AGENT_CANDIDATE_REPOS }}
+        with:
+          script: |
+            const issue = context.payload.issue;
+            if (!issue) {
+              core.info("No issue payload; skipping intake.");
+              return;
+            }
+
+            const readyLabel = process.env.AGENT_INTAKE_READY_LABEL || "agent:intake-ready";
+            const labels = (issue.labels || []).map((label) => label.name).filter(Boolean).sort();
+            if (!labels.some((label) => label.toLowerCase() === readyLabel.toLowerCase())) {
+              core.info(`Issue does not have ${readyLabel}; skipping intake.`);
+              return;
+            }
+
+            const intakeURL = process.env.AGENT_INTAKE_URL;
+            const intakeToken = process.env.AGENT_INTAKE_TOKEN;
+            if (!intakeURL || !intakeToken) {
+              core.setFailed("AGENT_INTAKE_URL and AGENT_INTAKE_TOKEN are required.");
+              return;
+            }
+
+            const repo = `${context.repo.owner}/${context.repo.repo}`;
+            const version = issue.updated_at || context.payload.comment?.updated_at || String(context.runId);
+            const readyKey = readyLabel.replace(/^agent:/, "").replace(/[/: ]/g, "-");
+            const workspaceHint = process.env.AGENT_WORKSPACE_HINT || "";
+            const primaryRepo = process.env.AGENT_PRIMARY_REPO || repo;
+            const candidateRepos = (process.env.AGENT_CANDIDATE_REPOS || primaryRepo)
+              .split(",")
+              .map((repoName) => repoName.trim())
+              .filter(Boolean)
+              .sort();
+            const artifactURL = context.payload.comment?.html_url || issue.html_url;
+            const artifactType = context.payload.comment ? "github_comment" : "github_issue";
+            const summarySource = context.payload.comment?.body || issue.body || "";
+
+            const payload = {
+              event: "github.issue.intake_requested",
+              schema_version: "2026-06-21",
+              idempotency_key: `github:${repo}:issues/${issue.number}:${readyKey}:v${version}`,
+              source: {
+                repo,
+                issue_number: issue.number,
+                issue_url: issue.html_url,
+                title: issue.title,
+                author: issue.user?.login || "",
+                labels,
+              },
+              enrichment: {
+                status: "complete",
+                summary: summarySource.slice(0, 4000),
+                updated_at: version,
+                artifacts: [{ type: artifactType, url: artifactURL }],
+              },
+              workspace_hint: workspaceHint,
+              routing_hints: {
+                app_key: workspaceHint,
+                primary_repo: primaryRepo,
+                candidate_repos: candidateRepos,
+              },
+            };
+
+            const response = await fetch(intakeURL, {
+              method: "POST",
+              headers: {
+                "authorization": `Bearer ${intakeToken}`,
+                "content-type": "application/json",
+                "x-agent-idempotency-key": payload.idempotency_key,
+              },
+              body: JSON.stringify(payload),
+            });
+
+            if (!response.ok) {
+              const body = await response.text();
+              core.setFailed(`Intake request failed: ${response.status} ${body.slice(0, 500)}`);
+              return;
+            }
+
+            core.info(`Intake request accepted for ${repo}#${issue.number}.`);

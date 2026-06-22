@@ -110,6 +110,16 @@ GitHub repos in `owner/name` form, all required role mappings, and pipeline
 defaults. The parser in `workspace.go` validates the checked-in registry and can
 be reused by intake or handoff code before starting a pipeline.
 
+## Intake Trigger Contract
+
+The GitHub Action intake trigger is documented in
+[`docs/intake-github-action.md`](./docs/intake-github-action.md), with a copyable
+workflow sample in
+[`docs/examples/intake-trigger.yml`](./docs/examples/intake-trigger.yml). The
+trigger listens for `issues.labeled`, `issues.edited`, and
+`issue_comment.created`, but sends the intake webhook only when
+`agent:intake-ready` or the configured ready label is present.
+
 ## Prerequisites (at runtime)
 
 - `git` and `gh` (authenticated) on PATH.

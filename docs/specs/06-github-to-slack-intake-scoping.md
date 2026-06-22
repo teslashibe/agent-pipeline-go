@@ -117,6 +117,10 @@ Recommended blocking labels:
 
 The workflow should emit an intake request with this provider-neutral payload:
 
+The implemented trigger contract and copyable workflow sample live in
+[`../intake-github-action.md`](../intake-github-action.md) and
+[`../examples/intake-trigger.yml`](../examples/intake-trigger.yml).
+
 ```json
 {
   "event": "github.issue.intake_requested",
