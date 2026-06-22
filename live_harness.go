@@ -150,7 +150,7 @@ func runLiveHarnessFixture(ctx context.Context, cfg LiveHarnessConfig, report QA
 	liveHarnessGlobalMu.Lock()
 	defer liveHarnessGlobalMu.Unlock()
 
-	repoDir, err := newLiveHarnessGitRepo(cfg.RepoDir)
+	repoDir, err := newLiveHarnessGitRepo()
 	if err != nil {
 		return liveHarnessFailed(report, "Create fixture git repository", err)
 	}
@@ -654,10 +654,7 @@ func (h *liveHarnessSlack) UpdateParent(SlackThreadRef, IntakeState) error {
 	return nil
 }
 
-func newLiveHarnessGitRepo(existing string) (string, error) {
-	if strings.TrimSpace(existing) != "" {
-		return existing, nil
-	}
+func newLiveHarnessGitRepo() (string, error) {
 	root, err := os.MkdirTemp("", "agent-live-harness-repo-*")
 	if err != nil {
 		return "", err

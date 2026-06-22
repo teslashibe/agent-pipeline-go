@@ -2,6 +2,8 @@ package pipeline
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +50,34 @@ func TestRunLiveHarnessLaneFixtureModePasses(t *testing.T) {
 	}
 	if !sawRelease {
 		t.Fatalf("assertions missing release handoff: %#v", report.Assertions)
+	}
+}
+
+func TestRunLiveHarnessLaneFixtureModeIgnoresConfiguredRepoDir(t *testing.T) {
+	now := time.Date(2026, 6, 22, 17, 15, 0, 0, time.UTC)
+	callerRepo := t.TempDir()
+	report, err := RunLiveHarnessLane(context.Background(), LiveHarnessConfig{
+		RepoDir:        callerRepo,
+		TargetStateDir: t.TempDir(),
+		Now:            now,
+	})
+	if err != nil {
+		t.Fatalf("RunLiveHarnessLane: %v", err)
+	}
+	fixtureRepo := ""
+	for _, artifact := range report.Artifacts {
+		if artifact.Name == "fixture-repo" {
+			fixtureRepo = artifact.Path
+		}
+	}
+	if fixtureRepo == "" {
+		t.Fatalf("fixture repo artifact missing: %#v", report.Artifacts)
+	}
+	if fixtureRepo == callerRepo || strings.HasPrefix(fixtureRepo, callerRepo+string(os.PathSeparator)) {
+		t.Fatalf("fixture repo = %q, want isolated from caller repo %q", fixtureRepo, callerRepo)
+	}
+	if _, err := os.Stat(filepath.Join(callerRepo, ".git")); !os.IsNotExist(err) {
+		t.Fatalf("caller repo was mutated; .git stat err = %v", err)
 	}
 }
 
