@@ -74,6 +74,17 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("pipeline_id", mcp.Required()),
 	), handlePipelineResume)
 
+	s.AddTool(mcp.NewTool("agent_pipeline_command",
+		mcp.WithDescription("Apply an audited pipeline command shared with Slack actions."),
+		mcp.WithString("pipeline_id", mcp.Required()),
+		mcp.WithString("command", mcp.Required(), mcp.Enum("approve", "request_changes", "pause", "cancel", "resume")),
+		mcp.WithString("action_id"),
+		mcp.WithString("body"),
+		mcp.WithString("slack_user_id"),
+		mcp.WithString("github_login"),
+		mcp.WithString("role"),
+	), handlePipelineCommand)
+
 	s.AddTool(mcp.NewTool("agent_auth_status",
 		mcp.WithDescription("Check provider authentication status."),
 		mcp.WithString("provider"),
@@ -179,6 +190,42 @@ func handlePipelineResume(ctx context.Context, req mcp.CallToolRequest) (*mcp.Ca
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	return jsonResult(map[string]any{"pipeline_id": id, "status": "running"})
+}
+
+func handlePipelineCommand(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	id, err := req.RequireString("pipeline_id")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	command, err := req.RequireString("command")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	actionID := req.GetString("action_id", "")
+	if actionID == "" {
+		actionID = fmt.Sprintf("mcp_%s_%d", command, time.Now().UnixNano())
+	}
+	role := req.GetString("role", pipeline.IntakeRoleMaintainer)
+	result, err := pipeline.NewDiskStore().ApplyPipelineCommand(id, pipeline.PipelineCommandInput{
+		ActionID: actionID,
+		Command:  pipeline.PipelineCommand(command),
+		Body:     req.GetString("body", ""),
+		Now:      time.Now(),
+		Actor: pipeline.SlackActor{
+			SlackUserID: firstNonEmpty(req.GetString("slack_user_id", ""), "mcp"),
+			GitHubLogin: firstNonEmpty(req.GetString("github_login", ""), "mcp"),
+			Roles:       []string{role},
+		},
+	})
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if result.Resume {
+		if err := startWorker(id, true); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+	}
+	return jsonResult(result)
 }
 
 func handleAuthStatus(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

@@ -80,6 +80,8 @@ type AuditEvent struct {
 	Source         string    `json:"source"`
 	Action         string    `json:"action"`
 	IntakeID       string    `json:"intake_id"`
+	PipelineID     string    `json:"pipeline_id,omitempty"`
+	PRNumber       int       `json:"pr_number,omitempty"`
 	SourceRepo     string    `json:"source_repo"`
 	SourceIssue    int       `json:"source_issue"`
 	SlackTeam      string    `json:"slack_team,omitempty"`

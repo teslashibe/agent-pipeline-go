@@ -20,10 +20,25 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 		t.Fatalf("config = %#v", gotCfg)
 	}
 	st := &PipelineState{
-		ID:              "p1",
-		Repo:            "o/r",
-		Issue:           7,
-		Status:          "running",
+		ID:               "p1",
+		Repo:             "o/r",
+		Issue:            7,
+		Status:           "running",
+		Version:          2,
+		Slack:            SlackThreadRef{TeamID: "T123", ChannelID: "C123", ThreadTS: "1710000000.000100"},
+		Approval:         &PipelineApprovalState{Status: PipelineApprovalApproved, Actor: "octo"},
+		Checks:           &PipelineCheckSummary{Status: "passed", Passed: true},
+		MergeEligibility: &PipelineMergeEligibility{Eligible: true},
+		ProcessedActions: map[string]PipelineCommandResult{
+			"act_approve": {ActionID: "act_approve", Command: PipelineCommandApprove, Status: "handled"},
+		},
+		AuditEvents: []AuditEvent{{
+			ID:         "audit_1",
+			Source:     "slack",
+			Action:     "approve",
+			PipelineID: "p1",
+			SlackTeam:  "T123",
+		}},
 		ReviewRawOutput: "raw review output",
 		Handoff: &HandoffDiagnostics{
 			LocalHead:         "local",
@@ -40,6 +55,12 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 	roundTrip, ok := d.ReadState("p1")
 	if !ok || roundTrip.ReviewRawOutput != "raw review output" {
 		t.Fatalf("raw review output round trip = %#v ok=%v", roundTrip, ok)
+	}
+	if roundTrip.Slack.TeamID != "T123" || roundTrip.Approval == nil || roundTrip.Approval.Status != PipelineApprovalApproved || roundTrip.Checks == nil || !roundTrip.Checks.Passed || roundTrip.MergeEligibility == nil || !roundTrip.MergeEligibility.Eligible {
+		t.Fatalf("pipeline slack/check/approval round trip = %#v", roundTrip)
+	}
+	if len(roundTrip.AuditEvents) != 1 || roundTrip.AuditEvents[0].PipelineID != "p1" || roundTrip.ProcessedActions["act_approve"].Command != PipelineCommandApprove {
+		t.Fatalf("pipeline audit/action round trip = audit %#v actions %#v", roundTrip.AuditEvents, roundTrip.ProcessedActions)
 	}
 	if roundTrip.Handoff == nil || roundTrip.Handoff.LocalHead != "local" || roundTrip.Handoff.RemoteHead != "remote" || roundTrip.Handoff.BaseHead != "base" || roundTrip.Handoff.BehindBy != 1 || roundTrip.Handoff.SuggestedRecovery == "" {
 		t.Fatalf("handoff round trip = %#v", roundTrip.Handoff)

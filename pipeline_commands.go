@@ -1,0 +1,291 @@
+package pipeline
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+type PipelineCommand string
+
+const (
+	PipelineCommandApprove        PipelineCommand = "approve"
+	PipelineCommandRequestChanges PipelineCommand = "request_changes"
+	PipelineCommandPause          PipelineCommand = "pause"
+	PipelineCommandCancel         PipelineCommand = "cancel"
+	PipelineCommandResume         PipelineCommand = "resume"
+)
+
+const (
+	PipelineApprovalPending          = "pending"
+	PipelineApprovalApproved         = "approved"
+	PipelineApprovalChangesRequested = "changes_requested"
+)
+
+type PipelineCommandResult struct {
+	ActionID   string          `json:"action_id"`
+	Command    PipelineCommand `json:"command"`
+	Status     string          `json:"status"`
+	State      string          `json:"state"`
+	Stage      string          `json:"stage,omitempty"`
+	Message    string          `json:"message,omitempty"`
+	Resume     bool            `json:"resume,omitempty"`
+	Cancel     bool            `json:"cancel,omitempty"`
+	Reevaluate bool            `json:"reevaluate,omitempty"`
+}
+
+type PipelineCommandInput struct {
+	ActionID string
+	Command  PipelineCommand
+	Actor    SlackActor
+	Body     string
+	Slack    SlackThreadRef
+	Now      time.Time
+}
+
+type PipelineApprovalState struct {
+	Status    string    `json:"status"`
+	Actor     string    `json:"actor,omitempty"`
+	Source    string    `json:"source,omitempty"`
+	DecidedAt time.Time `json:"decided_at,omitempty"`
+	Feedback  string    `json:"feedback,omitempty"`
+}
+
+type PipelineCheckSummary struct {
+	Status         string    `json:"status,omitempty"`
+	Passed         bool      `json:"passed"`
+	Failed         bool      `json:"failed"`
+	EvaluatedAt    time.Time `json:"evaluated_at,omitempty"`
+	BlockingReason string    `json:"blocking_reason,omitempty"`
+}
+
+type PipelineMergeEligibility struct {
+	Eligible bool      `json:"eligible"`
+	Reason   string    `json:"reason,omitempty"`
+	Updated  time.Time `json:"updated,omitempty"`
+}
+
+func HandlePipelineCommand(state *PipelineState, input PipelineCommandInput) (PipelineCommandResult, error) {
+	if state == nil {
+		return PipelineCommandResult{}, fmt.Errorf("pipeline command: state is required")
+	}
+	actionID := strings.TrimSpace(input.ActionID)
+	if actionID == "" {
+		return PipelineCommandResult{}, fmt.Errorf("pipeline command: action ID is required")
+	}
+	if state.ProcessedActions != nil {
+		if result, ok := state.ProcessedActions[actionID]; ok {
+			result.Status = "duplicate"
+			return result, nil
+		}
+	}
+	if err := authorizePipelineCommand(input.Command, input.Actor); err != nil {
+		return PipelineCommandResult{}, err
+	}
+	if err := validatePipelineCommandState(input.Command, state.Status); err != nil {
+		return PipelineCommandResult{}, err
+	}
+
+	now := input.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if state.Approval == nil {
+		state.Approval = &PipelineApprovalState{Status: PipelineApprovalPending}
+	}
+	result := PipelineCommandResult{
+		ActionID: actionID,
+		Command:  input.Command,
+		Status:   "handled",
+		State:    state.Status,
+		Stage:    state.Stage,
+		Message:  pipelineCommandMessage(input.Command),
+	}
+	switch input.Command {
+	case PipelineCommandApprove:
+		state.Approval.Status = PipelineApprovalApproved
+		state.Approval.Actor = input.Actor.GitHubLogin
+		state.Approval.Source = "slack"
+		state.Approval.DecidedAt = now
+		state.Approval.Feedback = strings.TrimSpace(input.Body)
+		state.MergeEligibility = EvaluatePipelineMergeEligibility(state, now)
+		recordPipelineEvent(state, PipelineEventApproved, "approved from Slack", now)
+		result.Reevaluate = true
+	case PipelineCommandRequestChanges:
+		state.Approval.Status = PipelineApprovalChangesRequested
+		state.Approval.Actor = input.Actor.GitHubLogin
+		state.Approval.Source = "slack"
+		state.Approval.DecidedAt = now
+		state.Approval.Feedback = strings.TrimSpace(input.Body)
+		state.Status = "paused"
+		state.Stage = "fix"
+		state.Error = "changes requested from Slack"
+		recordPipelineEvent(state, PipelineEventChangesRequested, "changes requested from Slack", now)
+	case PipelineCommandPause:
+		if state.Status != "paused" {
+			state.PreviousStatus = state.Status
+		}
+		state.Status = "paused"
+		state.Error = firstNonEmptyIntake(strings.TrimSpace(input.Body), "paused from Slack")
+		recordPipelineEvent(state, PipelineEventPaused, state.Error, now)
+	case PipelineCommandCancel:
+		state.Status = "cancelled"
+		nowCopy := now
+		state.EndedAt = &nowCopy
+		state.Error = firstNonEmptyIntake(strings.TrimSpace(input.Body), "cancelled from Slack")
+		recordPipelineEvent(state, PipelineEventCancelled, state.Error, now)
+		result.Cancel = true
+	case PipelineCommandResume:
+		state.Status = "running"
+		state.Error = ""
+		state.EndedAt = nil
+		recordPipelineEvent(state, PipelineEventStageChanged, "pipeline resume requested from Slack", now)
+		result.Resume = true
+	}
+	state.Version++
+	state.UpdatedAt = now
+	updatePipelineSlackRef(state, input.Slack, actionID)
+	result.State = state.Status
+	result.Stage = state.Stage
+	if state.ProcessedActions == nil {
+		state.ProcessedActions = make(map[string]PipelineCommandResult)
+	}
+	state.ProcessedActions[actionID] = result
+	state.AuditEvents = append(state.AuditEvents, pipelineAuditEvent(state, input, now))
+	return result, nil
+}
+
+func EvaluatePipelineMergeEligibility(state *PipelineState, now time.Time) *PipelineMergeEligibility {
+	if state == nil {
+		return nil
+	}
+	reason := ""
+	eligible := true
+	if state.PRNumber == 0 {
+		eligible = false
+		reason = "PR has not been opened"
+	} else if state.Review == nil {
+		eligible = false
+		reason = "review has not completed"
+	} else if !state.Review.AllMet {
+		eligible = false
+		reason = "review verdict has blocking findings"
+	} else if state.Checks != nil && state.Checks.Failed {
+		eligible = false
+		reason = firstNonEmptyIntake(state.Checks.BlockingReason, "checks failed")
+	} else if state.Approval == nil || state.Approval.Status != PipelineApprovalApproved {
+		eligible = false
+		reason = "approval is pending"
+	}
+	return &PipelineMergeEligibility{Eligible: eligible, Reason: reason, Updated: now}
+}
+
+func authorizePipelineCommand(command PipelineCommand, actor SlackActor) error {
+	allowed := allowedRolesForPipelineCommand(command)
+	if len(allowed) == 0 {
+		return fmt.Errorf("pipeline auth: unknown command %q", command)
+	}
+	if strings.TrimSpace(actor.SlackUserID) == "" || strings.TrimSpace(actor.GitHubLogin) == "" {
+		return fmt.Errorf("pipeline auth: slack user is not mapped to a GitHub identity")
+	}
+	for _, role := range allowed {
+		if stringInSlice(actor.Roles, role) {
+			return nil
+		}
+	}
+	return fmt.Errorf("pipeline auth: %s is not allowed to run %s", actor.SlackUserID, command)
+}
+
+func allowedRolesForPipelineCommand(command PipelineCommand) []string {
+	switch command {
+	case PipelineCommandApprove, PipelineCommandRequestChanges:
+		return []string{IntakeRoleMaintainer, IntakeRoleProductOwner}
+	case PipelineCommandPause, PipelineCommandCancel, PipelineCommandResume:
+		return []string{IntakeRoleMaintainer, IntakeRoleProductOwner, IntakeRolePipelineRunner}
+	default:
+		return nil
+	}
+}
+
+func validatePipelineCommandState(command PipelineCommand, status string) error {
+	switch command {
+	case PipelineCommandResume:
+		if status == "paused" || status == "failed" {
+			return nil
+		}
+	case PipelineCommandPause:
+		if !isTerminalPipelineStatus(status) {
+			return nil
+		}
+	case PipelineCommandCancel:
+		if status != "completed" && status != "cancelled" {
+			return nil
+		}
+	case PipelineCommandApprove, PipelineCommandRequestChanges:
+		if status == "running" || status == "paused" || status == "completed" {
+			return nil
+		}
+	}
+	return fmt.Errorf("pipeline command: %s is not allowed from state %s", command, status)
+}
+
+func isTerminalPipelineStatus(status string) bool {
+	return status == "completed" || status == "cancelled"
+}
+
+func pipelineCommandMessage(command PipelineCommand) string {
+	switch command {
+	case PipelineCommandApprove:
+		return "pipeline approved"
+	case PipelineCommandRequestChanges:
+		return "changes requested"
+	case PipelineCommandPause:
+		return "pipeline paused"
+	case PipelineCommandCancel:
+		return "pipeline cancelled"
+	case PipelineCommandResume:
+		return "pipeline resume requested"
+	default:
+		return string(command)
+	}
+}
+
+func updatePipelineSlackRef(state *PipelineState, slack SlackThreadRef, actionID string) {
+	if slack.TeamID != "" {
+		state.Slack.TeamID = slack.TeamID
+	}
+	if slack.ChannelID != "" {
+		state.Slack.ChannelID = slack.ChannelID
+	}
+	if slack.ThreadTS != "" {
+		state.Slack.ThreadTS = slack.ThreadTS
+	}
+	if slack.ParentTS != "" {
+		state.Slack.ParentTS = slack.ParentTS
+	}
+	if slack.Permalink != "" {
+		state.Slack.Permalink = slack.Permalink
+	}
+	state.Slack.LastActionID = actionID
+}
+
+func pipelineAuditEvent(state *PipelineState, input PipelineCommandInput, now time.Time) AuditEvent {
+	return AuditEvent{
+		ID:             fmt.Sprintf("audit_%d", len(state.AuditEvents)+1),
+		Time:           now,
+		Source:         "slack",
+		Action:         string(input.Command),
+		PipelineID:     state.ID,
+		PRNumber:       state.PRNumber,
+		SourceRepo:     state.Repo,
+		SourceIssue:    state.Issue,
+		SlackTeam:      state.Slack.TeamID,
+		SlackChannel:   state.Slack.ChannelID,
+		SlackThreadTS:  firstNonEmptyIntake(state.Slack.ThreadTS, state.Slack.ParentTS),
+		SlackUser:      input.Actor.SlackUserID,
+		GitHubLogin:    input.Actor.GitHubLogin,
+		Role:           input.Actor.PrimaryRole(allowedRolesForPipelineCommand(input.Command)),
+		ResultingState: state.Status,
+		Body:           strings.TrimSpace(input.Body),
+	}
+}
