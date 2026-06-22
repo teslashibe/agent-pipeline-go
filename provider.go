@@ -36,6 +36,7 @@ type StageResult struct {
 }
 
 var ErrRateLimited = errors.New("agent: rate limited")
+var ErrReviewVerdictInvalid = errors.New("agent: invalid review verdict")
 
 func BuildAgent(p Provider, model string, mode StageMode) (codegen.Agent, []codegen.RunOption, error) {
 	provider := normalizeProvider(p)
@@ -116,18 +117,69 @@ func runProviderStage(ctx context.Context, cfg PipelineConfig, stage, workDir, p
 	opts = append(opts, codegen.WithTimeout(cfg.StageTimeout))
 
 	if stage == "review" {
-		var verdict ReviewVerdict
-		err := codegen.RunJSON(ctx, agent, prompt, workDir, &verdict, opts...)
-		b, _ := json.Marshal(verdict)
-		if err != nil {
-			if IsRateLimitError(cfg.Provider, err.Error()) {
-				return &StageResult{Result: err.Error(), StructuredOutput: b}, fmt.Errorf("%w: %s", ErrRateLimited, err.Error())
-			}
-			return &StageResult{Result: err.Error(), StructuredOutput: b}, err
-		}
-		return &StageResult{Result: string(b), StructuredOutput: b}, nil
+		return runReviewStage(ctx, cfg, agent, prompt, workDir, opts...)
 	}
 
+	return runAgentStageOnce(ctx, cfg, agent, stage, workDir, prompt, opts...)
+}
+
+func runReviewStage(ctx context.Context, cfg PipelineConfig, agent codegen.Agent, prompt, workDir string, opts ...codegen.RunOption) (*StageResult, error) {
+	first, err := runAgentStageOnce(ctx, cfg, agent, "review", workDir, prompt, opts...)
+	if err != nil {
+		return first, err
+	}
+
+	if verdict, perr := parseReviewVerdictResult(first); perr == nil {
+		return reviewStageSuccess(first, verdict), nil
+	} else {
+		strictPrompt := prompt + strictReviewJSONRetryInstructions
+		second, err := runAgentStageOnce(ctx, cfg, agent, "review", workDir, strictPrompt, opts...)
+		if err != nil {
+			return second, err
+		}
+		if verdict, retryErr := parseReviewVerdictResult(second); retryErr == nil {
+			return reviewStageSuccess(second, verdict), nil
+		} else {
+			raw := combineReviewRawOutputs(first.Output, second.Output)
+			second.Output = raw
+			second.Result = strings.TrimSpace(raw)
+			return second, fmt.Errorf("%w: could not parse ReviewVerdict JSON object after strict retry: first attempt: %v; strict retry: %v; raw output length %d", ErrReviewVerdictInvalid, perr, retryErr, len(raw))
+		}
+	}
+}
+
+func reviewStageSuccess(res *StageResult, verdict *ReviewVerdict) *StageResult {
+	if res == nil {
+		res = &StageResult{}
+	}
+	b, _ := json.Marshal(verdict)
+	res.StructuredOutput = b
+	res.Result = string(b)
+	return res
+}
+
+func combineReviewRawOutputs(first, second string) string {
+	first = strings.TrimSpace(first)
+	second = strings.TrimSpace(second)
+	if first == "" {
+		return second
+	}
+	if second == "" {
+		return first
+	}
+	return first + "\n\n--- strict review retry raw output ---\n\n" + second
+}
+
+const strictReviewJSONRetryInstructions = `
+
+The previous review response was not a valid ReviewVerdict JSON object.
+Retry now with exactly one top-level JSON object and nothing else:
+- Do not return an array, string, number, boolean, or null.
+- Do not wrap the object in markdown fences or prose.
+- Use exactly these top-level fields: all_met, summary, acceptance_criteria, blocking_issues, suggestions.
+`
+
+func runAgentStageOnce(ctx context.Context, cfg PipelineConfig, agent codegen.Agent, stage, workDir, prompt string, opts ...codegen.RunOption) (*StageResult, error) {
 	res, err := agent.Run(ctx, prompt, workDir, opts...)
 	out := strings.TrimSpace(res.Output)
 	sr := &StageResult{Result: out, Output: res.Output, ExitCode: res.ExitCode}
