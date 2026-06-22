@@ -30,6 +30,9 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 	if states := d.ListStates(); len(states) != 1 {
 		t.Fatalf("ListStates len = %d, want 1", len(states))
 	}
+	if got := d.StateFilePath("p1"); got == "" || got == d.Dir() {
+		t.Fatalf("StateFilePath = %q", got)
+	}
 	if !d.Cancel("p1") {
 		t.Fatal("Cancel returned false")
 	}

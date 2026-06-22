@@ -13,6 +13,10 @@ func TestCommandSourcesPresent(t *testing.T) {
 		"cmd/agent-mcp/main.go",
 		"cmd/agent-mcp/detached_darwin.go",
 		"cmd/agent-mcp-worker/main.go",
+		"cmd/agent-dashboard/main.go",
+		"cmd/agent-dashboard/static/index.html",
+		"cmd/agent-dashboard/static/styles.css",
+		"cmd/agent-dashboard/static/app.js",
 	} {
 		path := path
 		t.Run(path, func(t *testing.T) {
