@@ -71,6 +71,13 @@ type IntakeRoutingHints struct {
 	CandidateRepos []string `json:"candidate_repos,omitempty"`
 }
 
+type IntakeService struct {
+	Store      *IntakeDiskStore
+	Workspaces *WorkspaceRegistry
+	Slack      SlackIntakeClient
+	Now        func() time.Time
+}
+
 // BuildIntakeRequest returns a payload only when the configured intake-ready
 // label is present. The boolean is false when the event should be ignored.
 func BuildIntakeRequest(in IntakeBuildInput) (*IntakeRequest, bool, error) {
@@ -123,6 +130,120 @@ func BuildIntakeRequest(in IntakeBuildInput) (*IntakeRequest, bool, error) {
 	return req, true, nil
 }
 
+// OpenOrResumeSlackThread accepts a provider-neutral intake request and creates
+// or resumes the persisted Slack scoping state for the source issue.
+func (s IntakeService) OpenOrResumeSlackThread(req IntakeRequest) (*IntakeState, bool, error) {
+	if strings.TrimSpace(req.Source.Repo) == "" || req.Source.IssueNumber <= 0 {
+		return nil, false, errors.New("intake: source repo and issue number are required")
+	}
+	if strings.TrimSpace(req.IdempotencyKey) == "" {
+		return nil, false, errors.New("intake: idempotency key is required")
+	}
+	if s.Store == nil {
+		return nil, false, errors.New("intake: store is required")
+	}
+	if s.Slack == nil {
+		return nil, false, errors.New("intake: slack client is required")
+	}
+	now := time.Now()
+	if s.Now != nil {
+		now = s.Now()
+	}
+	if existing, ok := s.Store.FindBySource(req.Source.Repo, req.Source.IssueNumber); ok {
+		if existing.ProcessedActions == nil {
+			existing.ProcessedActions = map[string]IntakeCommandResult{}
+		}
+		if _, seen := existing.ProcessedActions[req.IdempotencyKey]; seen {
+			return existing, true, nil
+		}
+		existing.ProcessedActions[req.IdempotencyKey] = IntakeCommandResult{
+			ActionID: req.IdempotencyKey,
+			Command:  "github_intake_request",
+			Status:   "handled",
+			State:    existing.Status,
+			Message:  "intake request resumed existing Slack thread",
+		}
+		existing.AuditEvents = append(existing.AuditEvents, AuditEvent{
+			ID:             fmt.Sprintf("audit_%d", len(existing.AuditEvents)+1),
+			Time:           now,
+			Source:         "github",
+			Action:         "intake_request_resumed",
+			IntakeID:       existing.ID,
+			SourceRepo:     existing.SourceRepo,
+			SourceIssue:    existing.SourceIssue,
+			SlackTeam:      existing.Slack.TeamID,
+			SlackChannel:   existing.Slack.ChannelID,
+			SlackThreadTS:  firstNonEmptyIntake(existing.Slack.ThreadTS, existing.Slack.ParentTS),
+			ResultingState: existing.Status,
+			Body:           req.IdempotencyKey,
+		})
+		if existing.Status == IntakeStatusEnriched {
+			existing.Status = IntakeStatusScoping
+			existing.Version++
+		}
+		if err := s.Store.WriteState(existing); err != nil {
+			return nil, false, err
+		}
+		return existing, true, nil
+	}
+
+	workspace, err := s.resolveWorkspace(req)
+	if err != nil {
+		return nil, false, err
+	}
+	thread, err := s.Slack.PostParent(req, *workspace)
+	if err != nil {
+		return nil, false, err
+	}
+	id := intakeStateID(req.Source.Repo, req.Source.IssueNumber)
+	state := &IntakeState{
+		ID:                   id,
+		SourceRepo:           strings.TrimSpace(req.Source.Repo),
+		SourceIssue:          req.Source.IssueNumber,
+		SourceIssueURL:       strings.TrimSpace(req.Source.IssueURL),
+		SourceTitle:          strings.TrimSpace(req.Source.Title),
+		IntakeIdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
+		AppKey:               strings.TrimSpace(workspace.ID),
+		Status:               IntakeStatusScoping,
+		Version:              1,
+		Slack:                thread,
+		RepoImpacts: []RepoImpact{{
+			Repo:      strings.TrimSpace(workspace.PrimaryRepo),
+			Role:      "primary",
+			OwnerRole: IntakeRoleMaintainer,
+		}},
+		ProcessedActions: map[string]IntakeCommandResult{
+			req.IdempotencyKey: {
+				ActionID: req.IdempotencyKey,
+				Command:  "github_intake_request",
+				Status:   "handled",
+				State:    IntakeStatusScoping,
+				Message:  "Slack scoping thread opened",
+			},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+		AuditEvents: []AuditEvent{{
+			ID:             "audit_1",
+			Time:           now,
+			Source:         "github",
+			Action:         "intake_request_opened",
+			IntakeID:       id,
+			SourceRepo:     strings.TrimSpace(req.Source.Repo),
+			SourceIssue:    req.Source.IssueNumber,
+			SlackTeam:      thread.TeamID,
+			SlackChannel:   thread.ChannelID,
+			SlackThreadTS:  firstNonEmptyIntake(thread.ThreadTS, thread.ParentTS),
+			ResultingState: IntakeStatusScoping,
+			Body:           req.IdempotencyKey,
+		}},
+	}
+	if err := s.Store.WriteState(state); err != nil {
+		return nil, false, err
+	}
+	return state, false, nil
+}
+
 func hasLabel(labels []string, want string) bool {
 	want = strings.TrimSpace(want)
 	for _, label := range labels {
@@ -141,6 +262,33 @@ func intakeIdempotencyKey(repo string, issueNumber int, readyLabel, version stri
 	label := strings.TrimPrefix(strings.TrimSpace(readyLabel), "agent:")
 	label = strings.NewReplacer("/", "-", " ", "-", ":", "-").Replace(label)
 	return fmt.Sprintf("github:%s:issues/%d:%s:%s", strings.TrimSpace(repo), issueNumber, label, version)
+}
+
+func (s IntakeService) resolveWorkspace(req IntakeRequest) (*Workspace, error) {
+	if s.Workspaces == nil {
+		return nil, errors.New("intake: workspace registry is required")
+	}
+	if hint := firstNonEmptyIntake(req.WorkspaceHint, req.RoutingHints.AppKey); hint != "" {
+		return s.Workspaces.Workspace(hint)
+	}
+	var matches []*Workspace
+	for i := range s.Workspaces.Workspaces {
+		w := &s.Workspaces.Workspaces[i]
+		if w.PrimaryRepo == req.Source.Repo || stringInSlice(w.DependencyRepos, req.Source.Repo) {
+			matches = append(matches, w)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return nil, fmt.Errorf("intake: source repo %q matches multiple workspaces; app key is required", req.Source.Repo)
+	}
+	return nil, fmt.Errorf("intake: no workspace route for %q", req.Source.Repo)
+}
+
+func intakeStateID(repo string, issueNumber int) string {
+	return fmt.Sprintf("intake-%s-%d", strings.NewReplacer("/", "-").Replace(strings.TrimSpace(repo)), issueNumber)
 }
 
 func workspaceCandidateRepos(w *Workspace) []string {
