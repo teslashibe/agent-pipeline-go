@@ -109,6 +109,11 @@ type DashboardPipeline struct {
 	ReviewOutputSummary string              `json:"review_output_summary,omitempty"`
 	HandoffSummary      string              `json:"handoff_summary,omitempty"`
 	Handoff             *HandoffDiagnostics `json:"handoff,omitempty"`
+	ReleaseTag          string              `json:"release_tag,omitempty"`
+	ReleaseStage        string              `json:"release_stage,omitempty"`
+	ReleaseStatus       string              `json:"release_status,omitempty"`
+	ReleaseDeploymentID string              `json:"release_deployment_id,omitempty"`
+	ReleaseSummary      string              `json:"release_summary,omitempty"`
 	BlockingIssues      []string            `json:"blocking_issues,omitempty"`
 }
 
@@ -248,7 +253,7 @@ func (c DashboardCollector) Collect(ctx context.Context) (*DashboardSnapshot, er
 			snap.RunningCount++
 		}
 		if dashboardPipelineBlocks(item) {
-			summary := firstNonEmptyDashboard(item.HandoffSummary, item.ReviewOutputSummary, item.ErrorSummary, strings.Join(item.BlockingIssues, "; "), item.WorkerStatus, item.DisplayStatus)
+			summary := firstNonEmptyDashboard(item.ReleaseSummary, item.HandoffSummary, item.ReviewOutputSummary, item.ErrorSummary, strings.Join(item.BlockingIssues, "; "), item.WorkerStatus, item.DisplayStatus)
 			snap.Blockers = append(snap.Blockers, DashboardBlocker{
 				Source:    "pipeline",
 				Pipeline:  item.ID,
@@ -285,6 +290,7 @@ func dashboardSupervisorSummary(report SupervisorReport) DashboardSupervisor {
 func dashboardPipelineFromState(store *DiskStore, st *PipelineState, errLimit int) DashboardPipeline {
 	summary, truncated := summarizeDashboardError(st.Error, errLimit)
 	handoffSummary := summarizeHandoffDiagnostics(st.Handoff, errLimit)
+	releaseSummary := summarizeReleaseState(st.Release, errLimit)
 	reviewOutputSummary := summarizeReviewOutputDiagnostics(st.ReviewOutput, errLimit)
 	recoverySummary := summarizePipelineRecovery(st.Recovery, errLimit)
 	blockers := append([]string(nil), reviewBlockingIssues(st)...)
@@ -315,6 +321,11 @@ func dashboardPipelineFromState(store *DiskStore, st *PipelineState, errLimit in
 		ReviewOutputSummary: reviewOutputSummary,
 		HandoffSummary:      handoffSummary,
 		Handoff:             st.Handoff,
+		ReleaseTag:          releaseTag(st.Release),
+		ReleaseStage:        releaseStage(st.Release),
+		ReleaseStatus:       releaseStatus(st.Release),
+		ReleaseDeploymentID: releaseDeploymentID(st.Release),
+		ReleaseSummary:      releaseSummary,
 		BlockingIssues:      blockers,
 	}
 }
@@ -473,6 +484,9 @@ func dashboardPipelineBlocks(item DashboardPipeline) bool {
 	if item.DisplayStatus == "failed" || item.DisplayStatus == "blocked" || item.DisplayStatus == "manual_review" || item.DisplayStatus == "provider_output" {
 		return true
 	}
+	if item.ReleaseStatus == ReleaseStatusFailed || item.ReleaseStatus == ReleaseStatusEscalated || item.ReleaseStatus == ReleaseStatusRollback || item.ReleaseStatus == ReleaseStatusPendingApproval {
+		return true
+	}
 	return len(item.BlockingIssues) > 0 && (item.DisplayStatus == "running" || item.DisplayStatus == "unknown")
 }
 
@@ -537,6 +551,60 @@ func summarizePipelineRecovery(recovery *PipelineRecovery, max int) string {
 		parts = append(parts, recovery.Note)
 	}
 	return truncateRunes(strings.Join(parts, ": "), max)
+}
+
+func summarizeReleaseState(rel *ReleaseState, max int) string {
+	if rel == nil {
+		return ""
+	}
+	parts := []string{}
+	if rel.Tag != "" {
+		parts = append(parts, "tag "+rel.Tag)
+	}
+	if rel.Stage != "" {
+		parts = append(parts, "stage "+rel.Stage)
+	}
+	if rel.Status != "" {
+		parts = append(parts, "status "+rel.Status)
+	}
+	if rel.Deployment != nil && rel.Deployment.ID != "" {
+		parts = append(parts, "deployment "+rel.Deployment.ID)
+	}
+	if rel.Error != "" {
+		parts = append(parts, rel.Error)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return truncateRunes(strings.Join(parts, ": "), max)
+}
+
+func releaseTag(rel *ReleaseState) string {
+	if rel == nil {
+		return ""
+	}
+	return rel.Tag
+}
+
+func releaseStage(rel *ReleaseState) string {
+	if rel == nil {
+		return ""
+	}
+	return rel.Stage
+}
+
+func releaseStatus(rel *ReleaseState) string {
+	if rel == nil {
+		return ""
+	}
+	return rel.Status
+}
+
+func releaseDeploymentID(rel *ReleaseState) string {
+	if rel == nil || rel.Deployment == nil {
+		return ""
+	}
+	return rel.Deployment.ID
 }
 
 func workerStatus(pid int) string {

@@ -67,6 +67,10 @@ type PipelineConfig struct {
 	// Slack intake. It is persisted into PipelineState for event rendering and
 	// command audit records.
 	Slack SlackThreadRef `json:"slack,omitempty"`
+
+	// Workspace identifies the workspace registry entry used for release policy
+	// resolution. It is optional for legacy plan/code/review runs.
+	Workspace string `json:"workspace,omitempty"`
 }
 
 // PipelineState is the live status of a pipeline run.
@@ -76,7 +80,7 @@ type PipelineState struct {
 	Issue          int        `json:"issue"`
 	Status         string     `json:"status"` // running | completed | failed | cancelled | paused | manual_review | recovered
 	PreviousStatus string     `json:"previous_status,omitempty"`
-	Stage          string     `json:"stage"` // plan | code | review | fix | manual_review | pr | done
+	Stage          string     `json:"stage"` // plan | code | review | fix | manual_review | pr | release_candidate | tag_release | deploy_pipeline_started | deploy_verified | done
 	Iteration      int        `json:"iteration,omitempty"`
 	Version        int        `json:"version,omitempty"`
 	StartedAt      time.Time  `json:"started_at"`
@@ -101,6 +105,7 @@ type PipelineState struct {
 	Error string `json:"error,omitempty"`
 
 	Handoff *HandoffDiagnostics `json:"handoff,omitempty"`
+	Release *ReleaseState       `json:"release,omitempty"`
 
 	Slack            SlackThreadRef                   `json:"slack,omitempty"`
 	Checks           *PipelineCheckSummary            `json:"checks,omitempty"`
