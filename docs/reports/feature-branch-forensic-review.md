@@ -16,9 +16,9 @@ isolation, review-loop handling, provider handoff hardening, and PR body
 truncation.
 
 It is not yet deployable as a complete Slack-to-done product. Slack intake,
-Slack approval controls, workspace routing, multi-repo orchestration, k8s
-manifests, and full end-to-end harness tests are scoped and queued, but not
-implemented.
+Slack approval controls, workspace routing, multi-repo orchestration,
+supervisor queue/recovery decisions, k8s manifests, and full end-to-end harness
+tests are scoped and queued, but not fully deployed.
 
 Recommendation: keep `feat/multi-provider-pipeline` as the active integration
 branch. Do not install into Slack or deploy to `k8s-control` until issues #19
@@ -100,7 +100,8 @@ Epic: https://github.com/teslashibe/agent-pipeline-go/issues/5
 - Multi-repo child issue/PR orchestration.
 - Kubernetes manifests or Helm/Kustomize deployment.
 - Full fake-service harness proving GitHub issue -> Slack scoping -> scoped
-  ticket -> pipeline handoff -> PR -> approval/merge.
+  ticket -> supervisor queue selection -> pipeline handoff -> PR -> supervisor
+  recovery/merge-gate decision -> approval/merge.
 
 ## Issue queue
 
@@ -114,10 +115,15 @@ The remaining Slack-to-done work is split into pipeline-sized issues:
 - #24 Start pipeline from `agent:ready-for-dev` handoff.
 - #25 Orchestrate multi-repo child issues and PRs.
 - #26 Post pipeline status and approvals back to Slack.
+- #37 Add supervisor agent for queue orchestration and recovery.
 - #27 Add E2E harness tests for Slack-to-done flow.
 - #28 Add release agent for tag and k8s deployment handoff.
 
-Issue #27 should be the deploy gate before Slack installation or k8s rollout.
+Issue #27 should validate the supervised Slack-to-done flow, including
+supervisor queue ownership, dry-run decisions, stale/failed-run recovery
+classification, PR merge-gate reporting, hardening-ticket recommendation, and
+Slack/dashboard status events. It remains the deploy gate before Slack
+installation or k8s rollout.
 Issue #28 should be the release/deploy gate before any production k8s rollout.
 
 ## Risks and findings

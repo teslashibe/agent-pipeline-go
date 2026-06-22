@@ -52,6 +52,7 @@ type DashboardSnapshot struct {
 	StateDirs     []string               `json:"state_dirs,omitempty"`
 	StateSources  []DashboardStateSource `json:"state_sources,omitempty"`
 	Repo          string                 `json:"repo,omitempty"`
+	Supervisor    DashboardSupervisor    `json:"supervisor"`
 	RunningCount  int                    `json:"running_count"`
 	Pipelines     []DashboardPipeline    `json:"pipelines"`
 	QueuedIssues  []DashboardIssue       `json:"queued_issues"`
@@ -60,6 +61,14 @@ type DashboardSnapshot struct {
 	GitHubErrors  []DashboardSourceError `json:"github_errors,omitempty"`
 	QueueLabels   []string               `json:"queue_labels,omitempty"`
 	RefreshSecond int                    `json:"refresh_seconds"`
+}
+
+// DashboardSupervisor exposes the read-only supervisor dry-run summary.
+type DashboardSupervisor struct {
+	Owner         string               `json:"owner,omitempty"`
+	LastDecision  string               `json:"last_decision,omitempty"`
+	DecisionCount int                  `json:"decision_count"`
+	Decisions     []SupervisorDecision `json:"decisions,omitempty"`
 }
 
 // DashboardStateSource describes one state root used to build a snapshot.
@@ -190,11 +199,13 @@ func (c DashboardCollector) Collect(ctx context.Context) (*DashboardSnapshot, er
 		RefreshSecond: 10,
 	}
 
+	var supervisorStates []*PipelineState
 	for _, store := range stores {
 		for _, st := range store.ListStates() {
 			if st == nil {
 				continue
 			}
+			supervisorStates = append(supervisorStates, st)
 			snap.Pipelines = append(snap.Pipelines, dashboardPipelineFromState(store, st, errLimit))
 		}
 	}
@@ -222,6 +233,16 @@ func (c DashboardCollector) Collect(ctx context.Context) (*DashboardSnapshot, er
 	}
 
 	c.classifyDashboardPipelines(ctx, snap, errLimit)
+	snap.Supervisor = dashboardSupervisorSummary(EvaluateSupervisor(SupervisorSnapshot{
+		Repo:           c.Repo,
+		QueuedIssues:   snap.QueuedIssues,
+		PipelineStates: supervisorStates,
+		PRs:            snap.RecentPRs,
+	}, SupervisorConfig{
+		Repo:           c.Repo,
+		EligibleLabels: c.QueueLabels,
+		Now:            snap.GeneratedAt,
+	}))
 	for _, item := range snap.Pipelines {
 		if item.DisplayStatus == "running" {
 			snap.RunningCount++
@@ -246,6 +267,19 @@ func (c DashboardCollector) Collect(ctx context.Context) (*DashboardSnapshot, er
 		return snap.Blockers[i].UpdatedAt.After(snap.Blockers[j].UpdatedAt)
 	})
 	return snap, nil
+}
+
+func dashboardSupervisorSummary(report SupervisorReport) DashboardSupervisor {
+	decisions := append([]SupervisorDecision(nil), report.Decisions...)
+	if len(decisions) > 5 {
+		decisions = decisions[:5]
+	}
+	return DashboardSupervisor{
+		Owner:         report.CurrentOwner,
+		LastDecision:  report.LastDecision,
+		DecisionCount: len(report.Decisions),
+		Decisions:     decisions,
+	}
 }
 
 func dashboardPipelineFromState(store *DiskStore, st *PipelineState, errLimit int) DashboardPipeline {

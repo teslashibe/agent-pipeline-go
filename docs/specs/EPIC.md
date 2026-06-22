@@ -35,6 +35,7 @@ codegen-go   →   ClaudeCode | Codex | Gemini | OpenCode presets
 | 2 | #2 codegen-go: Gemini preset | `codegen-go` | #1 (shared factory/README) |
 | 3 | #3 codegen-go: OpenCode preset | `codegen-go` | #1, #2 (shared factory/README) |
 | 4 | #4 agent-pipeline-go: pipeline + MCP | this repo | tagged `codegen-go` with #1–#3 |
+| 37 | #37 agent-pipeline-go: supervisor agent | this repo | Slack callback/control work before #27 |
 
 > Issues #1–#3 are **codegen-go work** tracked from this epic for convenience.
 > They each add a case to `codegen-go`'s `NewAgent` switch and a row to its
@@ -57,6 +58,7 @@ codegen-go   →   ClaudeCode | Codex | Gemini | OpenCode presets
 - [ ] #2 merged: `codegen.NewGemini` shipping + tests.
 - [ ] #3 merged: `codegen.NewOpenCode` shipping + tests.
 - [ ] #4 merged: `agent-pipeline-go` builds, `go test ./...` green in CI without provider login/network.
+- [ ] #37 merged: supervisor dry-run queue/recovery/merge-gate decisions are documented, tested, and exposed for dashboard/MCP.
 - [ ] A live end-to-end pipeline run succeeds against a throwaway GitHub issue for **claude** and **at least one** other provider.
 - [ ] `claude-go` confirmed redundant (kept, not deleted, until parity verified).
 

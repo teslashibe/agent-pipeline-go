@@ -187,6 +187,33 @@ function renderErrors(items) {
   }
 }
 
+function renderSupervisor(supervisor) {
+  const root = byId("supervisor-decisions");
+  clear(root);
+  const decisions = supervisor?.decisions || [];
+  if (!decisions.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "No supervisor actions needed.";
+    root.appendChild(empty);
+    return;
+  }
+  for (const item of decisions) {
+    const el = document.createElement("div");
+    el.className = "item";
+    const body = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "item-title";
+    title.textContent = `${text(item.action)} ${item.issue ? `#${item.issue}` : item.pr_number ? `PR #${item.pr_number}` : ""}`;
+    const meta = document.createElement("div");
+    meta.className = "item-meta";
+    meta.textContent = `${text(item.type)} · ${text(item.repo)} · ${text(item.reason)}`;
+    body.append(title, meta);
+    el.append(body, badge(item.severity || "queued"));
+    root.appendChild(el);
+  }
+}
+
 function render(data) {
   state.refreshMs = Math.max(2000, (data.refresh_seconds || 10) * 1000);
   setText("repo", `Repo: ${text(data.repo)}`);
@@ -195,8 +222,11 @@ function render(data) {
   setText("pipeline-count", data.pipelines?.length || 0);
   setText("queue-count", data.queued_issues?.length || 0);
   setText("pr-count", data.recent_prs?.length || 0);
+  setText("supervisor-count", data.supervisor?.decision_count || 0);
+  setText("supervisor-owner", data.supervisor?.owner ? `Owner: ${data.supervisor.owner}` : "");
   setText("state-dir", data.state_dirs?.length ? data.state_dirs.join(", ") : data.state_dir || "");
   setText("queue-labels", data.queue_labels?.join(", ") || "");
+  renderSupervisor(data.supervisor || {});
   renderPipelines(data.pipelines || [], data.repo || "");
   renderIssueList("queued-issues", data.queued_issues || []);
   renderPRList("recent-prs", data.recent_prs || []);
