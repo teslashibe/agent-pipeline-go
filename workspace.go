@@ -35,7 +35,18 @@ type Workspace struct {
 	DependencyRepos  []string                  `yaml:"dependency_repos"`
 	DefaultAgentRole string                    `yaml:"default_agent_role"`
 	Roles            map[string][]string       `yaml:"roles"`
+	Ticket           WorkspaceTicketRouting    `yaml:"ticket,omitempty"`
 	Pipeline         WorkspacePipelineDefaults `yaml:"pipeline"`
+}
+
+const (
+	WorkspaceTicketModeUpdateSource = "update_source"
+	WorkspaceTicketModeChildIssue   = "child_issue"
+)
+
+// WorkspaceTicketRouting controls where the formal scoped ticket is written.
+type WorkspaceTicketRouting struct {
+	Mode string `yaml:"mode,omitempty"`
 }
 
 // WorkspacePipelineDefaults contains the subset of PipelineConfig that can be
@@ -147,10 +158,34 @@ func (w *Workspace) Validate() error {
 	if _, ok := w.Roles[w.DefaultAgentRole]; !ok {
 		return fmt.Errorf("default_agent_role %q has no role mapping", w.DefaultAgentRole)
 	}
+	if err := w.Ticket.Validate(); err != nil {
+		return fmt.Errorf("ticket: %w", err)
+	}
 	if err := w.Pipeline.Validate(); err != nil {
 		return fmt.Errorf("pipeline: %w", err)
 	}
 	return nil
+}
+
+// Validate checks scoped ticket routing for one workspace.
+func (t WorkspaceTicketRouting) Validate() error {
+	mode := strings.TrimSpace(t.Mode)
+	if mode == "" {
+		return nil
+	}
+	switch mode {
+	case WorkspaceTicketModeUpdateSource, WorkspaceTicketModeChildIssue:
+		return nil
+	default:
+		return fmt.Errorf("mode %q must be %q or %q", t.Mode, WorkspaceTicketModeUpdateSource, WorkspaceTicketModeChildIssue)
+	}
+}
+
+func (t WorkspaceTicketRouting) EffectiveMode() string {
+	if strings.TrimSpace(t.Mode) == "" {
+		return WorkspaceTicketModeUpdateSource
+	}
+	return strings.TrimSpace(t.Mode)
 }
 
 // Validate checks pipeline defaults for one workspace.

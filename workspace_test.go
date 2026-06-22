@@ -19,6 +19,8 @@ workspaces:
       scoping_agent: [codex]
       approver: [maintainer, product_owner]
       pipeline_runner: [maintainer]
+    ticket:
+      mode: update_source
     pipeline:
       provider: codex
       base_branch: main
@@ -41,6 +43,9 @@ func TestParseWorkspaceRegistry(t *testing.T) {
 	}
 	if got.Pipeline.Provider != ProviderCodex {
 		t.Fatalf("Provider = %q, want %q", got.Pipeline.Provider, ProviderCodex)
+	}
+	if got.Ticket.EffectiveMode() != WorkspaceTicketModeUpdateSource {
+		t.Fatalf("Ticket mode = %q, want %q", got.Ticket.EffectiveMode(), WorkspaceTicketModeUpdateSource)
 	}
 }
 
@@ -86,6 +91,11 @@ func TestWorkspaceRegistryValidation(t *testing.T) {
 			name:    "missing pipeline provider",
 			yaml:    strings.Replace(validWorkspaceRegistryYAML, "      provider: codex\n", "", 1),
 			wantErr: "provider is required",
+		},
+		{
+			name:    "invalid ticket mode",
+			yaml:    strings.Replace(validWorkspaceRegistryYAML, "      mode: update_source", "      mode: raw_issue", 1),
+			wantErr: "ticket: mode",
 		},
 	}
 

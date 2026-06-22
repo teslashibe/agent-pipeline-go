@@ -44,6 +44,85 @@ type IssueListOptions struct {
 	Limit  int
 }
 
+// UpdateIssue updates an issue title/body via `gh issue edit`.
+func (g *GHClient) UpdateIssue(ctx context.Context, repo string, number int, title, body string) (*Issue, error) {
+	if repo == "" {
+		return nil, errors.New("gh: repo is required")
+	}
+	if number <= 0 {
+		return nil, errors.New("gh: issue number is required")
+	}
+	args := []string{"issue", "edit", fmt.Sprintf("%d", number), "-R", repo}
+	if strings.TrimSpace(title) != "" {
+		args = append(args, "--title", title)
+	}
+	args = append(args, "--body", body)
+	if _, err := g.run(ctx, args...); err != nil {
+		return nil, err
+	}
+	return g.FetchIssue(ctx, repo, number)
+}
+
+// CreateIssue creates an issue via `gh issue create`.
+func (g *GHClient) CreateIssue(ctx context.Context, repo, title, body string, labels []string) (*Issue, error) {
+	if repo == "" {
+		return nil, errors.New("gh: repo is required")
+	}
+	if strings.TrimSpace(title) == "" {
+		return nil, errors.New("gh: issue title is required")
+	}
+	args := []string{"issue", "create", "-R", repo, "--title", title, "--body", body}
+	for _, label := range sortedLabels(labels) {
+		args = append(args, "--label", label)
+	}
+	out, err := g.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	url := strings.TrimSpace(out)
+	number := issueNumberFromURL(url)
+	if number <= 0 {
+		return &Issue{Title: title, Body: body, HTMLURL: url, URL: url, Labels: labels}, nil
+	}
+	issue, err := g.FetchIssue(ctx, repo, number)
+	if err != nil {
+		return &Issue{Number: number, Title: title, Body: body, HTMLURL: url, URL: url, Labels: labels}, nil
+	}
+	return issue, nil
+}
+
+// CommentIssue posts a comment on a GitHub issue.
+func (g *GHClient) CommentIssue(ctx context.Context, repo string, number int, body string) error {
+	if repo == "" {
+		return errors.New("gh: repo is required")
+	}
+	if number <= 0 {
+		return errors.New("gh: issue number is required")
+	}
+	_, err := g.run(ctx, "issue", "comment", fmt.Sprintf("%d", number), "-R", repo, "--body", body)
+	return err
+}
+
+// AddIssueLabels applies labels to a GitHub issue.
+func (g *GHClient) AddIssueLabels(ctx context.Context, repo string, number int, labels []string) error {
+	if repo == "" {
+		return errors.New("gh: repo is required")
+	}
+	if number <= 0 {
+		return errors.New("gh: issue number is required")
+	}
+	labels = sortedLabels(labels)
+	if len(labels) == 0 {
+		return nil
+	}
+	args := []string{"issue", "edit", fmt.Sprintf("%d", number), "-R", repo}
+	for _, label := range labels {
+		args = append(args, "--add-label", label)
+	}
+	_, err := g.run(ctx, args...)
+	return err
+}
+
 // FetchIssue retrieves an issue via `gh issue view --json`.
 func (g *GHClient) FetchIssue(ctx context.Context, repo string, number int) (*Issue, error) {
 	if repo == "" {
@@ -291,6 +370,21 @@ func prNumberFromURL(ctx context.Context, g *GHClient, repo, url string) (int, e
 		return 0, err
 	}
 	return v.Number, nil
+}
+
+func issueNumberFromURL(rawURL string) int {
+	parts := strings.Split(strings.TrimSpace(rawURL), "/")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if parts[i] == "" {
+			continue
+		}
+		var number int
+		if _, err := fmt.Sscanf(parts[i], "%d", &number); err == nil && number > 0 {
+			return number
+		}
+		return 0
+	}
+	return 0
 }
 
 func (g *GHClient) run(ctx context.Context, args ...string) (string, error) {
