@@ -7,6 +7,10 @@ rollout.
 
 ## Slack Installation
 
+Follow the production install runbook in
+[`docs/slack-production-install.md`](./slack-production-install.md), then verify
+the checklist below.
+
 - [ ] Create a Slack app for the target workspace.
 - [ ] Enable bot token scopes needed to post parent messages, replies, and
   updates in the intake channels.

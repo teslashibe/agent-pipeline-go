@@ -232,7 +232,9 @@ The presentation config is display-only; authorization always uses mapped Slack
 user IDs, GitHub logins, and neutral role identifiers persisted in state.
 
 Before installing the live Slack app or deploying to Kubernetes, complete the
-[`docs/deploy-readiness.md`](./docs/deploy-readiness.md) checklist.
+[`docs/deploy-readiness.md`](./docs/deploy-readiness.md) checklist. For the
+Slack app setup flow, use
+[`docs/slack-production-install.md`](./docs/slack-production-install.md).
 
 ## Prerequisites (at runtime)
 
