@@ -11,9 +11,8 @@ import (
 	"time"
 )
 
-// GHClient wraps the `gh` CLI for issue/PR operations. It uses the host's gh
-// auth, so no token is passed explicitly (mirrors the "logged in globally"
-// model of the claude CLI).
+// GHClient wraps the `gh` CLI for issue/PR operations. It uses the host's
+// configured gh auth, so no token is passed explicitly.
 type GHClient struct {
 	bin string
 }
