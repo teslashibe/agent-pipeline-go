@@ -50,6 +50,9 @@ a JSON output mode. They map cleanly onto `codegen.Agent`.
      trivial merge on `agent.go`'s switch and the README presets table).
 4. **Issue 04** — agent-pipeline-go: generic pipeline + multi-provider MCP server
    - Depends on a tagged `codegen-go` that includes 01–03.
+5. **Issue 37** — agent-pipeline-go: supervisor agent for queue orchestration and recovery
+   - Runs after Slack callback/control issues and before the E2E harness so the
+     harness validates supervised Slack-to-done, not only isolated workers.
 
 ## Feeding into claude-go
 

@@ -44,6 +44,7 @@ This repo now contains the generic pipeline library plus the `agent-mcp`,
 | `agent_pipeline_list` | List persisted pipeline states. |
 | `agent_pipeline_cancel` | Cancel the detached worker process group. |
 | `agent_pipeline_resume` | Resume a paused or failed pipeline. |
+| `agent_supervisor_run` | Dry-run supervisor queue, recovery, hardening, and merge-gate decisions. |
 | `agent_auth_status` | Check provider auth status. |
 | `agent_auth_login` | Run provider login where supported. |
 | `agent_auth_logout` | Run provider logout where supported. |
@@ -90,6 +91,9 @@ Dashboard configuration:
 Pipeline rows are grouped by issue. Superseded failed runs stay visible as
 historical failures, and failed runs with merged PRs or explicit closed-issue
 recovery markers are shown as recovered instead of active blockers.
+The dashboard also exposes the supervisor dry-run owner and top decisions so an
+operator can see which queued issue or recovery path the supervisor would take
+without starting workers or mutating GitHub.
 Review provider output failures are reported separately from product-code
 failures: if the review agent cannot produce a valid `ReviewVerdict` after the
 bounded JSON retry, the run enters `manual_review` with bounded raw attempts
@@ -221,6 +225,20 @@ user IDs, GitHub logins, and neutral role identifiers persisted in state.
 | `AGENT_AUTO_COMMIT_PROVIDER_CHANGES` | Set `true` to let the orchestrator stage, commit, and push provider worktree changes after successful code/fix stages. Default is conservative: disabled. |
 | `AGENT_SLACK_*` | Optional Slack HTTP server settings; see Slack HTTP Server above. |
 | `AGENT_DASHBOARD_*` | Optional read-only dashboard settings; see Local dashboard above. |
+
+## Supervisor dry run
+
+The supervisor is currently a read-only decision engine. It evaluates queue
+eligibility, active run state, recovery actions, PR merge gates, and repeated
+failure signatures, then returns a JSON report. It never starts workers, labels
+issues, comments, merges, or creates hardening tickets in this mode.
+
+```text
+agent_supervisor_run(repo="teslashibe/agent-pipeline-go", dry_run=true)
+```
+
+The same report shape feeds the dashboard supervisor summary and future Slack
+status messages.
 
 ## License
 

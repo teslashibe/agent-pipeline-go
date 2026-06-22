@@ -78,7 +78,7 @@ main {
 
 .summary {
   display: grid;
-  grid-template-columns: repeat(4, minmax(130px, 1fr));
+  grid-template-columns: repeat(5, minmax(130px, 1fr));
   gap: 12px;
 }
 
@@ -239,10 +239,17 @@ td:nth-child(8) {
 .status-draft,
 .status-cancelled,
 .status-queued,
+.status-info,
 .status-unknown {
   color: #374151;
   background: #f3f4f6;
   border-color: #e5e7eb;
+}
+
+.status-warning {
+  color: #7c2d12;
+  background: #ffedd5;
+  border-color: #fed7aa;
 }
 
 .grid {

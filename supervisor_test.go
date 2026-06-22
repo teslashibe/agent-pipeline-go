@@ -1,0 +1,146 @@
+package pipeline
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSelectSupervisorQueueRanksEligibleIssuesAndSkipsActive(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	issues := []DashboardIssue{
+		{Number: 10, Title: "low", Labels: []string{ReadyForDevLabel, "priority:low"}, UpdatedAt: now.Add(-3 * time.Hour)},
+		{Number: 11, Title: "blocked", Labels: []string{ReadyForDevLabel, "agent:blocked"}, UpdatedAt: now.Add(-4 * time.Hour)},
+		{Number: 12, Title: "active", Labels: []string{ReadyForDevLabel, "priority:high"}, UpdatedAt: now.Add(-5 * time.Hour)},
+		{Number: 13, Title: "high", Labels: []string{ReadyForDevLabel, "priority:high"}, UpdatedAt: now.Add(-time.Hour)},
+		{Number: 14, Title: "missing label", Labels: []string{"priority:high"}, UpdatedAt: now.Add(-6 * time.Hour)},
+	}
+	states := []*PipelineState{{Repo: "teslashibe/agent-pipeline-go", Issue: 12, Status: PipelineStatusRunning}}
+	queue := SelectSupervisorQueue(issues, states, SupervisorConfig{Repo: "teslashibe/agent-pipeline-go", Now: now})
+	if len(queue) != len(issues) {
+		t.Fatalf("queue len = %d, want %d", len(queue), len(issues))
+	}
+	if queue[0].Number != 13 || !queue[0].Selected {
+		t.Fatalf("selected = %#v, want issue 13", queue[0])
+	}
+	reasons := map[int]string{}
+	for _, item := range queue {
+		reasons[item.Number] = item.BlockedReason
+	}
+	if !strings.Contains(reasons[11], "blocked") {
+		t.Fatalf("blocked reason for #11 = %q", reasons[11])
+	}
+	if !strings.Contains(reasons[12], "active") {
+		t.Fatalf("blocked reason for #12 = %q", reasons[12])
+	}
+	if !strings.Contains(reasons[14], "eligible") {
+		t.Fatalf("blocked reason for #14 = %q", reasons[14])
+	}
+}
+
+func TestClassifySupervisorFailureChoosesRecoveryActions(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name       string
+		state      *PipelineState
+		wantClass  string
+		wantAction string
+	}{
+		{
+			name:       "stale running worker",
+			state:      &PipelineState{ID: "p1", Repo: "o/r", Issue: 1, Status: PipelineStatusRunning, Stage: "code", UpdatedAt: now.Add(-2 * time.Hour)},
+			wantClass:  SupervisorFailureStaleWorker,
+			wantAction: SupervisorRecoveryRetryWorker,
+		},
+		{
+			name:       "provider output manual review",
+			state:      &PipelineState{ID: "p2", Repo: "o/r", Issue: 2, Status: PipelineStatusManualReview, Stage: "review", FailureKind: PipelineFailureProviderOutput},
+			wantClass:  SupervisorFailureProviderOutput,
+			wantAction: SupervisorRecoveryRequestHumanInput,
+		},
+		{
+			name:       "handoff failure",
+			state:      &PipelineState{ID: "p3", Repo: "o/r", Issue: 3, Status: PipelineStatusFailed, Stage: "code", Handoff: &HandoffDiagnostics{SuggestedRecovery: "commit and push"}},
+			wantClass:  SupervisorFailureHandoff,
+			wantAction: SupervisorRecoveryOpenPRManually,
+		},
+		{
+			name:       "paused run",
+			state:      &PipelineState{ID: "p4", Repo: "o/r", Issue: 4, Status: PipelineStatusPaused, Stage: "approval", Error: "waiting"},
+			wantClass:  SupervisorFailureUnknown,
+			wantAction: SupervisorRecoveryResumeWorker,
+		},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := ClassifySupervisorFailure(tt.state, SupervisorConfig{Now: now, StaleAfter: 30 * time.Minute})
+			if got.FailureClass != tt.wantClass || got.RecoveryAction != tt.wantAction || got.Signature == "" {
+				t.Fatalf("classification = %#v, want class %s action %s", got, tt.wantClass, tt.wantAction)
+			}
+		})
+	}
+}
+
+func TestEvaluatePRMergeGateBlocksUnsafePRs(t *testing.T) {
+	t.Parallel()
+	gate := EvaluatePRMergeGate(PRGateInput{
+		Repo: "o/r", Number: 7, BaseBranch: "develop", CIStatus: "failed",
+		LocalVerificationStatus: "go test failed", LinkedIssue: 0,
+		ReviewPresent: true, ReviewAllMet: false, BranchFresh: false, Approved: false,
+		ChangedFiles: []string{"dist/app.js", "internal/app.go"},
+	}, SupervisorConfig{ExpectedBaseBranch: "main"})
+	if gate.Eligible {
+		t.Fatalf("gate eligible = true, want blocked")
+	}
+	for _, want := range []string{"base branch", "failed", "linked", "review", "stale", "approval", "generated junk"} {
+		if !strings.Contains(strings.Join(gate.BlockingReasons, "; "), want) {
+			t.Fatalf("blocking reasons %q missing %q", gate.BlockingReasons, want)
+		}
+	}
+
+	ok := EvaluatePRMergeGate(PRGateInput{
+		Repo: "o/r", Number: 8, BaseBranch: "main", CIStatus: "passed",
+		LocalVerificationStatus: "passed", LinkedIssue: 42,
+		ReviewPresent: true, ReviewAllMet: true, BranchFresh: true, Approved: true,
+		ChangedFiles: []string{"internal/app.go"},
+	}, SupervisorConfig{ExpectedBaseBranch: "main"})
+	if !ok.Eligible || len(ok.BlockingReasons) != 0 {
+		t.Fatalf("gate = %#v, want eligible", ok)
+	}
+}
+
+func TestPlanHardeningTicketsRequiresRepeatedSignature(t *testing.T) {
+	t.Parallel()
+	failures := []FailureClassification{
+		{Repo: "o/r", Stage: "review", FailureClass: SupervisorFailureProviderOutput, Signature: "o/r:review:provider_output", RecoveryAction: SupervisorRecoveryRequestHumanInput, HardeningEligible: true, Reason: "not json"},
+		{Repo: "o/r", Stage: "review", FailureClass: SupervisorFailureProviderOutput, Signature: "o/r:review:provider_output", RecoveryAction: SupervisorRecoveryRequestHumanInput, HardeningEligible: true, Reason: "not json"},
+		{Repo: "o/r", Stage: "code", FailureClass: SupervisorFailureHandoff, Signature: "o/r:code:handoff", RecoveryAction: SupervisorRecoveryOpenPRManually, HardeningEligible: true, Reason: "not pushed"},
+	}
+	plans := PlanHardeningTickets(failures, SupervisorConfig{HardeningThreshold: 2})
+	if len(plans) != 1 {
+		t.Fatalf("plans len = %d, want 1: %#v", len(plans), plans)
+	}
+	if !plans[0].Needed || !plans[0].DryRun || plans[0].Occurrences != 2 || !strings.Contains(plans[0].Body, "Occurrences: 2") {
+		t.Fatalf("plan = %#v", plans[0])
+	}
+}
+
+func TestEvaluateSupervisorProducesDryRunDecisions(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	report := EvaluateSupervisor(SupervisorSnapshot{
+		Repo:         "o/r",
+		QueuedIssues: []DashboardIssue{{Number: 5, Labels: []string{ReadyForDevLabel}, UpdatedAt: now}},
+		PipelineStates: []*PipelineState{{
+			ID: "pipe", Repo: "o/r", Issue: 3, Status: PipelineStatusFailed, Stage: "review", Error: "boom", UpdatedAt: now,
+		}},
+		PRGates: []PRGateInput{{Repo: "o/r", Number: 9, BaseBranch: "main", CIStatus: "passed", LocalVerificationStatus: "passed", LinkedIssue: 5, ReviewPresent: true, ReviewAllMet: true, BranchFresh: true, Approved: true}},
+	}, SupervisorConfig{Repo: "o/r", Now: now})
+	if !report.DryRun || report.CurrentOwner != "supervisor" || len(report.Decisions) < 3 {
+		t.Fatalf("report = %#v", report)
+	}
+}

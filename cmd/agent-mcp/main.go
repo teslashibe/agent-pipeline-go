@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -104,6 +105,19 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithInteger("timeout_minutes"),
 	), handleHandoffRun)
 
+	s.AddTool(mcp.NewTool("agent_supervisor_run",
+		mcp.WithDescription("Evaluate supervisor queue, recovery, hardening, and merge-gate decisions. Dry-run only by default."),
+		mcp.WithString("repo"),
+		mcp.WithString("state_dirs"),
+		mcp.WithString("state_globs"),
+		mcp.WithString("queue_labels"),
+		mcp.WithBoolean("skip_github"),
+		mcp.WithBoolean("dry_run"),
+		mcp.WithInteger("stale_after_minutes"),
+		mcp.WithInteger("hardening_threshold"),
+		mcp.WithString("expected_base_branch"),
+	), handleSupervisorRun)
+
 	s.AddTool(mcp.NewTool("agent_auth_status",
 		mcp.WithDescription("Check provider authentication status."),
 		mcp.WithString("provider"),
@@ -116,6 +130,45 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithDescription("Run provider logout where supported."),
 		mcp.WithString("provider"),
 	), handleAuthLogout)
+}
+
+func handleSupervisorRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if !req.GetBool("dry_run", true) {
+		return mcp.NewToolResultError("agent_supervisor_run is dry-run only in this implementation"), nil
+	}
+	repo := firstNonEmpty(req.GetString("repo", ""), os.Getenv("AGENT_DASHBOARD_REPO"), os.Getenv("AGENT_DEFAULT_REPO"))
+	queueLabels := splitCSVArg(firstNonEmpty(req.GetString("queue_labels", ""), os.Getenv("AGENT_DASHBOARD_QUEUE_LABELS"), "agent:ready-for-dev,agent:intake-ready,agent:scoped-ticket"))
+	collector := pipeline.DashboardCollector{
+		Repo:        repo,
+		StateDirs:   splitCSVArg(firstNonEmpty(req.GetString("state_dirs", ""), os.Getenv("AGENT_DASHBOARD_STATE_DIRS"))),
+		StateGlobs:  splitCSVArg(firstNonEmpty(req.GetString("state_globs", ""), os.Getenv("AGENT_DASHBOARD_STATE_GLOBS"))),
+		QueueLabels: queueLabels,
+		GitHub:      pipeline.NewGH(""),
+		SkipGitHub:  req.GetBool("skip_github", strings.EqualFold(os.Getenv("AGENT_DASHBOARD_SKIP_GITHUB"), "true")),
+	}
+	snap, err := collector.Collect(ctx)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	cfg := pipeline.SupervisorConfig{
+		Repo:               repo,
+		EligibleLabels:     queueLabels,
+		ExpectedBaseBranch: req.GetString("expected_base_branch", "main"),
+		Now:                snap.GeneratedAt,
+	}
+	if mins := req.GetInt("stale_after_minutes", 0); mins > 0 {
+		cfg.StaleAfter = time.Duration(mins) * time.Minute
+	}
+	if threshold := req.GetInt("hardening_threshold", 0); threshold > 0 {
+		cfg.HardeningThreshold = threshold
+	}
+	report := pipeline.EvaluateSupervisor(pipeline.SupervisorSnapshot{
+		Repo:           repo,
+		QueuedIssues:   snap.QueuedIssues,
+		PipelineStates: statesFromDashboardSnapshot(snap),
+		PRs:            snap.RecentPRs,
+	}, cfg)
+	return jsonResult(report)
 }
 
 func handleAgentRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -412,4 +465,37 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max] + "..."
+}
+
+func splitCSVArg(s string) []string {
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func statesFromDashboardSnapshot(snap *pipeline.DashboardSnapshot) []*pipeline.PipelineState {
+	if snap == nil {
+		return nil
+	}
+	out := make([]*pipeline.PipelineState, 0, len(snap.Pipelines))
+	for _, row := range snap.Pipelines {
+		if strings.TrimSpace(row.StateFile) == "" {
+			continue
+		}
+		data, err := os.ReadFile(row.StateFile)
+		if err != nil {
+			continue
+		}
+		var st pipeline.PipelineState
+		if err := json.Unmarshal(data, &st); err != nil {
+			continue
+		}
+		out = append(out, &st)
+	}
+	return out
 }

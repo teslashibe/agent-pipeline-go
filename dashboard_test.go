@@ -132,6 +132,9 @@ func TestDashboardCollectorBuildsReadOnlySnapshot(t *testing.T) {
 	if len(snap.QueuedIssues) != 1 || len(snap.RecentPRs) != 1 {
 		t.Fatalf("github rows issues=%d prs=%d", len(snap.QueuedIssues), len(snap.RecentPRs))
 	}
+	if snap.Supervisor.Owner != "supervisor" || snap.Supervisor.DecisionCount == 0 {
+		t.Fatalf("supervisor summary = %#v", snap.Supervisor)
+	}
 }
 
 func TestDashboardCollectorLoadsMultipleStateRootsAndMarksLatest(t *testing.T) {
