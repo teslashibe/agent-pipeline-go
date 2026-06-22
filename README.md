@@ -80,10 +80,16 @@ Dashboard configuration:
 |---|---|
 | `AGENT_DASHBOARD_ADDR` | Local listen address. Defaults to `127.0.0.1:8787`; non-local addresses are rejected. |
 | `AGENT_DASHBOARD_REPO` | GitHub repo to read for queued issues and recent PRs. Falls back to `AGENT_DEFAULT_REPO`. |
+| `AGENT_DASHBOARD_STATE_DIRS` | Comma-separated state roots for the dashboard to read. Falls back to `AGENT_STATE_DIR` when unset. |
+| `AGENT_DASHBOARD_STATE_GLOBS` | Comma-separated state root glob patterns, such as `/private/tmp/agent-pipeline-codex-issue-*`. |
 | `AGENT_DASHBOARD_QUEUE_LABELS` | Comma-separated issue labels for the queue. Defaults to `agent:ready-for-dev,agent:intake-ready,agent:scoped-ticket`. |
 | `AGENT_DASHBOARD_ISSUE_LIMIT` | Maximum queued issues to read. |
 | `AGENT_DASHBOARD_PR_LIMIT` | Maximum recent PRs to read. |
 | `AGENT_DASHBOARD_SKIP_GITHUB` | Set `true` to avoid all GitHub reads. |
+
+Pipeline rows are grouped by issue. Superseded failed runs stay visible as
+historical failures, and failed runs with merged PRs or explicit closed-issue
+recovery markers are shown as recovered instead of active blockers.
 
 Deployment later should keep the dashboard behind authenticated internal access,
 mount the same persisted state directory as the MCP/worker runtime, use

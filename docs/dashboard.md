@@ -26,10 +26,13 @@ go run ./cmd/agent-dashboard -smoke -skip-github
 
 The dashboard reads:
 
-- local state files from `AGENT_STATE_DIR` or `~/.agent-pipeline/pipelines`;
+- local state files from configured dashboard roots, falling back to
+  `AGENT_STATE_DIR` or `~/.agent-pipeline/pipelines`;
 - worker PID liveness with a best-effort signal-zero probe;
 - queued GitHub issues through `gh issue list`;
-- recent GitHub PRs through `gh pr list`.
+- recent GitHub PRs through `gh pr list`;
+- read-only PR/issue outcome details for failed runs that may have been
+  manually recovered.
 
 It never calls the pipeline mutation paths: no worker start, cancel, resume,
 merge, comment, provider execution, or git write operation.
@@ -41,16 +44,27 @@ Pipeline rows show:
 - running count;
 - status and normalized display status;
 - stage, issue, branch, PR, worker PID/alive status, and updated time;
+- whether the row is the latest known run for its issue;
+- the state root and state file path for the row;
 - concise error summaries;
-- state file paths for investigation.
+- recovery summaries when GitHub outcome data proves a failed run was handled.
 
 Status normalization distinguishes `running`, `failed`, `completed`,
-`cancelled`, and `blocked` for paused pipeline state. GitHub PR rows distinguish
-`draft` and `merged` from ordinary open or closed PRs.
+`cancelled`, and `blocked` for paused pipeline state. Superseded failed runs are
+shown as `historical_failed`. Failed latest runs are shown as `recovered` when
+the associated PR is merged or when the associated issue is closed with an
+explicit recovery marker such as `agent-pipeline: recovered`, `agent:recovered`,
+`manually recovered`, or `recovery verified`. GitHub PR rows distinguish `draft`
+and `merged` from ordinary open or closed PRs.
 
 Errors are whitespace-normalized and rune-truncated for layout safety. The
 state file path is shown separately so the full persisted state remains easy to
 find.
+
+Known blockers include only unresolved current failures, blocked latest runs,
+latest runs with blocking review issues, and active running rows whose recorded
+worker PID is no longer alive. Historical and recovered failures remain visible
+in the pipeline table but are not counted as blockers.
 
 ## Configuration
 
@@ -58,11 +72,17 @@ find.
 |---|---|---|
 | `AGENT_DASHBOARD_ADDR` | `127.0.0.1:8787` | Local listen address. Non-local binds are rejected. |
 | `AGENT_DASHBOARD_REPO` | `AGENT_DEFAULT_REPO` | Repository for GitHub issue and PR reads. |
+| `AGENT_DASHBOARD_STATE_DIRS` | unset | Comma-separated state directories to read instead of only the default root. |
+| `AGENT_DASHBOARD_STATE_GLOBS` | unset | Comma-separated directory glob patterns to expand into state roots, for example `/private/tmp/agent-pipeline-codex-issue-*`. |
 | `AGENT_DASHBOARD_QUEUE_LABELS` | `agent:ready-for-dev,agent:intake-ready,agent:scoped-ticket` | Queue labels passed to `gh issue list`. |
 | `AGENT_DASHBOARD_ISSUE_LIMIT` | `20` | Queued issue read limit. |
 | `AGENT_DASHBOARD_PR_LIMIT` | `20` | Recent PR read limit. |
 | `AGENT_DASHBOARD_SKIP_GITHUB` | `false` | Disable GitHub reads for smoke tests or offline use. |
 | `AGENT_STATE_DIR` | `~/.agent-pipeline/pipelines` | Pipeline state directory. |
+
+Equivalent flags are available as `-state-dirs` and `-state-globs`. When neither
+dashboard-specific setting is provided, the dashboard preserves the original
+single-root behavior and reads `AGENT_STATE_DIR`.
 
 ## Later deployment
 

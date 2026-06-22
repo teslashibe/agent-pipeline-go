@@ -223,6 +223,40 @@ func (g *GHClient) ListRecentPRs(ctx context.Context, repo string, limit int) ([
 	return parseDashboardPRs(out)
 }
 
+// GetDashboardPR retrieves one PR for dashboard recovery classification.
+func (g *GHClient) GetDashboardPR(ctx context.Context, repo string, number int) (*DashboardPR, error) {
+	if repo == "" {
+		return nil, errors.New("gh: repo is required")
+	}
+	if number <= 0 {
+		return nil, errors.New("gh: pr number is required")
+	}
+	out, err := g.run(ctx, "pr", "view", fmt.Sprintf("%d", number), "-R", repo,
+		"--json", "number,title,url,state,isDraft,mergedAt,updatedAt,author,headRefName,baseRefName")
+	if err != nil {
+		return nil, err
+	}
+	return parseDashboardPR(out)
+}
+
+// GetDashboardIssueRecovery retrieves closed-issue recovery evidence for the
+// dashboard. It is read-only and only reports recovered when a closed issue has
+// an explicit recovery marker in labels, body, or comments.
+func (g *GHClient) GetDashboardIssueRecovery(ctx context.Context, repo string, number int) (*DashboardIssueRecovery, error) {
+	if repo == "" {
+		return nil, errors.New("gh: repo is required")
+	}
+	if number <= 0 {
+		return nil, errors.New("gh: issue number is required")
+	}
+	out, err := g.run(ctx, "issue", "view", fmt.Sprintf("%d", number), "-R", repo,
+		"--json", "number,state,url,body,labels,comments")
+	if err != nil {
+		return nil, err
+	}
+	return parseDashboardIssueRecovery(out)
+}
+
 // CreatePRRequest is the input to OpenPR.
 type CreatePRRequest struct {
 	Title string
@@ -487,6 +521,85 @@ func parseDashboardPRs(out string) ([]DashboardPR, error) {
 		})
 	}
 	return prs, nil
+}
+
+func parseDashboardPR(out string) (*DashboardPR, error) {
+	prs, err := parseDashboardPRs("[" + strings.TrimSpace(out) + "]")
+	if err != nil {
+		return nil, err
+	}
+	if len(prs) == 0 {
+		return nil, errors.New("gh: pr response was empty")
+	}
+	return &prs[0], nil
+}
+
+func parseDashboardIssueRecovery(out string) (*DashboardIssueRecovery, error) {
+	var raw struct {
+		Number int    `json:"number"`
+		State  string `json:"state"`
+		URL    string `json:"url"`
+		Body   string `json:"body"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+		Comments []struct {
+			Body string `json:"body"`
+		} `json:"comments"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return nil, fmt.Errorf("gh: parse issue recovery: %w", err)
+	}
+	recovery := &DashboardIssueRecovery{
+		Number: raw.Number,
+		State:  raw.State,
+		URL:    raw.URL,
+	}
+	if !strings.EqualFold(raw.State, "closed") {
+		return recovery, nil
+	}
+	for _, label := range raw.Labels {
+		if dashboardRecoveryMarker(label.Name) {
+			recovery.Recovered = true
+			recovery.RecoverySummary = "closed issue has recovery label " + strings.TrimSpace(label.Name)
+			return recovery, nil
+		}
+	}
+	if dashboardRecoveryMarker(raw.Body) {
+		recovery.Recovered = true
+		recovery.RecoverySummary = "closed issue body records recovery"
+		return recovery, nil
+	}
+	for _, comment := range raw.Comments {
+		if dashboardRecoveryMarker(comment.Body) {
+			recovery.Recovered = true
+			recovery.RecoverySummary = "closed issue has explicit recovery comment"
+			return recovery, nil
+		}
+	}
+	return recovery, nil
+}
+
+func dashboardRecoveryMarker(s string) bool {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return false
+	}
+	markers := []string{
+		"agent-pipeline: recovered",
+		"agent:pipeline-recovered",
+		"agent:recovered",
+		"manually recovered",
+		"manual recovery verified",
+		"recovery verified",
+		"recovered and merged",
+	}
+	for _, marker := range markers {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func nonEmptyStrings(values []string) []string {
