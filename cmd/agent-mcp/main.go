@@ -1,0 +1,290 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+	pipeline "github.com/teslashibe/agent-pipeline-go"
+)
+
+func main() {
+	log.SetPrefix("agent-mcp: ")
+	s := server.NewMCPServer("agent-pipeline-go", "0.1.0")
+	registerTools(s)
+	if err := server.ServeStdio(s); err != nil {
+		log.Fatalf("stdio server: %v", err)
+	}
+}
+
+func registerTools(s *server.MCPServer) {
+	s.AddTool(mcp.NewTool("agent_run",
+		mcp.WithDescription("Run one provider prompt in a directory."),
+		mcp.WithString("provider", mcp.Description("claude, codex, gemini, or opencode")),
+		mcp.WithString("prompt", mcp.Required()),
+		mcp.WithString("dir", mcp.Required()),
+		mcp.WithString("model"),
+		mcp.WithString("mode", mcp.Enum("read_only", "write")),
+	), handleAgentRun)
+
+	s.AddTool(mcp.NewTool("agent_pipeline_run",
+		mcp.WithDescription("Start a detached plan-code-review pipeline."),
+		mcp.WithString("provider"),
+		mcp.WithString("repo", mcp.Description("GitHub repo as owner/name")),
+		mcp.WithInteger("issue_number", mcp.Required()),
+		mcp.WithString("base_branch"),
+		mcp.WithString("repo_dir"),
+		mcp.WithString("worktree_parent"),
+		mcp.WithString("plan_model"),
+		mcp.WithString("code_model"),
+		mcp.WithString("review_model"),
+		mcp.WithString("fix_model"),
+		mcp.WithInteger("max_review_iterations"),
+		mcp.WithInteger("stage_timeout_minutes"),
+		mcp.WithInteger("timeout_minutes"),
+		mcp.WithString("rules_dir"),
+		mcp.WithBoolean("inject_all"),
+		mcp.WithBoolean("remove_worktree"),
+	), handlePipelineRun)
+
+	s.AddTool(mcp.NewTool("agent_pipeline_status",
+		mcp.WithDescription("Read one persisted pipeline state."),
+		mcp.WithString("pipeline_id", mcp.Required()),
+	), handlePipelineStatus)
+
+	s.AddTool(mcp.NewTool("agent_pipeline_list",
+		mcp.WithDescription("List persisted pipeline states."),
+	), handlePipelineList)
+
+	s.AddTool(mcp.NewTool("agent_pipeline_cancel",
+		mcp.WithDescription("Cancel a detached worker process group and mark state cancelled."),
+		mcp.WithString("pipeline_id", mcp.Required()),
+	), handlePipelineCancel)
+
+	s.AddTool(mcp.NewTool("agent_pipeline_resume",
+		mcp.WithDescription("Resume a paused or failed detached pipeline."),
+		mcp.WithString("pipeline_id", mcp.Required()),
+	), handlePipelineResume)
+
+	s.AddTool(mcp.NewTool("agent_auth_status",
+		mcp.WithDescription("Check provider authentication status."),
+		mcp.WithString("provider"),
+	), handleAuthStatus)
+	s.AddTool(mcp.NewTool("agent_auth_login",
+		mcp.WithDescription("Run provider login where supported."),
+		mcp.WithString("provider"),
+	), handleAuthLogin)
+	s.AddTool(mcp.NewTool("agent_auth_logout",
+		mcp.WithDescription("Run provider logout where supported."),
+		mcp.WithString("provider"),
+	), handleAuthLogout)
+}
+
+func handleAgentRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	prompt, err := req.RequireString("prompt")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	dir, err := req.RequireString("dir")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	mode := pipeline.ModeWrite
+	if req.GetString("mode", "read_only") == "read_only" {
+		mode = pipeline.ModeReadOnly
+	}
+	agent, opts, err := pipeline.BuildAgent(providerArg(req), req.GetString("model", ""), mode)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	res, err := agent.Run(ctx, prompt, dir, opts...)
+	if err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("%v: %s", err, truncate(res.Output, 500))), nil
+	}
+	return jsonResult(map[string]any{
+		"provider":  string(providerArg(req)),
+		"agent":     agent.Name(),
+		"exit_code": res.ExitCode,
+		"output":    res.Output,
+	})
+}
+
+func handlePipelineRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	cfg := pipelineConfigFromRequest(req)
+	if cfg.Repo == "" {
+		return mcp.NewToolResultError("repo is required (argument or AGENT_DEFAULT_REPO)"), nil
+	}
+	if cfg.RepoDir == "" {
+		return mcp.NewToolResultError("repo_dir is required (argument or AGENT_REPO_DIR)"), nil
+	}
+	cfg.PipelineID = fmt.Sprintf("agent-pipe-%s-%d-%d", cfg.Provider, cfg.IssueNumber, time.Now().Unix())
+
+	disk := pipeline.NewDiskStore()
+	if err := disk.EnsureDir(); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if err := disk.WriteConfig(cfg.PipelineID, cfg); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if err := startWorker(cfg.PipelineID, false); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return jsonResult(map[string]any{
+		"pipeline_id": cfg.PipelineID,
+		"status":      "running",
+		"provider":    cfg.Provider,
+		"issue":       cfg.IssueNumber,
+	})
+}
+
+func handlePipelineStatus(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	id, err := req.RequireString("pipeline_id")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	st, ok := pipeline.NewDiskStore().ReadState(id)
+	if !ok {
+		return mcp.NewToolResultError("pipeline not found"), nil
+	}
+	return jsonResult(st)
+}
+
+func handlePipelineList(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return jsonResult(pipeline.NewDiskStore().ListStates())
+}
+
+func handlePipelineCancel(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	id, err := req.RequireString("pipeline_id")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	cancelled := pipeline.NewDiskStore().Cancel(id)
+	return jsonResult(map[string]any{"pipeline_id": id, "cancelled": cancelled})
+}
+
+func handlePipelineResume(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	id, err := req.RequireString("pipeline_id")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if err := startWorker(id, true); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return jsonResult(map[string]any{"pipeline_id": id, "status": "running"})
+}
+
+func handleAuthStatus(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	st, err := pipeline.ProviderAuthStatus(ctx, providerArg(req))
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return jsonResult(st)
+}
+
+func handleAuthLogin(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	out, err := pipeline.ProviderAuthLogin(ctx, providerArg(req))
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return mcp.NewToolResultText(out), nil
+}
+
+func handleAuthLogout(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	out, err := pipeline.ProviderAuthLogout(ctx, providerArg(req))
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return mcp.NewToolResultText(out), nil
+}
+
+func pipelineConfigFromRequest(req mcp.CallToolRequest) pipeline.PipelineConfig {
+	cfg := pipeline.PipelineConfig{
+		Provider:            providerArg(req),
+		Repo:                firstNonEmpty(req.GetString("repo", ""), os.Getenv("AGENT_DEFAULT_REPO")),
+		IssueNumber:         req.GetInt("issue_number", 0),
+		BaseBranch:          req.GetString("base_branch", "main"),
+		RepoDir:             firstNonEmpty(req.GetString("repo_dir", ""), os.Getenv("AGENT_REPO_DIR")),
+		WorktreeParent:      firstNonEmpty(req.GetString("worktree_parent", ""), os.Getenv("AGENT_WORKTREE_PARENT")),
+		PlanModel:           req.GetString("plan_model", ""),
+		CodeModel:           req.GetString("code_model", ""),
+		ReviewModel:         req.GetString("review_model", ""),
+		FixModel:            req.GetString("fix_model", ""),
+		MaxReviewIterations: req.GetInt("max_review_iterations", 0),
+		RulesDir:            firstNonEmpty(req.GetString("rules_dir", ""), os.Getenv("AGENT_RULES_DIR")),
+		InjectAll:           req.GetBool("inject_all", strings.EqualFold(os.Getenv("AGENT_INJECT_ALL_RULES"), "true")),
+		RemoveWorktree:      req.GetBool("remove_worktree", false),
+	}
+	if mins := req.GetInt("stage_timeout_minutes", 0); mins > 0 {
+		cfg.StageTimeout = time.Duration(mins) * time.Minute
+	}
+	if mins := req.GetInt("timeout_minutes", 0); mins > 0 {
+		cfg.Timeout = time.Duration(mins) * time.Minute
+	}
+	return cfg
+}
+
+func providerArg(req mcp.CallToolRequest) pipeline.Provider {
+	return pipeline.Provider(firstNonEmpty(req.GetString("provider", ""), os.Getenv("AGENT_DEFAULT_PROVIDER"), "claude"))
+}
+
+func startWorker(pipelineID string, resume bool) error {
+	bin, err := workerBin()
+	if err != nil {
+		return err
+	}
+	args := []string{"-pipeline", pipelineID}
+	if resume {
+		args = append(args, "-resume")
+	}
+	cmd := exec.Command(bin, args...)
+	configureDetachedWorker(cmd)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start worker: %w", err)
+	}
+	return cmd.Process.Release()
+}
+
+func workerBin() (string, error) {
+	if v := strings.TrimSpace(os.Getenv("AGENT_WORKER_BIN")); v != "" {
+		return v, nil
+	}
+	if path, err := exec.LookPath("agent-mcp-worker"); err == nil {
+		return path, nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(exe), "agent-mcp-worker"), nil
+}
+
+func jsonResult(v any) (*mcp.CallToolResult, error) {
+	res, err := mcp.NewToolResultJSON(v)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func truncate(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}

@@ -1,8 +1,8 @@
 # Binaries
 /bin/
 *.exe
-agent-mcp
-agent-mcp-worker
+/agent-mcp
+/agent-mcp-worker
 
 # Test / build artifacts
 *.out
