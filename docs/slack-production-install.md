@@ -28,7 +28,10 @@ Persisted state records:
 - Human Slack user ID, mapped GitHub login, and authorized role for approvals.
 
 The Slack bot may post using role-based display names/icons from
-`AGENT_SLACK_PRESENTATION` or `AGENT_SLACK_PRESENTATION_FILE`.
+`AGENT_SLACK_PRESENTATION` or `AGENT_SLACK_PRESENTATION_FILE`. Slack only
+honors those `username` and `icon_url` overrides when the app has the
+`chat:write.customize` bot token scope and the app has been reinstalled after
+adding the scope.
 Authorization never trusts the display name. Authorization uses
 `AGENT_SLACK_IDENTITY_MAPPINGS` or `AGENT_SLACK_IDENTITY_FILE`.
 
@@ -73,6 +76,8 @@ its own token, installation, app configuration, and rotation path.
 3. Configure bot token scopes:
    - `chat:write`
    - `chat:write.public` if the bot must post before being invited
+   - `chat:write.customize` so role personas can render with configured
+     `username` and `icon_url` values, such as Scope Cat or Release Cat
    - `commands`
    - `channels:read` for public-channel metadata if needed
    - `groups:read` only if private channels are used
@@ -211,7 +216,7 @@ After staging smoke passes:
 |---|---|---|
 | Slack URL verification fails | Bad ingress, route, or signing secret | Pod logs, ingress route, Slack app URL |
 | Commands return unauthorized | Missing identity mapping or role | `AGENT_SLACK_IDENTITY_FILE` |
-| Bot posts as default name | Slack workspace blocks username/icon override or presentation config missing | Slack app policy and `AGENT_SLACK_PRESENTATION_FILE` |
+| Bot posts as default name | Missing `chat:write.customize`, app not reinstalled after scope change, Slack workspace blocks username/icon override, or presentation config missing | OAuth scopes, reinstall state, Slack app policy, and `AGENT_SLACK_PRESENTATION_FILE` |
 | Thread is not linked to issue | Missing source issue parsing or state write failure | Intake state JSON and Slack command payload |
 | Duplicate actions repeat work | Idempotency key/action ID not persisted | Intake/pipeline state `processed_actions` |
 | Pipeline starts from raw issue | Handoff gate misconfigured | Ready label and scoped-ticket state |

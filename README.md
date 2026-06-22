@@ -394,7 +394,9 @@ Production-shaped examples are checked in:
 
 The identity mapping controls who can approve or operate the pipeline. The
 presentation config controls only Slack display names and icons for agent
-personas.
+personas. Persona display names/icons require the Slack app to include the
+`chat:write.customize` bot token scope and to be reinstalled after that scope
+is added.
 
 Before installing the live Slack app or deploying to Kubernetes, complete the
 [`docs/deploy-readiness.md`](./docs/deploy-readiness.md) checklist. For the
