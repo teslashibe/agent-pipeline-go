@@ -184,6 +184,9 @@ func (s IntakeService) OpenOrResumeSlackThread(req IntakeRequest) (*IntakeState,
 		if err := s.Store.WriteState(existing); err != nil {
 			return nil, false, err
 		}
+		if err := s.Slack.PostReply(existing.Slack, intakeScopingStatusReply(existing, true)); err != nil {
+			return nil, false, err
+		}
 		return existing, true, nil
 	}
 
@@ -241,7 +244,21 @@ func (s IntakeService) OpenOrResumeSlackThread(req IntakeRequest) (*IntakeState,
 	if err := s.Store.WriteState(state); err != nil {
 		return nil, false, err
 	}
+	if err := s.Slack.PostReply(state.Slack, intakeScopingStatusReply(state, false)); err != nil {
+		return nil, false, err
+	}
 	return state, false, nil
+}
+
+func intakeScopingStatusReply(state *IntakeState, resumed bool) string {
+	if state == nil {
+		return "Scope Cat opened the intake thread. Current state: scoping."
+	}
+	action := "opened"
+	if resumed {
+		action = "resumed"
+	}
+	return fmt.Sprintf("Scope Cat %s this intake. Current state: %s.\n\nNext: use this thread to clarify scope. The production MVP has created the tracked intake record; automatic Codex scoping is the next pipeline step to enable.", action, state.Status)
 }
 
 func hasLabel(labels []string, want string) bool {

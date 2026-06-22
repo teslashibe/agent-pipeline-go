@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,8 +55,11 @@ func TestIntakeServiceOpenOrResumeSlackThread(t *testing.T) {
 	if resumed {
 		t.Fatal("resumed = true, want false on first request")
 	}
-	if slack.posts != 1 {
-		t.Fatalf("Slack posts = %d, want 1", slack.posts)
+	if slack.posts != 1 || len(slack.replies) != 1 {
+		t.Fatalf("Slack posts = %d replies = %d, want 1 and 1", slack.posts, len(slack.replies))
+	}
+	if got := slack.replies[0]; got == "" || !containsAll(got, []string{"Scope Cat opened", "Current state: scoping", "automatic Codex scoping"}) {
+		t.Fatalf("first reply = %q", got)
 	}
 	if state.Status != IntakeStatusScoping || state.Slack.ChannelID != "C123" || state.AppKey != "verum" {
 		t.Fatalf("state = %#v", state)
@@ -68,14 +72,28 @@ func TestIntakeServiceOpenOrResumeSlackThread(t *testing.T) {
 	if !resumed {
 		t.Fatal("resumed = false, want true")
 	}
-	if again.ID != state.ID || slack.posts != 1 {
-		t.Fatalf("duplicate created new state/thread: state=%#v posts=%d", again, slack.posts)
+	if again.ID != state.ID || slack.posts != 1 || len(slack.replies) != 1 {
+		t.Fatalf("duplicate should not post new state/thread for same action: state=%#v posts=%d replies=%d", again, slack.posts, len(slack.replies))
+	}
+
+	resumeReq := req
+	resumeReq.IdempotencyKey = "github:teslashibe/verum:issues/123:intake-ready:v2"
+	_, resumed, err = service.OpenOrResumeSlackThread(resumeReq)
+	if err != nil {
+		t.Fatalf("OpenOrResumeSlackThread resume new action: %v", err)
+	}
+	if !resumed || slack.posts != 1 || len(slack.replies) != 2 {
+		t.Fatalf("resume new action: resumed=%v posts=%d replies=%d", resumed, slack.posts, len(slack.replies))
+	}
+	if got := slack.replies[1]; got == "" || !containsAll(got, []string{"Scope Cat resumed", "Current state: scoping"}) {
+		t.Fatalf("resume reply = %q", got)
 	}
 }
 
 type fakeSlackIntakeClient struct {
-	thread SlackThreadRef
-	posts  int
+	thread  SlackThreadRef
+	posts   int
+	replies []string
 }
 
 func (f *fakeSlackIntakeClient) PostParent(IntakeRequest, Workspace) (SlackThreadRef, error) {
@@ -83,10 +101,20 @@ func (f *fakeSlackIntakeClient) PostParent(IntakeRequest, Workspace) (SlackThrea
 	return f.thread, nil
 }
 
-func (f *fakeSlackIntakeClient) PostReply(SlackThreadRef, string) error {
+func (f *fakeSlackIntakeClient) PostReply(_ SlackThreadRef, text string) error {
+	f.replies = append(f.replies, text)
 	return nil
 }
 
 func (f *fakeSlackIntakeClient) UpdateParent(SlackThreadRef, IntakeState) error {
 	return nil
+}
+
+func containsAll(value string, wants []string) bool {
+	for _, want := range wants {
+		if !strings.Contains(value, want) {
+			return false
+		}
+	}
+	return true
 }
