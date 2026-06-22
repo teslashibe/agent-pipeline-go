@@ -24,6 +24,7 @@ func TestHandlePipelineCommandRequiredActions(t *testing.T) {
 		{name: "pause", start: "running", stage: "review", command: PipelineCommandPause, roles: []string{IntakeRolePipelineRunner}, wantStatus: "paused", wantStage: "review"},
 		{name: "cancel", start: "running", stage: "code", command: PipelineCommandCancel, roles: []string{IntakeRoleMaintainer}, wantStatus: "cancelled", wantStage: "code"},
 		{name: "resume", start: "paused", stage: "fix", command: PipelineCommandResume, roles: []string{IntakeRolePipelineRunner}, wantStatus: "running", wantStage: "fix"},
+		{name: "recover", start: PipelineStatusManualReview, stage: "manual_review", command: PipelineCommandRecover, roles: []string{IntakeRoleMaintainer}, wantStatus: PipelineStatusRecovered, wantStage: "manual_review"},
 	}
 	for _, tc := range tests {
 		tc := tc
@@ -52,6 +53,44 @@ func TestHandlePipelineCommandRequiredActions(t *testing.T) {
 				t.Fatalf("AuditEvents = %#v", state.AuditEvents)
 			}
 		})
+	}
+}
+
+func TestHandlePipelineCommandRecoverPreservesReviewOutput(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	state := pipelineCommandTestState(PipelineStatusManualReview, "manual_review")
+	state.Review = nil
+	state.ReviewRawOutput = "raw malformed review"
+	state.FailureKind = PipelineFailureProviderOutput
+	state.ReviewOutput = &ReviewOutputDiagnostics{
+		FailureKind: PipelineFailureProviderOutput,
+		Status:      PipelineStatusManualReview,
+		LastError:   "not json",
+		Attempts:    []ReviewOutputAttempt{{Name: "initial", Raw: "not json", Error: "expected JSON object"}},
+	}
+	result, err := HandlePipelineCommand(state, PipelineCommandInput{
+		ActionID: "act_recover",
+		Command:  PipelineCommandRecover,
+		Actor:    SlackActor{SlackUserID: "U123", GitHubLogin: "maintainer", Roles: []string{IntakeRoleMaintainer}},
+		Body:     "PR was manually reviewed and merged",
+		Now:      now,
+	})
+	if err != nil {
+		t.Fatalf("HandlePipelineCommand recover: %v", err)
+	}
+	if result.State != PipelineStatusRecovered || state.Status != PipelineStatusRecovered {
+		t.Fatalf("state = result %q persisted %q", result.State, state.Status)
+	}
+	if state.Review != nil {
+		t.Fatalf("manual recovery must not synthesize review verdict: %#v", state.Review)
+	}
+	if state.ReviewRawOutput != "raw malformed review" || state.ReviewOutput == nil || state.ReviewOutput.LastError != "not json" {
+		t.Fatalf("review output mutated: raw=%q diagnostics=%#v", state.ReviewRawOutput, state.ReviewOutput)
+	}
+	if state.Recovery == nil || state.Recovery.Actor != "maintainer" || state.Recovery.Note == "" {
+		t.Fatalf("recovery = %#v", state.Recovery)
 	}
 }
 

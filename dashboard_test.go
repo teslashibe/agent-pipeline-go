@@ -314,6 +314,91 @@ func TestDashboardCollectorKeepsLatestFailedAsBlocker(t *testing.T) {
 	}
 }
 
+func TestDashboardCollectorClassifiesManualReviewProviderOutput(t *testing.T) {
+	t.Parallel()
+	store := NewDiskStoreAt(t.TempDir())
+	if err := store.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	state := &PipelineState{
+		ID:          "manual-review",
+		Repo:        "o/r",
+		Issue:       44,
+		Status:      PipelineStatusManualReview,
+		Stage:       "manual_review",
+		FailureKind: PipelineFailureProviderOutput,
+		UpdatedAt:   now,
+		StartedAt:   now.Add(-time.Hour),
+		Error:       "review provider output could not be parsed",
+		ReviewOutput: &ReviewOutputDiagnostics{
+			FailureKind:       PipelineFailureProviderOutput,
+			Status:            PipelineStatusManualReview,
+			LastError:         "expected JSON object",
+			CombinedTruncated: true,
+			Attempts:          []ReviewOutputAttempt{{Name: "initial"}, {Name: "strict_retry"}},
+			RecoveryHint:      "Manual review required",
+		},
+	}
+	if err := store.WriteState(state, 0); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := (DashboardCollector{Store: store, SkipGitHub: true, ErrorLimit: 180, Now: func() time.Time { return now }}).Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if got := snap.Pipelines[0].DisplayStatus; got != "manual_review" {
+		t.Fatalf("display status = %q, want manual_review", got)
+	}
+	if snap.Pipelines[0].FailureKind != PipelineFailureProviderOutput || !strings.Contains(snap.Pipelines[0].ReviewOutputSummary, "provider-output") {
+		t.Fatalf("pipeline = %#v", snap.Pipelines[0])
+	}
+	if len(snap.Blockers) != 1 || !strings.Contains(snap.Blockers[0].Summary, "provider-output") {
+		t.Fatalf("blockers = %#v", snap.Blockers)
+	}
+}
+
+func TestDashboardCollectorShowsManualRecoveredState(t *testing.T) {
+	t.Parallel()
+	store := NewDiskStoreAt(t.TempDir())
+	if err := store.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	state := &PipelineState{
+		ID:          "recovered",
+		Repo:        "o/r",
+		Issue:       44,
+		Status:      PipelineStatusRecovered,
+		Stage:       "manual_review",
+		FailureKind: PipelineFailureProviderOutput,
+		UpdatedAt:   now,
+		StartedAt:   now.Add(-time.Hour),
+		Recovery:    &PipelineRecovery{Status: PipelineStatusRecovered, Actor: "maintainer", Source: "manual", Note: "reviewed offline"},
+		ReviewOutput: &ReviewOutputDiagnostics{
+			FailureKind: PipelineFailureProviderOutput,
+			Status:      PipelineStatusManualReview,
+			LastError:   "not json",
+		},
+	}
+	if err := store.WriteState(state, 0); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := (DashboardCollector{Store: store, SkipGitHub: true, Now: func() time.Time { return now }}).Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if got := snap.Pipelines[0].DisplayStatus; got != "recovered" {
+		t.Fatalf("display status = %q, want recovered", got)
+	}
+	if !strings.Contains(snap.Pipelines[0].RecoverySummary, "maintainer") {
+		t.Fatalf("recovery summary = %q", snap.Pipelines[0].RecoverySummary)
+	}
+	if len(snap.Blockers) != 0 {
+		t.Fatalf("blockers = %#v, want none", snap.Blockers)
+	}
+}
+
 func TestDashboardCollectorCountsDeadLatestWorkerAsBlocker(t *testing.T) {
 	t.Parallel()
 	store := NewDiskStoreAt(t.TempDir())

@@ -64,7 +64,7 @@ function renderPipelines(rows, repo) {
     const tr = document.createElement("tr");
     if (row.historical) tr.className = "historical-row";
     const source = row.state_root || row.state_source || row.state_file || "-";
-    const detail = row.recovery_summary || row.handoff_summary || row.error_summary || row.blocking_issues?.join("; ") || "-";
+    const detail = row.recovery_summary || row.handoff_summary || row.review_output_summary || row.error_summary || row.blocking_issues?.join("; ") || "-";
     const cells = [
       badge(row.display_status),
       row.latest_for_issue ? "latest" : "historical",

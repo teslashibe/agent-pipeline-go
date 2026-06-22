@@ -50,21 +50,33 @@ Pipeline rows show:
 - recovery summaries when GitHub outcome data proves a failed run was handled.
 
 Status normalization distinguishes `running`, `failed`, `completed`,
-`cancelled`, and `blocked` for paused pipeline state. Superseded failed runs are
-shown as `historical_failed`. Failed latest runs are shown as `recovered` when
-the associated PR is merged or when the associated issue is closed with an
-explicit recovery marker such as `agent-pipeline: recovered`, `agent:recovered`,
-`manually recovered`, or `recovery verified`. GitHub PR rows distinguish `draft`
-and `merged` from ordinary open or closed PRs.
+`cancelled`, `blocked` for paused pipeline state, `manual_review` for provider
+review output that remains unparsable after the bounded retry, and
+`provider_output` for older failed state files that carry that failure kind.
+Superseded failed/manual-review runs are shown as `historical_failed`. Failed
+latest runs are shown as `recovered` when the associated PR is merged or when
+the associated issue is closed with an explicit recovery marker such as
+`agent-pipeline: recovered`, `agent:recovered`, `manually recovered`, or
+`recovery verified`. Runs manually marked recovered through the pipeline command
+surface also show as `recovered`; the original raw review output and parse
+diagnostics remain in the state file. GitHub PR rows distinguish `draft` and
+`merged` from ordinary open or closed PRs.
 
 Errors are whitespace-normalized and rune-truncated for layout safety. The
 state file path is shown separately so the full persisted state remains easy to
 find.
 
-Known blockers include only unresolved current failures, blocked latest runs,
-latest runs with blocking review issues, and active running rows whose recorded
-worker PID is no longer alive. Historical and recovered failures remain visible
-in the pipeline table but are not counted as blockers.
+Known blockers include only unresolved current failures, provider-output
+manual-review gates, blocked latest runs, latest runs with blocking review
+issues, and active running rows whose recorded worker PID is no longer alive.
+Historical and recovered failures remain visible in the pipeline table but are
+not counted as blockers.
+
+Provider-output failures are not product-code failures. They mean the review
+agent did not produce a valid `ReviewVerdict` object even after a strict JSON
+retry. The state file preserves bounded raw output for the first response and
+retry response, plus parse errors, so an operator can inspect what happened and
+decide whether to retry, request another provider, or record manual recovery.
 
 ## Configuration
 

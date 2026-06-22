@@ -19,6 +19,8 @@ const (
 	PipelineEventApproved          PipelineEventType = "pipeline.approved"
 	PipelineEventChangesRequested  PipelineEventType = "pipeline.changes_requested"
 	PipelineEventPaused            PipelineEventType = "pipeline.paused"
+	PipelineEventManualReview      PipelineEventType = "pipeline.manual_review"
+	PipelineEventRecovered         PipelineEventType = "pipeline.recovered"
 	PipelineEventCancelled         PipelineEventType = "pipeline.cancelled"
 	PipelineEventFailed            PipelineEventType = "pipeline.failed"
 	PipelineEventCompleted         PipelineEventType = "pipeline.completed"
@@ -114,6 +116,10 @@ func RenderPipelineSlackMessage(event PipelineEvent, state *PipelineState) strin
 		return fmt.Sprintf("Changes requested from Slack for %s.", subject)
 	case PipelineEventPaused:
 		return fmt.Sprintf("Pipeline paused for %s at %s.", subject, event.Stage)
+	case PipelineEventManualReview:
+		return fmt.Sprintf("Manual review required for %s: %s", subject, event.Message)
+	case PipelineEventRecovered:
+		return fmt.Sprintf("Manual recovery recorded for %s.", subject)
 	case PipelineEventCancelled:
 		return fmt.Sprintf("Pipeline cancelled for %s.", subject)
 	case PipelineEventFailed:

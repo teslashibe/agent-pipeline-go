@@ -1,14 +1,13 @@
 package pipeline
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 )
 
 func TestParseReviewVerdictResultStructuredAndFallback(t *testing.T) {
 	t.Parallel()
-	raw, _ := json.Marshal(ReviewVerdict{AllMet: true, Summary: "ok"})
+	raw := []byte(`{"all_met":true,"summary":"ok","acceptance_criteria":[]}`)
 	v, err := parseReviewVerdictResult(&StageResult{StructuredOutput: raw})
 	if err != nil {
 		t.Fatalf("structured parse: %v", err)
@@ -26,6 +25,34 @@ func TestParseReviewVerdictResultStructuredAndFallback(t *testing.T) {
 	}
 }
 
+func TestParseReviewVerdictExtractsProseWrappedJSON(t *testing.T) {
+	t.Parallel()
+	raw := `OpenAI Codex reviewed this PR.
+
+{"all_met":true,"summary":"ok","acceptance_criteria":[{"criterion":"AC 1","met":true,"reason":"covered"}],"blocking_issues":[],"suggestions":[]}
+
+No further notes.`
+	v, err := parseReviewVerdict(raw)
+	if err != nil {
+		t.Fatalf("parse prose wrapped JSON: %v", err)
+	}
+	if !v.AllMet || len(v.Acceptance) != 1 || !v.Acceptance[0].Met {
+		t.Fatalf("verdict = %#v", v)
+	}
+}
+
+func TestParseReviewVerdictExtractsFencedJSON(t *testing.T) {
+	t.Parallel()
+	raw := "Here is the review verdict:\n\n```json\n{\"all_met\":true,\"summary\":\"ok\",\"acceptance_criteria\":[{\"criterion\":\"AC 1\",\"met\":true,\"reason\":\"covered\"}],\"blocking_issues\":[],\"suggestions\":[]}\n```\n"
+	v, err := parseReviewVerdict(raw)
+	if err != nil {
+		t.Fatalf("parse fenced JSON: %v", err)
+	}
+	if !v.AllMet || v.Summary != "ok" || len(v.Acceptance) != 1 {
+		t.Fatalf("verdict = %#v", v)
+	}
+}
+
 func TestParseReviewVerdictRejectsMalformedAndNonObjectJSON(t *testing.T) {
 	t.Parallel()
 
@@ -38,7 +65,10 @@ func TestParseReviewVerdictRejectsMalformedAndNonObjectJSON(t *testing.T) {
 		{name: "malformed object", raw: `{"all_met":`, want: "unexpected end of JSON input"},
 		{name: "no json", raw: "not even close", want: "expected JSON object"},
 		{name: "boolean", raw: "true", want: "expected JSON object"},
+		{name: "null", raw: "null", want: "expected JSON object"},
 		{name: "array structured", raw: `[{"all_met":true}]`, want: "expected JSON object"},
+		{name: "missing all_met", raw: `{"summary":"ok","acceptance_criteria":[]}`, want: "missing required field all_met"},
+		{name: "missing acceptance field", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[{"criterion":"AC","reason":"covered"}]}`, want: "missing required field met"},
 	}
 	for _, tc := range tests {
 		tc := tc

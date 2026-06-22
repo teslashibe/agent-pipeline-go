@@ -40,6 +40,16 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 			SlackTeam:  "T123",
 		}},
 		ReviewRawOutput: "raw review output",
+		FailureKind:     PipelineFailureProviderOutput,
+		ReviewOutput: &ReviewOutputDiagnostics{
+			FailureKind:       PipelineFailureProviderOutput,
+			Status:            PipelineStatusManualReview,
+			CombinedRaw:       "raw review output",
+			CombinedTruncated: true,
+			LastError:         "not json",
+			Attempts:          []ReviewOutputAttempt{{Name: "initial", Raw: "not json", Error: "expected JSON object"}},
+		},
+		Recovery: &PipelineRecovery{Status: PipelineStatusRecovered, Actor: "octo", Source: "manual"},
 		Handoff: &HandoffDiagnostics{
 			LocalHead:         "local",
 			RemoteHead:        "remote",
@@ -55,6 +65,12 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 	roundTrip, ok := d.ReadState("p1")
 	if !ok || roundTrip.ReviewRawOutput != "raw review output" {
 		t.Fatalf("raw review output round trip = %#v ok=%v", roundTrip, ok)
+	}
+	if roundTrip.FailureKind != PipelineFailureProviderOutput || roundTrip.ReviewOutput == nil || roundTrip.ReviewOutput.LastError != "not json" || len(roundTrip.ReviewOutput.Attempts) != 1 {
+		t.Fatalf("review output diagnostics round trip = %#v", roundTrip.ReviewOutput)
+	}
+	if roundTrip.Recovery == nil || roundTrip.Recovery.Status != PipelineStatusRecovered || roundTrip.Recovery.Actor != "octo" {
+		t.Fatalf("recovery round trip = %#v", roundTrip.Recovery)
 	}
 	if roundTrip.Slack.TeamID != "T123" || roundTrip.Approval == nil || roundTrip.Approval.Status != PipelineApprovalApproved || roundTrip.Checks == nil || !roundTrip.Checks.Passed || roundTrip.MergeEligibility == nil || !roundTrip.MergeEligibility.Eligible {
 		t.Fatalf("pipeline slack/check/approval round trip = %#v", roundTrip)

@@ -108,6 +108,40 @@ func TestRunReviewStageReturnsRetryableFailureWithRawOutput(t *testing.T) {
 	if !strings.Contains(err.Error(), "strict retry") {
 		t.Fatalf("error = %q, want strict retry context", err.Error())
 	}
+	if res.ReviewOutput == nil || res.ReviewOutput.FailureKind != PipelineFailureProviderOutput {
+		t.Fatalf("review diagnostics = %#v", res.ReviewOutput)
+	}
+	if len(res.ReviewOutput.Attempts) != 2 || res.ReviewOutput.Status != PipelineStatusManualReview {
+		t.Fatalf("review attempts = %#v", res.ReviewOutput)
+	}
+}
+
+func TestRunReviewStageTruncatesHugeRawOutput(t *testing.T) {
+	t.Parallel()
+
+	huge := strings.Repeat("review prose ", reviewRawAttemptLimit*2)
+	agent := &fakeReviewAgent{outputs: []string{huge, huge}}
+	res, err := runReviewStage(context.Background(), PipelineConfig{Provider: ProviderCodex}, agent, "review prompt", t.TempDir())
+	if !errors.Is(err, ErrReviewVerdictInvalid) {
+		t.Fatalf("error = %v, want ErrReviewVerdictInvalid", err)
+	}
+	if res == nil || res.ReviewOutput == nil {
+		t.Fatalf("missing review diagnostics: %#v", res)
+	}
+	if !res.ReviewOutput.CombinedTruncated {
+		t.Fatalf("expected combined truncation: %#v", res.ReviewOutput)
+	}
+	if len([]rune(res.Output)) > reviewRawCombinedLimit {
+		t.Fatalf("output length = %d, want <= %d", len([]rune(res.Output)), reviewRawCombinedLimit)
+	}
+	for _, attempt := range res.ReviewOutput.Attempts {
+		if !attempt.Truncated {
+			t.Fatalf("attempt was not truncated: %#v", attempt)
+		}
+		if len([]rune(attempt.Raw)) > reviewRawAttemptLimit {
+			t.Fatalf("attempt length = %d, want <= %d", len([]rune(attempt.Raw)), reviewRawAttemptLimit)
+		}
+	}
 }
 
 type fakeReviewAgent struct {
