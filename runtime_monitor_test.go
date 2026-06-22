@@ -131,7 +131,7 @@ func TestRunRuntimeMonitorLaneFluxFallsBackToCRDs(t *testing.T) {
 	exec := newRuntimeHealthyExecutor("prod", "agent-system", "app=agent-pipeline")
 	exec.add("flux check", 127, "flux: command not found", errors.New("not found"))
 	exec.add("flux get all --namespace agent-system", 127, "flux: command not found", errors.New("not found"))
-	exec.add("kubectl --context prod get kustomizations.toolkit.fluxcd.io,helmreleases.helm.toolkit.fluxcd.io -A -o json", 0, runtimeFluxCRDJSON("Kustomization", "agent-system", "agent-pipeline", "True", "ReconciliationSucceeded", "Applied revision main@sha1:abc"), nil)
+	exec.add("kubectl --context prod get "+runtimeMonitorFluxCRDs+" -A -o json", 0, runtimeFluxCRDJSON("Kustomization", "agent-system", "agent-pipeline", "True", "ReconciliationSucceeded", "Applied revision main@sha1:abc"), nil)
 
 	report, err := RunRuntimeMonitorLane(context.Background(), RuntimeMonitorConfig{
 		KubeContext: "prod", Namespace: "agent-system", AppSelectors: []string{"app=agent-pipeline"}, IncludeFlux: true, Executor: exec,
@@ -144,13 +144,35 @@ func TestRunRuntimeMonitorLaneFluxFallsBackToCRDs(t *testing.T) {
 	}
 }
 
+func TestRunRuntimeMonitorLaneFluxGetFailureFallsBackToCRDs(t *testing.T) {
+	t.Parallel()
+
+	exec := newRuntimeHealthyExecutor("prod", "agent-system", "app=agent-pipeline")
+	exec.add("flux check", 0, "controllers ready\n", nil)
+	exec.add("flux get all --namespace agent-system", 1, "permission denied\n", errors.New("exit status 1"))
+	exec.add("kubectl --context prod get "+runtimeMonitorFluxCRDs+" -A -o json", 0, runtimeFluxCRDJSON("GitRepository", "agent-system", "agent-pipeline", "True", "ReconciliationSucceeded", "stored artifact"), nil)
+
+	report, err := RunRuntimeMonitorLane(context.Background(), RuntimeMonitorConfig{
+		KubeContext: "prod", Namespace: "agent-system", AppSelectors: []string{"app=agent-pipeline"}, IncludeFlux: true, Executor: exec,
+	})
+	if err != nil {
+		t.Fatalf("RunRuntimeMonitorLane: %v", err)
+	}
+	if report.Status != QARuntimeReportPassed || !runtimeReportHasEvidence(report, "flux") {
+		t.Fatalf("report = %#v", report)
+	}
+	if !runtimeReportHasStep(report, "flux.crds", QARuntimeReportPassed) {
+		t.Fatalf("steps = %#v, want CRD fallback", report.Steps)
+	}
+}
+
 func TestRunRuntimeMonitorLaneFluxCRDNotReadyCreatesFinding(t *testing.T) {
 	t.Parallel()
 
 	exec := newRuntimeHealthyExecutor("prod", "agent-system", "app=agent-pipeline")
 	exec.add("flux check", 127, "flux: command not found", errors.New("not found"))
 	exec.add("flux get all --namespace agent-system", 127, "flux: command not found", errors.New("not found"))
-	exec.add("kubectl --context prod get kustomizations.toolkit.fluxcd.io,helmreleases.helm.toolkit.fluxcd.io -A -o json", 0, runtimeFluxCRDJSON("Kustomization", "agent-system", "agent-pipeline", "False", "HealthCheckFailed", "deployment/agent is not ready"), nil)
+	exec.add("kubectl --context prod get "+runtimeMonitorFluxCRDs+" -A -o json", 0, runtimeFluxCRDJSON("Kustomization", "agent-system", "agent-pipeline", "False", "HealthCheckFailed", "deployment/agent is not ready"), nil)
 
 	report, err := RunRuntimeMonitorLane(context.Background(), RuntimeMonitorConfig{
 		KubeContext: "prod", Namespace: "agent-system", AppSelectors: []string{"app=agent-pipeline"}, IncludeFlux: true, Executor: exec,
@@ -241,6 +263,15 @@ func runtimeReportHasEvidence(report QARuntimeReport, kind string) bool {
 func runtimeReportHasFinding(report QARuntimeReport, title, resource string) bool {
 	for _, item := range report.Findings {
 		if item.Title == title && item.Resource == resource && item.Command != "" && item.Evidence != "" && item.RecommendedAction != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func runtimeReportHasStep(report QARuntimeReport, name, status string) bool {
+	for _, item := range report.Steps {
+		if item.Name == name && item.Status == status {
 			return true
 		}
 	}

@@ -20,6 +20,7 @@ const (
 	defaultRuntimeMonitorTail     = 120
 	defaultRuntimeMonitorSince    = "15m"
 	runtimeMonitorOutputLimit     = 1600
+	runtimeMonitorFluxCRDs        = "kustomizations.toolkit.fluxcd.io,helmreleases.helm.toolkit.fluxcd.io,gitrepositories.source.toolkit.fluxcd.io,helmrepositories.source.toolkit.fluxcd.io,buckets.source.toolkit.fluxcd.io,ocirepositories.source.toolkit.fluxcd.io"
 )
 
 type RuntimeMonitorContract struct {
@@ -351,33 +352,40 @@ func collectRuntimeHealth(ctx context.Context, cfg RuntimeMonitorConfig, report 
 }
 
 func collectRuntimeFlux(ctx context.Context, cfg RuntimeMonitorConfig, report *QARuntimeReport) {
-	fluxCommands := []RuntimeMonitorCommand{
-		{Binary: "flux", Args: []string{"check"}},
-		{Binary: "flux", Args: []string{"get", "all", "--namespace", cfg.Namespace}},
-	}
-	fluxOK := false
-	for _, command := range fluxCommands {
-		result, err := runRuntimeMonitorCommand(ctx, cfg.Executor, command, report)
-		status := QARuntimeReportPassed
-		if err != nil || result.ExitCode != 0 {
-			status = QARuntimeReportWarning
-		} else {
-			fluxOK = true
-			report.Evidence = append(report.Evidence, QARuntimeEvidence{Kind: "flux", Summary: command.String(), Ref: summarizeRuntimeMonitorOutput(result.Output)})
-			if runtimeOutputUnhealthy(result.Output) {
-				addRuntimeFinding(report, "warning", "Flux status contains failure signals", "matched unhealthy keywords", "flux", command.String(), summarizeRuntimeMonitorOutput(result.Output), "inspect Flux reconciliation status and source readiness", false)
-			}
+	checkCommand := RuntimeMonitorCommand{Binary: "flux", Args: []string{"check"}}
+	checkResult, checkErr := runRuntimeMonitorCommand(ctx, cfg.Executor, checkCommand, report)
+	checkStatus := QARuntimeReportPassed
+	if checkErr != nil || checkResult.ExitCode != 0 {
+		checkStatus = QARuntimeReportWarning
+	} else {
+		report.Evidence = append(report.Evidence, QARuntimeEvidence{Kind: "flux", Summary: checkCommand.String(), Ref: summarizeRuntimeMonitorOutput(checkResult.Output)})
+		if runtimeOutputUnhealthy(checkResult.Output) {
+			addRuntimeFinding(report, "warning", "Flux check contains failure signals", "matched unhealthy keywords", "flux", checkCommand.String(), summarizeRuntimeMonitorOutput(checkResult.Output), "inspect Flux controllers and reconciliation status", false)
 		}
-		report.Steps = append(report.Steps, QARuntimeStep{Name: "flux." + sanitizeRuntimeStepName(command.String()), Status: status, Summary: summarizeRuntimeMonitorOutput(result.Output)})
 	}
-	if fluxOK {
+	report.Steps = append(report.Steps, QARuntimeStep{Name: "flux." + sanitizeRuntimeStepName(checkCommand.String()), Status: checkStatus, Summary: summarizeRuntimeMonitorOutput(checkResult.Output)})
+
+	statusCommand := RuntimeMonitorCommand{Binary: "flux", Args: []string{"get", "all", "--namespace", cfg.Namespace}}
+	statusResult, statusErr := runRuntimeMonitorCommand(ctx, cfg.Executor, statusCommand, report)
+	statusStep := QARuntimeReportPassed
+	if statusErr != nil || statusResult.ExitCode != 0 {
+		statusStep = QARuntimeReportWarning
+	} else {
+		report.Evidence = append(report.Evidence, QARuntimeEvidence{Kind: "flux", Summary: statusCommand.String(), Ref: summarizeRuntimeMonitorOutput(statusResult.Output)})
+		if runtimeOutputUnhealthy(statusResult.Output) {
+			addRuntimeFinding(report, "warning", "Flux status contains failure signals", "matched unhealthy keywords", "flux", statusCommand.String(), summarizeRuntimeMonitorOutput(statusResult.Output), "inspect Flux reconciliation status and source readiness", false)
+		}
+		report.Steps = append(report.Steps, QARuntimeStep{Name: "flux." + sanitizeRuntimeStepName(statusCommand.String()), Status: statusStep, Summary: summarizeRuntimeMonitorOutput(statusResult.Output)})
 		return
 	}
-	command := kubectlCommand(cfg, "get", "kustomizations.toolkit.fluxcd.io,helmreleases.helm.toolkit.fluxcd.io", "-A", "-o", "json")
+	report.Steps = append(report.Steps, QARuntimeStep{Name: "flux." + sanitizeRuntimeStepName(statusCommand.String()), Status: statusStep, Summary: summarizeRuntimeMonitorOutput(statusResult.Output)})
+
+	command := kubectlCommand(cfg, "get", runtimeMonitorFluxCRDs, "-A", "-o", "json")
 	result, err := runRuntimeMonitorCommand(ctx, cfg.Executor, command, report)
 	if err != nil || result.ExitCode != 0 {
-		report.Steps = append(report.Steps, QARuntimeStep{Name: "flux.crds", Status: QARuntimeReportSkipped, Summary: "Flux CLI and CRDs unavailable"})
-		report.Evidence = append(report.Evidence, QARuntimeEvidence{Kind: "flux", Summary: "Flux status unavailable or not installed", Ref: summarizeRuntimeMonitorOutput(result.Output)})
+		report.Steps = append(report.Steps, QARuntimeStep{Name: "flux.crds", Status: QARuntimeReportSkipped, Summary: "Flux status unavailable from CLI or CRDs"})
+		report.Evidence = append(report.Evidence, QARuntimeEvidence{Kind: "flux", Summary: "Flux status unavailable or not installed", Ref: summarizeRuntimeMonitorOutput(firstNonEmptyIntake(statusResult.Output, checkResult.Output, result.Output))})
+		addRuntimeFinding(report, "warning", "Flux status evidence is unavailable", "flux get all and Flux CRD fallback did not return status", "flux", statusCommand.String()+"; "+command.String(), summarizeRuntimeMonitorOutput(firstNonEmptyIntake(statusResult.Output, result.Output, checkResult.Output)), "install Flux CLI or grant read-only access to Flux CRDs for runtime monitoring", false)
 		return
 	}
 	report.Steps = append(report.Steps, QARuntimeStep{Name: "flux.crds", Status: QARuntimeReportPassed, Summary: "Flux CRDs queried through kubectl"})
@@ -462,7 +470,7 @@ func runtimeMonitorAllowedResource(resource string) bool {
 		part = strings.TrimSpace(part)
 		switch part {
 		case "pods", "pod", "pods/log", "deployments", "deployment", "services", "service", "ingresses", "ingress", "persistentvolumeclaims", "persistentvolumeclaim", "pvc", "pvcs", "events", "event",
-			"kustomizations.toolkit.fluxcd.io", "helmreleases.helm.toolkit.fluxcd.io":
+			"kustomizations.toolkit.fluxcd.io", "helmreleases.helm.toolkit.fluxcd.io", "gitrepositories.source.toolkit.fluxcd.io", "helmrepositories.source.toolkit.fluxcd.io", "buckets.source.toolkit.fluxcd.io", "ocirepositories.source.toolkit.fluxcd.io":
 			continue
 		default:
 			return false
