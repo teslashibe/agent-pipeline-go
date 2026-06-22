@@ -195,8 +195,19 @@ func (s *SlackHTTPServer) handleCommand(w http.ResponseWriter, r *http.Request) 
 		"intake_id": state.ID,
 		"state":     state.Status,
 		"duplicate": resumed,
-		"text":      firstNonEmptyIntake("intake opened: "+state.ID, "ok"),
+		"text":      slackIntakeCommandText(state.ID, resumed),
 	})
+}
+
+func slackIntakeCommandText(intakeID string, resumed bool) string {
+	intakeID = strings.TrimSpace(intakeID)
+	if intakeID == "" {
+		return "intake accepted"
+	}
+	if resumed {
+		return "intake resumed: " + intakeID
+	}
+	return "intake opened: " + intakeID
 }
 
 func (s *SlackHTTPServer) verifiedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
