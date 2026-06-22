@@ -173,3 +173,31 @@ func TestEvaluateSupervisorIncludesQARuntimeGateDecisions(t *testing.T) {
 		t.Fatalf("decisions = %#v, want QA/runtime human input decision", report.Decisions)
 	}
 }
+
+func TestEvaluateSupervisorBlocksCriticalBackendFinding(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	report := EvaluateSupervisor(SupervisorSnapshot{
+		Repo: "o/r",
+		PipelineStates: []*PipelineState{{
+			ID: "pipe", Repo: "o/r", Issue: 3, PRNumber: 9, Status: PipelineStatusCompleted, Stage: "done", UpdatedAt: now,
+			QARuntime: &QARuntimeState{Reports: []QARuntimeReport{{
+				ID: "backend-1", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportFailed, Summary: "backend command failed", CompletedAt: now,
+				Findings: []QARuntimeFinding{{
+					Severity:  "critical",
+					Title:     "go test failed",
+					Component: "backend_commands",
+				}},
+			}}},
+		}},
+	}, SupervisorConfig{
+		Repo: "o/r", Now: now,
+		QARuntimePolicy: QARuntimeGatePolicy{OptionalLanes: []string{QARuntimeLaneBackendTest}},
+	})
+	if len(report.QARuntimeGates) != 1 || report.QARuntimeGates[0].Summary.Eligible {
+		t.Fatalf("QA/runtime gates = %#v, want blocked", report.QARuntimeGates)
+	}
+	if !strings.Contains(strings.Join(report.QARuntimeGates[0].Summary.BlockingReasons, "; "), "go test failed") {
+		t.Fatalf("blocking reasons = %#v", report.QARuntimeGates[0].Summary.BlockingReasons)
+	}
+}

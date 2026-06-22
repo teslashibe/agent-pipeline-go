@@ -45,11 +45,51 @@ This repo now contains the generic pipeline library plus the `agent-mcp`,
 | `agent_pipeline_cancel` | Cancel the detached worker process group. |
 | `agent_pipeline_resume` | Resume a paused or failed pipeline. |
 | `agent_supervisor_run` | Dry-run supervisor queue, recovery, hardening, and merge-gate decisions. |
+| `agent_backend_test_run` | Run the backend QA/runtime lane and optionally persist the report on a pipeline state. |
 | `agent_auth_status` | Check provider auth status. |
 | `agent_auth_login` | Run provider login where supported. |
 | `agent_auth_logout` | Run provider logout where supported. |
 
 Provider defaults come from `AGENT_DEFAULT_PROVIDER` and fall back to `claude`.
+
+## Backend QA/runtime lane
+
+`agent_backend_test_run` runs the backend testing lane used by the supervisor's
+QA/runtime gate. By default it runs:
+
+```text
+go test ./...
+go vet ./...
+go build ./...
+```
+
+The lane also records a static backend focus checklist for intake, scoped ticket,
+handoff, pipeline commands, persistence, and review-gate state-machine coverage.
+Command failures become critical blocking findings with command evidence and a
+recommended action. Coverage gaps become warning findings.
+
+Local report only:
+
+```json
+{"repo_dir":"/path/to/agent-pipeline-go"}
+```
+
+Persist a report into a pipeline state and make backend validation required for
+release readiness:
+
+```json
+{
+  "pipeline_id":"agent-pipe-codex-64",
+  "repo_dir":"/path/to/agent-pipeline-go",
+  "qa_required_lanes":"backend_test"
+}
+```
+
+Dogfood supervisor runs should include `qa_required_lanes=backend_test` when a
+backend report is required before release handoff. The persisted report appears
+under `PipelineState.qa_runtime.reports` and is summarized by
+`agent_pipeline_status`, `agent_pipeline_list`, `agent_supervisor_run`, and the
+dashboard.
 
 ## Local dashboard
 

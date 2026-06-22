@@ -138,6 +138,25 @@ func TestHandlePipelineCommandAuthorizationAndIdempotency(t *testing.T) {
 	}
 }
 
+func TestEvaluatePipelineMergeEligibilityBlocksBackendQARuntime(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	state := pipelineCommandTestState(PipelineStatusCompleted, "done")
+	state.Approval = &PipelineApprovalState{Status: PipelineApprovalApproved, Actor: "octo", DecidedAt: now}
+	state.QARuntime = &QARuntimeState{
+		Policy: QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneBackendTest}},
+		Reports: []QARuntimeReport{{
+			ID: "backend-1", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportFailed, Summary: "backend command failed", CompletedAt: now,
+			Findings: []QARuntimeFinding{{Severity: "critical", Title: "go test failed", Blocking: true}},
+		}},
+	}
+	got := EvaluatePipelineMergeEligibility(state, now)
+	if got == nil || got.Eligible || !strings.Contains(got.Reason, "backend command failed") {
+		t.Fatalf("merge eligibility = %#v", got)
+	}
+}
+
 func pipelineCommandTestState(status, stage string) *PipelineState {
 	return &PipelineState{
 		ID:       "agent-pipe-codex-26",
