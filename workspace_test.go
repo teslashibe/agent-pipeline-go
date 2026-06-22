@@ -25,6 +25,13 @@ workspaces:
       provider: codex
       base_branch: main
       max_review_iterations: 3
+    release:
+      auto_release: false
+      require_approval: true
+      tag_strategy: semver
+      semver_bump: patch
+      deployment_pipeline: k8s
+      rollback_escalation: slack_thread
 `
 
 func TestParseWorkspaceRegistry(t *testing.T) {
@@ -46,6 +53,10 @@ func TestParseWorkspaceRegistry(t *testing.T) {
 	}
 	if got.Ticket.EffectiveMode() != WorkspaceTicketModeUpdateSource {
 		t.Fatalf("Ticket mode = %q, want %q", got.Ticket.EffectiveMode(), WorkspaceTicketModeUpdateSource)
+	}
+	policy := got.Release.EffectiveForRepo(got.PrimaryRepo)
+	if policy.TagStrategy != ReleaseTagStrategySemver || policy.SemverBump != ReleaseSemverPatch || policy.RequireApproval == nil || !*policy.RequireApproval {
+		t.Fatalf("release policy = %#v", policy)
 	}
 }
 
@@ -96,6 +107,16 @@ func TestWorkspaceRegistryValidation(t *testing.T) {
 			name:    "invalid ticket mode",
 			yaml:    strings.Replace(validWorkspaceRegistryYAML, "      mode: update_source", "      mode: raw_issue", 1),
 			wantErr: "ticket: mode",
+		},
+		{
+			name:    "invalid release strategy",
+			yaml:    strings.Replace(validWorkspaceRegistryYAML, "      tag_strategy: semver", "      tag_strategy: calendar", 1),
+			wantErr: "release: tag_strategy",
+		},
+		{
+			name:    "invalid release bump",
+			yaml:    strings.Replace(validWorkspaceRegistryYAML, "      semver_bump: patch", "      semver_bump: tiny", 1),
+			wantErr: "release: semver_bump",
 		},
 	}
 

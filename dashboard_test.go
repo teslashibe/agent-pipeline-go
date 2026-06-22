@@ -240,6 +240,53 @@ func TestDashboardCollectorClassifiesMergedPRRecovery(t *testing.T) {
 	}
 }
 
+func TestDashboardCollectorProjectsReleaseState(t *testing.T) {
+	t.Parallel()
+	store := NewDiskStoreAt(t.TempDir())
+	if err := store.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	state := &PipelineState{
+		ID:        "release",
+		Repo:      "o/r",
+		Issue:     28,
+		Status:    PipelineStatusFailed,
+		Stage:     ReleaseStageDeployPipelineStarted,
+		UpdatedAt: now,
+		StartedAt: now.Add(-time.Hour),
+		Release: &ReleaseState{
+			Repo:      "o/r",
+			CommitSHA: "abc123",
+			Tag:       "v1.2.4",
+			Stage:     ReleaseStageDeployPipelineStarted,
+			Status:    ReleaseStatusFailed,
+			Error:     "deploy failed",
+			Deployment: &ReleaseDeployment{
+				ID:     "deploy-42",
+				Status: "failed",
+			},
+		},
+	}
+	if err := store.WriteState(state, 0); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := (DashboardCollector{Store: store, SkipGitHub: true, Now: func() time.Time { return now }}).Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(snap.Pipelines) != 1 {
+		t.Fatalf("pipelines = %#v", snap.Pipelines)
+	}
+	row := snap.Pipelines[0]
+	if row.ReleaseTag != "v1.2.4" || row.ReleaseDeploymentID != "deploy-42" || !strings.Contains(row.ReleaseSummary, "deploy failed") {
+		t.Fatalf("release row = %#v", row)
+	}
+	if len(snap.Blockers) != 1 || !strings.Contains(snap.Blockers[0].Summary, "deploy failed") {
+		t.Fatalf("blockers = %#v", snap.Blockers)
+	}
+}
+
 func TestDashboardCollectorClassifiesClosedIssueRecoveryComment(t *testing.T) {
 	t.Parallel()
 	store := NewDiskStoreAt(t.TempDir())

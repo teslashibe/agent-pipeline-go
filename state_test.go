@@ -58,6 +58,28 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 			BehindBy:          1,
 			SuggestedRecovery: "git push",
 		},
+		Release: &ReleaseState{
+			Workspace: "verum",
+			Repo:      "o/r",
+			CommitSHA: "abc123",
+			Tag:       "v1.2.4",
+			Stage:     ReleaseStageDeployVerified,
+			Status:    ReleaseStatusCompleted,
+			Deployment: &ReleaseDeployment{
+				ID:     "deploy-42",
+				Status: "verified",
+			},
+			AuditEvents: []ReleaseAuditEvent{{
+				ID:           "release_audit_1",
+				Action:       "deploy_verified",
+				Actor:        "octo",
+				Tag:          "v1.2.4",
+				CommitSHA:    "abc123",
+				Workspace:    "verum",
+				Repo:         "o/r",
+				DeploymentID: "deploy-42",
+			}},
+		},
 	}
 	if err := d.WriteState(st, 0); err != nil {
 		t.Fatalf("WriteState: %v", err)
@@ -80,6 +102,9 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 	}
 	if roundTrip.Handoff == nil || roundTrip.Handoff.LocalHead != "local" || roundTrip.Handoff.RemoteHead != "remote" || roundTrip.Handoff.BaseHead != "base" || roundTrip.Handoff.BehindBy != 1 || roundTrip.Handoff.SuggestedRecovery == "" {
 		t.Fatalf("handoff round trip = %#v", roundTrip.Handoff)
+	}
+	if roundTrip.Release == nil || roundTrip.Release.Tag != "v1.2.4" || roundTrip.Release.Deployment == nil || roundTrip.Release.Deployment.ID != "deploy-42" || len(roundTrip.Release.AuditEvents) != 1 {
+		t.Fatalf("release round trip = %#v", roundTrip.Release)
 	}
 	if states := d.ListStates(); len(states) != 1 {
 		t.Fatalf("ListStates len = %d, want 1", len(states))

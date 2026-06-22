@@ -21,6 +21,13 @@ workspaces:
       provider: codex
       base_branch: main
       max_review_iterations: 3
+    release:
+      auto_release: false
+      require_approval: true
+      tag_strategy: semver
+      semver_bump: patch
+      deployment_pipeline: k8s
+      rollback_escalation: slack_thread
 
   - id: smore
     display_name: Smore
@@ -44,3 +51,10 @@ workspaces:
       provider: codex
       base_branch: main
       max_review_iterations: 3
+    release:
+      auto_release: false
+      require_approval: true
+      tag_strategy: semver
+      semver_bump: patch
+      deployment_pipeline: k8s
+      rollback_escalation: slack_thread

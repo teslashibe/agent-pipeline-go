@@ -76,13 +76,28 @@ func registerTools(s *server.MCPServer) {
 	s.AddTool(mcp.NewTool("agent_pipeline_command",
 		mcp.WithDescription("Apply an audited pipeline command shared with Slack actions."),
 		mcp.WithString("pipeline_id", mcp.Required()),
-		mcp.WithString("command", mcp.Required(), mcp.Enum("approve", "request_changes", "pause", "cancel", "resume", "recover")),
+		mcp.WithString("command", mcp.Required(), mcp.Enum("approve", "request_changes", "pause", "cancel", "resume", "recover", "approve_release", "rollback_release", "escalate_release")),
 		mcp.WithString("action_id"),
 		mcp.WithString("body"),
 		mcp.WithString("slack_user_id"),
 		mcp.WithString("github_login"),
 		mcp.WithString("role"),
 	), handlePipelineCommand)
+
+	s.AddTool(mcp.NewTool("agent_release_start",
+		mcp.WithDescription("Start or resume release-agent tag and deployment handoff for a merged PR commit."),
+		mcp.WithString("workspace", mcp.Required()),
+		mcp.WithString("repo", mcp.Description("GitHub repo as owner/name")),
+		mcp.WithInteger("pr_number"),
+		mcp.WithString("commit_sha", mcp.Required()),
+		mcp.WithString("pipeline_id"),
+		mcp.WithString("workspace_registry"),
+		mcp.WithString("semver_bump", mcp.Enum("patch", "minor", "major")),
+		mcp.WithBoolean("approved"),
+		mcp.WithString("slack_user_id"),
+		mcp.WithString("github_login"),
+		mcp.WithString("role"),
+	), handleReleaseStart)
 
 	s.AddTool(mcp.NewTool("agent_handoff_run",
 		mcp.WithDescription("Validate an approved scoped ticket handoff and start its workspace pipeline."),
@@ -243,6 +258,73 @@ func handlePipelineCommand(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 		if err := pipeline.StartWorker(ctx, id, true, pipeline.WorkerStarterConfig{}); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
+	}
+	return jsonResult(result)
+}
+
+func handleReleaseStart(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	workspaceID, err := req.RequireString("workspace")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	commitSHA, err := req.RequireString("commit_sha")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	registryPath := firstNonEmpty(req.GetString("workspace_registry", ""), os.Getenv("AGENT_WORKSPACE_REGISTRY"), pipeline.DefaultWorkspaceRegistryPath)
+	workspaces, err := pipeline.LoadWorkspaceRegistry(registryPath)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	workspace, err := workspaces.Workspace(workspaceID)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	repo := firstNonEmpty(req.GetString("repo", ""), workspace.PrimaryRepo)
+	disk := pipeline.NewDiskStore()
+	if err := disk.EnsureDir(); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	pipelineID := req.GetString("pipeline_id", "")
+	var state *pipeline.PipelineState
+	if pipelineID != "" {
+		if existing, ok := disk.ReadState(pipelineID); ok {
+			state = existing
+		}
+	}
+	if state == nil {
+		pipelineID = firstNonEmpty(pipelineID, fmt.Sprintf("agent-release-%s-%d", strings.ReplaceAll(repo, "/", "-"), time.Now().UnixNano()))
+		now := time.Now()
+		state = &pipeline.PipelineState{
+			ID:        pipelineID,
+			Repo:      repo,
+			PRNumber:  req.GetInt("pr_number", 0),
+			Status:    pipeline.PipelineStatusRunning,
+			Stage:     pipeline.ReleaseStageCandidate,
+			StartedAt: now,
+			UpdatedAt: now,
+		}
+	}
+	role := req.GetString("role", pipeline.IntakeRoleMaintainer)
+	result, err := (pipeline.ReleaseService{
+		Git:    pipeline.NewGH(""),
+		Deploy: pipeline.SyntheticDeployTracker{},
+		Store:  disk,
+	}).Start(ctx, state, pipeline.ReleaseStartInput{
+		Workspace:  *workspace,
+		Repo:       repo,
+		PRNumber:   req.GetInt("pr_number", state.PRNumber),
+		CommitSHA:  commitSHA,
+		SemverBump: req.GetString("semver_bump", ""),
+		Approved:   req.GetBool("approved", false),
+		Actor: pipeline.SlackActor{
+			SlackUserID: firstNonEmpty(req.GetString("slack_user_id", ""), "mcp"),
+			GitHubLogin: firstNonEmpty(req.GetString("github_login", ""), "mcp"),
+			Roles:       []string{role},
+		},
+	})
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	return jsonResult(result)
 }

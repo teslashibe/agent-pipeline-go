@@ -302,6 +302,48 @@ func (g *GHClient) ReadyPR(ctx context.Context, repo string, number int) error {
 	return err
 }
 
+// LatestTag returns the newest release tag known to GitHub. An empty result is
+// valid and lets the release service start semver at v0.0.1.
+func (g *GHClient) LatestTag(ctx context.Context, repo string) (string, error) {
+	out, err := g.run(ctx, "release", "list", "-R", repo, "--limit", "1", "--json", "tagName")
+	if err != nil {
+		return "", err
+	}
+	var raw []struct {
+		TagName string `json:"tagName"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return "", fmt.Errorf("gh: parse release list: %w", err)
+	}
+	if len(raw) == 0 {
+		return "", nil
+	}
+	return strings.TrimSpace(raw[0].TagName), nil
+}
+
+// CreateTag creates a lightweight remote tag ref at commitSHA. Release notes are
+// accepted by the interface for audit/testability, but GitHub tag refs do not
+// store them.
+func (g *GHClient) CreateTag(ctx context.Context, repo, tag, commitSHA, _ string) error {
+	if strings.TrimSpace(repo) == "" || strings.TrimSpace(tag) == "" || strings.TrimSpace(commitSHA) == "" {
+		return errors.New("gh: repo, tag, and commit SHA are required")
+	}
+	_, err := g.run(ctx, "api", fmt.Sprintf("repos/%s/git/refs", repo),
+		"-f", "ref=refs/tags/"+tag,
+		"-f", "sha="+commitSHA)
+	return err
+}
+
+// PushTag verifies that the remote tag exists. CreateTag already creates the
+// remote ref through GitHub, so there is no local git push in this adapter.
+func (g *GHClient) PushTag(ctx context.Context, repo, tag string) error {
+	if strings.TrimSpace(repo) == "" || strings.TrimSpace(tag) == "" {
+		return errors.New("gh: repo and tag are required")
+	}
+	_, err := g.run(ctx, "api", fmt.Sprintf("repos/%s/git/ref/tags/%s", repo, tag))
+	return err
+}
+
 // BranchHasCommits reports whether branch has at least one commit on origin
 // beyond base. Used to verify the code agent actually pushed before opening a PR.
 func (g *GHClient) BranchHasCommits(ctx context.Context, repo, branch, base string) (bool, error) {

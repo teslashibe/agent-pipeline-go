@@ -97,6 +97,65 @@ func TestSlackPipelineAdapterHandleInteraction(t *testing.T) {
 	}
 }
 
+func TestSlackPipelineAdapterHandlesReleaseApproval(t *testing.T) {
+	t.Parallel()
+
+	payload := map[string]any{
+		"type":    "block_actions",
+		"team":    map[string]any{"id": "T123"},
+		"user":    map[string]any{"id": "U123"},
+		"channel": map[string]any{"id": "C123"},
+		"message": map[string]any{"ts": "1710000000.000100", "thread_ts": "1710000000.000100"},
+		"actions": []map[string]any{{
+			"action_id": "approve_release_button",
+			"value":     `{"pipeline_id":"agent-pipe-codex-26","command":"approve_release","action_id":"pipe_act_release_approve","version":1,"text":"release it"}`,
+		}},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("Marshal payload: %v", err)
+	}
+	store := &DiskStore{dir: t.TempDir()}
+	if err := store.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	state := pipelineCommandTestState(PipelineStatusPaused, ReleaseStageCandidate)
+	state.Release = &ReleaseState{
+		Workspace: "verum",
+		Repo:      state.Repo,
+		CommitSHA: "abc123",
+		Stage:     ReleaseStageCandidate,
+		Status:    ReleaseStatusPendingApproval,
+		Approval:  &ReleaseApprovalState{Required: true, Status: PipelineApprovalPending},
+	}
+	if err := store.WriteState(state, 0); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	adapter := SlackPipelineAdapter{
+		Store: store,
+		Identity: NewSlackIdentityMapper([]SlackUserMapping{{
+			SlackUserID: "U123",
+			GitHubLogin: "maintainer-login",
+			Roles:       []string{IntakeRoleMaintainer},
+		}}),
+		Now: func() time.Time { return time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC) },
+	}
+	result, err := adapter.HandleInteraction([]byte("payload=" + url.QueryEscape(string(raw))))
+	if err != nil {
+		t.Fatalf("HandleInteraction: %v", err)
+	}
+	if result.Command != PipelineCommandApproveRelease || !result.Reevaluate {
+		t.Fatalf("result = %#v", result)
+	}
+	got, ok := store.ReadState(state.ID)
+	if !ok || got.Release == nil || got.Release.Approval.Status != PipelineApprovalApproved {
+		t.Fatalf("state = %#v ok=%v", got, ok)
+	}
+	if len(got.Release.AuditEvents) != 1 || got.Release.AuditEvents[0].Actor != "maintainer-login" || got.Release.AuditEvents[0].SlackThreadTS == "" {
+		t.Fatalf("release audit = %#v", got.Release.AuditEvents)
+	}
+}
+
 func TestRenderPipelineSlackMessage(t *testing.T) {
 	t.Parallel()
 
@@ -118,6 +177,15 @@ func TestRenderPipelineSlackMessage(t *testing.T) {
 	msg = RenderPipelineSlackMessage(PipelineEvent{Type: PipelineEventChecksCompleted, Repo: state.Repo, Issue: state.Issue}, state)
 	if !strings.Contains(msg, "Checks failed") || !strings.Contains(msg, "go test failed") {
 		t.Fatalf("failed checks message = %q", msg)
+	}
+	state.Release = &ReleaseState{Tag: "v1.2.4", CommitSHA: "abc123", Deployment: &ReleaseDeployment{ID: "deploy-42"}}
+	msg = RenderPipelineSlackMessage(PipelineEvent{Type: PipelineEventReleaseTagged, Repo: state.Repo, Issue: state.Issue}, state)
+	if !strings.Contains(msg, "Release tag pushed") || !strings.Contains(msg, "v1.2.4") {
+		t.Fatalf("release tag message = %q", msg)
+	}
+	msg = RenderPipelineSlackMessage(PipelineEvent{Type: PipelineEventDeployVerified, Repo: state.Repo, Issue: state.Issue}, state)
+	if !strings.Contains(msg, "Deploy verified") || !strings.Contains(msg, "deploy-42") {
+		t.Fatalf("deploy message = %q", msg)
 	}
 }
 

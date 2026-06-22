@@ -24,6 +24,13 @@ const (
 	PipelineEventCancelled         PipelineEventType = "pipeline.cancelled"
 	PipelineEventFailed            PipelineEventType = "pipeline.failed"
 	PipelineEventCompleted         PipelineEventType = "pipeline.completed"
+	PipelineEventReleaseCandidate  PipelineEventType = "pipeline.release_candidate"
+	PipelineEventReleaseApproved   PipelineEventType = "pipeline.release_approved"
+	PipelineEventReleaseTagged     PipelineEventType = "pipeline.release_tagged"
+	PipelineEventDeployStarted     PipelineEventType = "pipeline.deploy_started"
+	PipelineEventDeployVerified    PipelineEventType = "pipeline.deploy_verified"
+	PipelineEventReleaseRollback   PipelineEventType = "pipeline.release_rollback"
+	PipelineEventReleaseEscalated  PipelineEventType = "pipeline.release_escalated"
 )
 
 type PipelineEvent struct {
@@ -120,6 +127,28 @@ func RenderPipelineSlackMessage(event PipelineEvent, state *PipelineState) strin
 		return fmt.Sprintf("Manual review required for %s: %s", subject, event.Message)
 	case PipelineEventRecovered:
 		return fmt.Sprintf("Manual recovery recorded for %s.", subject)
+	case PipelineEventReleaseCandidate:
+		if state != nil && state.Release != nil {
+			return fmt.Sprintf("Release candidate for %s at %s is awaiting tag %s.", subject, state.Release.CommitSHA, firstNonEmptyIntake(state.Release.Tag, "calculation"))
+		}
+	case PipelineEventReleaseApproved:
+		return fmt.Sprintf("Release approved for %s.", subject)
+	case PipelineEventReleaseTagged:
+		if state != nil && state.Release != nil {
+			return fmt.Sprintf("Release tag pushed for %s: %s", subject, state.Release.Tag)
+		}
+	case PipelineEventDeployStarted:
+		if state != nil && state.Release != nil && state.Release.Deployment != nil {
+			return fmt.Sprintf("Deploy pipeline started for %s: %s", subject, state.Release.Deployment.ID)
+		}
+	case PipelineEventDeployVerified:
+		if state != nil && state.Release != nil && state.Release.Deployment != nil {
+			return fmt.Sprintf("Deploy verified for %s: %s", subject, state.Release.Deployment.ID)
+		}
+	case PipelineEventReleaseRollback:
+		return fmt.Sprintf("Release rollback required for %s: %s", subject, event.Message)
+	case PipelineEventReleaseEscalated:
+		return fmt.Sprintf("Release escalated for %s: %s", subject, event.Message)
 	case PipelineEventCancelled:
 		return fmt.Sprintf("Pipeline cancelled for %s.", subject)
 	case PipelineEventFailed:

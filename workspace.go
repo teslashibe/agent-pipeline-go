@@ -37,6 +37,7 @@ type Workspace struct {
 	Roles            map[string][]string       `yaml:"roles"`
 	Ticket           WorkspaceTicketRouting    `yaml:"ticket,omitempty"`
 	Pipeline         WorkspacePipelineDefaults `yaml:"pipeline"`
+	Release          WorkspaceReleasePolicy    `yaml:"release,omitempty"`
 }
 
 const (
@@ -59,6 +60,40 @@ type WorkspacePipelineDefaults struct {
 	ReviewModel         string   `yaml:"review_model,omitempty"`
 	FixModel            string   `yaml:"fix_model,omitempty"`
 	MaxReviewIterations int      `yaml:"max_review_iterations"`
+}
+
+const (
+	ReleaseTagStrategySemver = "semver"
+	ReleaseTagStrategyStatic = "static"
+
+	ReleaseSemverPatch = "patch"
+	ReleaseSemverMinor = "minor"
+	ReleaseSemverMajor = "major"
+)
+
+// WorkspaceReleasePolicy controls release-agent behavior for one workspace,
+// with optional per-repo overrides.
+type WorkspaceReleasePolicy struct {
+	AutoRelease        bool                `yaml:"auto_release,omitempty"`
+	RequireApproval    *bool               `yaml:"require_approval,omitempty"`
+	TagStrategy        string              `yaml:"tag_strategy,omitempty"`
+	SemverBump         string              `yaml:"semver_bump,omitempty"`
+	StaticTag          string              `yaml:"static_tag,omitempty"`
+	DeploymentPipeline string              `yaml:"deployment_pipeline,omitempty"`
+	RollbackEscalation string              `yaml:"rollback_escalation,omitempty"`
+	Repos              []RepoReleasePolicy `yaml:"repos,omitempty"`
+}
+
+// RepoReleasePolicy overrides workspace release defaults for one repository.
+type RepoReleasePolicy struct {
+	Repo               string `yaml:"repo"`
+	AutoRelease        *bool  `yaml:"auto_release,omitempty"`
+	RequireApproval    *bool  `yaml:"require_approval,omitempty"`
+	TagStrategy        string `yaml:"tag_strategy,omitempty"`
+	SemverBump         string `yaml:"semver_bump,omitempty"`
+	StaticTag          string `yaml:"static_tag,omitempty"`
+	DeploymentPipeline string `yaml:"deployment_pipeline,omitempty"`
+	RollbackEscalation string `yaml:"rollback_escalation,omitempty"`
 }
 
 // LoadWorkspaceRegistry reads and validates a workspace registry YAML file.
@@ -164,6 +199,9 @@ func (w *Workspace) Validate() error {
 	if err := w.Pipeline.Validate(); err != nil {
 		return fmt.Errorf("pipeline: %w", err)
 	}
+	if err := w.Release.Validate(w); err != nil {
+		return fmt.Errorf("release: %w", err)
+	}
 	return nil
 }
 
@@ -205,6 +243,102 @@ func (p WorkspacePipelineDefaults) Validate() error {
 		return fmt.Errorf("max_review_iterations must be greater than 0")
 	}
 	return nil
+}
+
+func (p WorkspaceReleasePolicy) Validate(w *Workspace) error {
+	effective := p.EffectiveForRepo("")
+	if err := validateReleaseTagStrategy(effective.TagStrategy, effective.SemverBump, effective.StaticTag); err != nil {
+		return err
+	}
+	seen := map[string]struct{}{}
+	for i, repo := range p.Repos {
+		if err := validateRepoName(fmt.Sprintf("repos[%d].repo", i), repo.Repo); err != nil {
+			return err
+		}
+		if _, ok := seen[strings.TrimSpace(repo.Repo)]; ok {
+			return fmt.Errorf("repos[%d].repo %q is duplicated", i, repo.Repo)
+		}
+		seen[strings.TrimSpace(repo.Repo)] = struct{}{}
+		resolved := p.EffectiveForRepo(repo.Repo)
+		if err := validateReleaseTagStrategy(resolved.TagStrategy, resolved.SemverBump, resolved.StaticTag); err != nil {
+			return fmt.Errorf("repos[%d]: %w", i, err)
+		}
+		if w != nil && repo.Repo != w.PrimaryRepo && !stringInSlice(w.DependencyRepos, repo.Repo) {
+			return fmt.Errorf("repos[%d].repo %q must be primary_repo or dependency_repos entry", i, repo.Repo)
+		}
+	}
+	return nil
+}
+
+func (p WorkspaceReleasePolicy) EffectiveForRepo(repo string) WorkspaceReleasePolicy {
+	out := p
+	out.Repos = nil
+	if strings.TrimSpace(out.TagStrategy) == "" {
+		out.TagStrategy = ReleaseTagStrategySemver
+	}
+	if strings.TrimSpace(out.SemverBump) == "" {
+		out.SemverBump = ReleaseSemverPatch
+	}
+	if out.RequireApproval == nil {
+		required := !out.AutoRelease
+		out.RequireApproval = &required
+	}
+	repo = strings.TrimSpace(repo)
+	for _, override := range p.Repos {
+		if strings.TrimSpace(override.Repo) != repo {
+			continue
+		}
+		if override.AutoRelease != nil {
+			out.AutoRelease = *override.AutoRelease
+		}
+		if override.RequireApproval != nil {
+			out.RequireApproval = override.RequireApproval
+		}
+		if strings.TrimSpace(override.TagStrategy) != "" {
+			out.TagStrategy = strings.TrimSpace(override.TagStrategy)
+		}
+		if strings.TrimSpace(override.SemverBump) != "" {
+			out.SemverBump = strings.TrimSpace(override.SemverBump)
+		}
+		if strings.TrimSpace(override.StaticTag) != "" {
+			out.StaticTag = strings.TrimSpace(override.StaticTag)
+		}
+		if strings.TrimSpace(override.DeploymentPipeline) != "" {
+			out.DeploymentPipeline = strings.TrimSpace(override.DeploymentPipeline)
+		}
+		if strings.TrimSpace(override.RollbackEscalation) != "" {
+			out.RollbackEscalation = strings.TrimSpace(override.RollbackEscalation)
+		}
+		if out.RequireApproval == nil {
+			required := !out.AutoRelease
+			out.RequireApproval = &required
+		}
+		return out
+	}
+	return out
+}
+
+func validateReleaseTagStrategy(strategy, bump, staticTag string) error {
+	strategy = strings.TrimSpace(strategy)
+	if strategy == "" {
+		strategy = ReleaseTagStrategySemver
+	}
+	switch strategy {
+	case ReleaseTagStrategySemver:
+		switch strings.TrimSpace(bump) {
+		case "", ReleaseSemverPatch, ReleaseSemverMinor, ReleaseSemverMajor:
+			return nil
+		default:
+			return fmt.Errorf("semver_bump %q must be patch, minor, or major", bump)
+		}
+	case ReleaseTagStrategyStatic:
+		if strings.TrimSpace(staticTag) == "" {
+			return fmt.Errorf("static_tag is required when tag_strategy is static")
+		}
+		return nil
+	default:
+		return fmt.Errorf("tag_strategy %q must be %q or %q", strategy, ReleaseTagStrategySemver, ReleaseTagStrategyStatic)
+	}
 }
 
 func validateRepoName(field, repo string) error {

@@ -9,12 +9,15 @@ import (
 type PipelineCommand string
 
 const (
-	PipelineCommandApprove        PipelineCommand = "approve"
-	PipelineCommandRequestChanges PipelineCommand = "request_changes"
-	PipelineCommandPause          PipelineCommand = "pause"
-	PipelineCommandCancel         PipelineCommand = "cancel"
-	PipelineCommandResume         PipelineCommand = "resume"
-	PipelineCommandRecover        PipelineCommand = "recover"
+	PipelineCommandApprove         PipelineCommand = "approve"
+	PipelineCommandRequestChanges  PipelineCommand = "request_changes"
+	PipelineCommandPause           PipelineCommand = "pause"
+	PipelineCommandCancel          PipelineCommand = "cancel"
+	PipelineCommandResume          PipelineCommand = "resume"
+	PipelineCommandRecover         PipelineCommand = "recover"
+	PipelineCommandApproveRelease  PipelineCommand = "approve_release"
+	PipelineCommandRollbackRelease PipelineCommand = "rollback_release"
+	PipelineCommandEscalateRelease PipelineCommand = "escalate_release"
 )
 
 const (
@@ -156,6 +159,65 @@ func HandlePipelineCommand(state *PipelineState, input PipelineCommandInput) (Pi
 		}
 		state.MergeEligibility = EvaluatePipelineMergeEligibility(state, now)
 		recordPipelineEvent(state, PipelineEventRecovered, "manual recovery recorded", now)
+	case PipelineCommandApproveRelease:
+		if state.Release == nil {
+			return PipelineCommandResult{}, fmt.Errorf("pipeline command: release state is required")
+		}
+		state.Release.Approval = &ReleaseApprovalState{
+			Required:  true,
+			Status:    PipelineApprovalApproved,
+			Actor:     input.Actor.GitHubLogin,
+			Source:    "slack",
+			DecidedAt: now,
+			Feedback:  strings.TrimSpace(input.Body),
+		}
+		state.Release.Status = ReleaseStatusRunning
+		state.Release.Stage = ReleaseStageCandidate
+		state.Release.Error = ""
+		state.Release.UpdatedAt = now
+		state.Status = PipelineStatusRunning
+		state.Stage = ReleaseStageCandidate
+		state.Error = ""
+		updatePipelineSlackRef(state, input.Slack, actionID)
+		state.Release.appendAudit("release_approved", input.Actor.GitHubLogin, state.Slack, now, strings.TrimSpace(input.Body))
+		recordPipelineEvent(state, PipelineEventReleaseApproved, "release approved from Slack", now)
+		result.Reevaluate = true
+	case PipelineCommandRollbackRelease:
+		if state.Release == nil {
+			return PipelineCommandResult{}, fmt.Errorf("pipeline command: release state is required")
+		}
+		state.Release.Status = ReleaseStatusRollback
+		state.Release.Rollback = &ReleaseRecovery{
+			Status: ReleaseStatusRollback,
+			Actor:  input.Actor.GitHubLogin,
+			Source: "manual",
+			Note:   strings.TrimSpace(input.Body),
+			Time:   now,
+		}
+		state.Release.UpdatedAt = now
+		state.Status = PipelineStatusFailed
+		state.Error = firstNonEmptyIntake(strings.TrimSpace(input.Body), "release rollback required")
+		updatePipelineSlackRef(state, input.Slack, actionID)
+		state.Release.appendAudit("release_rollback_required", input.Actor.GitHubLogin, state.Slack, now, state.Error)
+		recordPipelineEvent(state, PipelineEventReleaseRollback, state.Error, now)
+	case PipelineCommandEscalateRelease:
+		if state.Release == nil {
+			return PipelineCommandResult{}, fmt.Errorf("pipeline command: release state is required")
+		}
+		state.Release.Status = ReleaseStatusEscalated
+		state.Release.Escalation = &ReleaseRecovery{
+			Status: ReleaseStatusEscalated,
+			Actor:  input.Actor.GitHubLogin,
+			Source: "manual",
+			Note:   strings.TrimSpace(input.Body),
+			Time:   now,
+		}
+		state.Release.UpdatedAt = now
+		state.Status = PipelineStatusFailed
+		state.Error = firstNonEmptyIntake(strings.TrimSpace(input.Body), "release escalated")
+		updatePipelineSlackRef(state, input.Slack, actionID)
+		state.Release.appendAudit("release_escalated", input.Actor.GitHubLogin, state.Slack, now, state.Error)
+		recordPipelineEvent(state, PipelineEventReleaseEscalated, state.Error, now)
 	}
 	state.Version++
 	state.UpdatedAt = now
@@ -216,7 +278,7 @@ func authorizePipelineCommand(command PipelineCommand, actor SlackActor) error {
 
 func allowedRolesForPipelineCommand(command PipelineCommand) []string {
 	switch command {
-	case PipelineCommandApprove, PipelineCommandRequestChanges, PipelineCommandRecover:
+	case PipelineCommandApprove, PipelineCommandRequestChanges, PipelineCommandRecover, PipelineCommandApproveRelease, PipelineCommandRollbackRelease, PipelineCommandEscalateRelease:
 		return []string{IntakeRoleMaintainer, IntakeRoleProductOwner}
 	case PipelineCommandPause, PipelineCommandCancel, PipelineCommandResume:
 		return []string{IntakeRoleMaintainer, IntakeRoleProductOwner, IntakeRolePipelineRunner}
@@ -241,6 +303,10 @@ func validatePipelineCommandState(command PipelineCommand, status string) error 
 		}
 	case PipelineCommandRecover:
 		if status == PipelineStatusManualReview || status == PipelineStatusFailed {
+			return nil
+		}
+	case PipelineCommandApproveRelease, PipelineCommandRollbackRelease, PipelineCommandEscalateRelease:
+		if status == PipelineStatusRunning || status == PipelineStatusPaused || status == PipelineStatusFailed || status == PipelineStatusCompleted {
 			return nil
 		}
 	case PipelineCommandApprove, PipelineCommandRequestChanges:
@@ -269,6 +335,12 @@ func pipelineCommandMessage(command PipelineCommand) string {
 		return "pipeline resume requested"
 	case PipelineCommandRecover:
 		return "manual recovery recorded"
+	case PipelineCommandApproveRelease:
+		return "release approved"
+	case PipelineCommandRollbackRelease:
+		return "release rollback required"
+	case PipelineCommandEscalateRelease:
+		return "release escalated"
 	default:
 		return string(command)
 	}
