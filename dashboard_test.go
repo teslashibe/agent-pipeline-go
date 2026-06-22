@@ -8,9 +8,13 @@ import (
 )
 
 type fakeDashboardGH struct {
-	issues []DashboardIssue
-	prs    []DashboardPR
-	err    error
+	issues   []DashboardIssue
+	prs      []DashboardPR
+	prByNum  map[int]DashboardPR
+	recovery map[int]DashboardIssueRecovery
+	err      error
+	prErr    error
+	issueErr error
 }
 
 func (f fakeDashboardGH) ListQueuedIssues(context.Context, string, IssueListOptions) ([]DashboardIssue, error) {
@@ -25,6 +29,34 @@ func (f fakeDashboardGH) ListRecentPRs(context.Context, string, int) ([]Dashboar
 		return nil, f.err
 	}
 	return f.prs, nil
+}
+
+func (f fakeDashboardGH) GetDashboardPR(_ context.Context, _ string, number int) (*DashboardPR, error) {
+	if f.prErr != nil {
+		return nil, f.prErr
+	}
+	if f.prByNum == nil {
+		return nil, nil
+	}
+	pr, ok := f.prByNum[number]
+	if !ok {
+		return nil, nil
+	}
+	return &pr, nil
+}
+
+func (f fakeDashboardGH) GetDashboardIssueRecovery(_ context.Context, _ string, number int) (*DashboardIssueRecovery, error) {
+	if f.issueErr != nil {
+		return nil, f.issueErr
+	}
+	if f.recovery == nil {
+		return nil, nil
+	}
+	recovery, ok := f.recovery[number]
+	if !ok {
+		return nil, nil
+	}
+	return &recovery, nil
 }
 
 func TestDashboardCollectorBuildsReadOnlySnapshot(t *testing.T) {
@@ -85,6 +117,9 @@ func TestDashboardCollectorBuildsReadOnlySnapshot(t *testing.T) {
 	if snap.Pipelines[0].ID != "blocked" || snap.Pipelines[0].DisplayStatus != "blocked" {
 		t.Fatalf("first pipeline = %#v, want blocked sorted first", snap.Pipelines[0])
 	}
+	if !snap.Pipelines[0].LatestForIssue || snap.Pipelines[0].StateRoot == "" {
+		t.Fatalf("first pipeline latest/source = %#v", snap.Pipelines[0])
+	}
 	if !snap.Pipelines[0].ErrorTruncated || len([]rune(snap.Pipelines[0].ErrorSummary)) > 48 {
 		t.Fatalf("error summary = %q truncated=%v", snap.Pipelines[0].ErrorSummary, snap.Pipelines[0].ErrorTruncated)
 	}
@@ -96,6 +131,228 @@ func TestDashboardCollectorBuildsReadOnlySnapshot(t *testing.T) {
 	}
 	if len(snap.QueuedIssues) != 1 || len(snap.RecentPRs) != 1 {
 		t.Fatalf("github rows issues=%d prs=%d", len(snap.QueuedIssues), len(snap.RecentPRs))
+	}
+}
+
+func TestDashboardCollectorLoadsMultipleStateRootsAndMarksLatest(t *testing.T) {
+	t.Parallel()
+	root1 := NewDiskStoreAt(t.TempDir())
+	root2 := NewDiskStoreAt(t.TempDir())
+	for _, store := range []*DiskStore{root1, root2} {
+		if err := store.EnsureDir(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	old := &PipelineState{
+		ID:        "old",
+		Repo:      "o/r",
+		Issue:     41,
+		Status:    "failed",
+		Stage:     "review",
+		UpdatedAt: now.Add(-2 * time.Hour),
+		StartedAt: now.Add(-3 * time.Hour),
+		Error:     "old failed run",
+	}
+	latest := &PipelineState{
+		ID:        "latest",
+		Repo:      "o/r",
+		Issue:     41,
+		Status:    "failed",
+		Stage:     "review",
+		UpdatedAt: now,
+		StartedAt: now.Add(-time.Hour),
+		Error:     "new failed run",
+	}
+	if err := root1.WriteState(old, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := root2.WriteState(latest, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := (DashboardCollector{
+		StateDirs:  []string{root1.Dir()},
+		StateGlobs: []string{root2.Dir()},
+		SkipGitHub: true,
+		Now:        func() time.Time { return now },
+	}).Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(snap.StateDirs) != 2 || len(snap.StateSources) != 2 {
+		t.Fatalf("state dirs=%#v sources=%#v", snap.StateDirs, snap.StateSources)
+	}
+	if len(snap.Pipelines) != 2 {
+		t.Fatalf("pipelines len = %d, want 2", len(snap.Pipelines))
+	}
+	byID := map[string]DashboardPipeline{}
+	for _, row := range snap.Pipelines {
+		byID[row.ID] = row
+	}
+	if !byID["latest"].LatestForIssue || byID["latest"].Historical {
+		t.Fatalf("latest row = %#v", byID["latest"])
+	}
+	if byID["old"].DisplayStatus != "historical_failed" || !byID["old"].Historical {
+		t.Fatalf("old row = %#v", byID["old"])
+	}
+	if len(snap.Blockers) != 1 || snap.Blockers[0].Pipeline != "latest" {
+		t.Fatalf("blockers = %#v", snap.Blockers)
+	}
+}
+
+func TestDashboardCollectorClassifiesMergedPRRecovery(t *testing.T) {
+	t.Parallel()
+	store := NewDiskStoreAt(t.TempDir())
+	if err := store.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	mergedAt := now.Add(time.Minute)
+	state := &PipelineState{
+		ID:        "failed",
+		Repo:      "o/r",
+		Issue:     23,
+		Status:    "failed",
+		Stage:     "review",
+		PRNumber:  40,
+		UpdatedAt: now,
+		StartedAt: now.Add(-time.Hour),
+		Error:     "review provider returned malformed prose",
+	}
+	if err := store.WriteState(state, 0); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := (DashboardCollector{
+		Store:  store,
+		GitHub: fakeDashboardGH{prs: []DashboardPR{{Number: 40, Status: "merged", MergedAt: &mergedAt}}},
+		Repo:   "o/r",
+		Now:    func() time.Time { return now },
+	}).Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if got := snap.Pipelines[0].DisplayStatus; got != "recovered" {
+		t.Fatalf("display status = %q, want recovered", got)
+	}
+	if len(snap.Blockers) != 0 {
+		t.Fatalf("blockers = %#v, want none", snap.Blockers)
+	}
+}
+
+func TestDashboardCollectorClassifiesClosedIssueRecoveryComment(t *testing.T) {
+	t.Parallel()
+	store := NewDiskStoreAt(t.TempDir())
+	if err := store.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	state := &PipelineState{
+		ID:        "failed",
+		Repo:      "o/r",
+		Issue:     26,
+		Status:    "failed",
+		Stage:     "review",
+		UpdatedAt: now,
+		StartedAt: now.Add(-time.Hour),
+		Error:     "manual follow-up required",
+	}
+	if err := store.WriteState(state, 0); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := (DashboardCollector{
+		Store: store,
+		GitHub: fakeDashboardGH{recovery: map[int]DashboardIssueRecovery{
+			26: {Number: 26, State: "closed", Recovered: true, RecoverySummary: "closed issue has explicit recovery comment"},
+		}},
+		Repo: "o/r",
+		Now:  func() time.Time { return now },
+	}).Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if got := snap.Pipelines[0].DisplayStatus; got != "recovered" {
+		t.Fatalf("display status = %q, want recovered", got)
+	}
+	if snap.Pipelines[0].RecoverySummary == "" {
+		t.Fatalf("recovery summary missing: %#v", snap.Pipelines[0])
+	}
+	if len(snap.Blockers) != 0 {
+		t.Fatalf("blockers = %#v, want none", snap.Blockers)
+	}
+}
+
+func TestDashboardCollectorKeepsLatestFailedAsBlocker(t *testing.T) {
+	t.Parallel()
+	store := NewDiskStoreAt(t.TempDir())
+	if err := store.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	state := &PipelineState{
+		ID:        "failed",
+		Repo:      "o/r",
+		Issue:     42,
+		Status:    "failed",
+		Stage:     "review",
+		UpdatedAt: now,
+		StartedAt: now.Add(-time.Hour),
+		Error:     "unresolved failure",
+	}
+	if err := store.WriteState(state, 0); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := (DashboardCollector{Store: store, SkipGitHub: true, Now: func() time.Time { return now }}).Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if got := snap.Pipelines[0].DisplayStatus; got != "failed" {
+		t.Fatalf("display status = %q, want failed", got)
+	}
+	if len(snap.Blockers) != 1 || snap.Blockers[0].Pipeline != "failed" {
+		t.Fatalf("blockers = %#v", snap.Blockers)
+	}
+}
+
+func TestDashboardCollectorCountsDeadLatestWorkerAsBlocker(t *testing.T) {
+	t.Parallel()
+	store := NewDiskStoreAt(t.TempDir())
+	if err := store.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	old := &PipelineState{
+		ID:        "old-running",
+		Repo:      "o/r",
+		Issue:     43,
+		Status:    "running",
+		Stage:     "code",
+		WorkerPID: 999999999,
+		UpdatedAt: now.Add(-time.Hour),
+		StartedAt: now.Add(-2 * time.Hour),
+	}
+	latest := &PipelineState{
+		ID:        "latest-running",
+		Repo:      "o/r",
+		Issue:     43,
+		Status:    "running",
+		Stage:     "code",
+		WorkerPID: 999999999,
+		UpdatedAt: now,
+		StartedAt: now.Add(-time.Hour),
+	}
+	if err := store.WriteState(old, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteState(latest, 0); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := (DashboardCollector{Store: store, SkipGitHub: true, Now: func() time.Time { return now }}).Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(snap.Blockers) != 1 || snap.Blockers[0].Pipeline != "latest-running" {
+		t.Fatalf("blockers = %#v", snap.Blockers)
 	}
 }
 

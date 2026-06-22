@@ -29,6 +29,8 @@ func main() {
 	log.SetPrefix("agent-dashboard: ")
 	addr := flag.String("addr", envString("AGENT_DASHBOARD_ADDR", "127.0.0.1:8787"), "local listen address")
 	repo := flag.String("repo", envString("AGENT_DASHBOARD_REPO", envString("AGENT_DEFAULT_REPO", "")), "GitHub repo as owner/name")
+	stateDirs := flag.String("state-dirs", envString("AGENT_DASHBOARD_STATE_DIRS", ""), "comma-separated dashboard state directories")
+	stateGlobs := flag.String("state-globs", envString("AGENT_DASHBOARD_STATE_GLOBS", ""), "comma-separated dashboard state directory glob patterns")
 	queueLabels := flag.String("queue-labels", envString("AGENT_DASHBOARD_QUEUE_LABELS", "agent:ready-for-dev,agent:intake-ready,agent:scoped-ticket"), "comma-separated issue queue labels")
 	issueLimit := flag.Int("issue-limit", envInt("AGENT_DASHBOARD_ISSUE_LIMIT", pipeline.DefaultDashboardIssueLimit), "queued issue limit")
 	prLimit := flag.Int("pr-limit", envInt("AGENT_DASHBOARD_PR_LIMIT", pipeline.DefaultDashboardPRLimit), "recent PR limit")
@@ -38,6 +40,8 @@ func main() {
 
 	collector := pipeline.DashboardCollector{
 		Store:       pipeline.NewDiskStore(),
+		StateDirs:   splitCSV(*stateDirs),
+		StateGlobs:  splitCSV(*stateGlobs),
 		GitHub:      pipeline.NewGH(""),
 		Repo:        strings.TrimSpace(*repo),
 		QueueLabels: splitCSV(*queueLabels),

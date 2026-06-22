@@ -53,7 +53,7 @@ function renderPipelines(rows, repo) {
   if (!rows.length) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
-    td.colSpan = 8;
+    td.colSpan = 10;
     td.className = "empty";
     td.textContent = "No pipeline state files found.";
     tr.appendChild(td);
@@ -62,19 +62,24 @@ function renderPipelines(rows, repo) {
   }
   for (const row of rows) {
     const tr = document.createElement("tr");
+    if (row.historical) tr.className = "historical-row";
+    const source = row.state_root || row.state_source || row.state_file || "-";
+    const detail = row.recovery_summary || row.handoff_summary || row.error_summary || row.blocking_issues?.join("; ") || "-";
     const cells = [
       badge(row.display_status),
+      row.latest_for_issue ? "latest" : "historical",
       text(row.stage),
       row.issue ? link(issueURL(repo, row.issue), `#${row.issue}`) : document.createTextNode("-"),
       text(row.branch),
       row.pr_number ? link(row.pr_url, `#${row.pr_number}`) : document.createTextNode("-"),
       `${text(row.worker_status)}${row.worker_pid ? ` (${row.worker_pid})` : ""}`,
       fmtTime(row.updated_at),
-      row.error_summary || row.blocking_issues?.join("; ") || "-"
+      source,
+      detail
     ];
     cells.forEach((cell, index) => {
       const td = document.createElement("td");
-      if (index === 7 && cell !== "-") td.className = "error-text";
+      if (index === 9 && cell !== "-") td.className = "error-text";
       if (cell instanceof Node) td.appendChild(cell);
       else td.textContent = cell;
       tr.appendChild(td);
@@ -190,7 +195,7 @@ function render(data) {
   setText("pipeline-count", data.pipelines?.length || 0);
   setText("queue-count", data.queued_issues?.length || 0);
   setText("pr-count", data.recent_prs?.length || 0);
-  setText("state-dir", data.state_dir || "");
+  setText("state-dir", data.state_dirs?.length ? data.state_dirs.join(", ") : data.state_dir || "");
   setText("queue-labels", data.queue_labels?.join(", ") || "");
   renderPipelines(data.pipelines || [], data.repo || "");
   renderIssueList("queued-issues", data.queued_issues || []);

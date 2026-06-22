@@ -3,6 +3,8 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -21,9 +23,18 @@ type DashboardGitHubReader interface {
 	ListRecentPRs(ctx context.Context, repo string, limit int) ([]DashboardPR, error)
 }
 
+// DashboardRecoveryReader is the optional read-only GitHub surface used to
+// classify failed local runs that were manually recovered outside the worker.
+type DashboardRecoveryReader interface {
+	GetDashboardPR(ctx context.Context, repo string, number int) (*DashboardPR, error)
+	GetDashboardIssueRecovery(ctx context.Context, repo string, number int) (*DashboardIssueRecovery, error)
+}
+
 // DashboardCollector builds one read-only snapshot from local state and GitHub.
 type DashboardCollector struct {
 	Store       *DiskStore
+	StateDirs   []string
+	StateGlobs  []string
 	GitHub      DashboardGitHubReader
 	Repo        string
 	QueueLabels []string
@@ -38,6 +49,8 @@ type DashboardCollector struct {
 type DashboardSnapshot struct {
 	GeneratedAt   time.Time              `json:"generated_at"`
 	StateDir      string                 `json:"state_dir"`
+	StateDirs     []string               `json:"state_dirs,omitempty"`
+	StateSources  []DashboardStateSource `json:"state_sources,omitempty"`
 	Repo          string                 `json:"repo,omitempty"`
 	RunningCount  int                    `json:"running_count"`
 	Pipelines     []DashboardPipeline    `json:"pipelines"`
@@ -49,30 +62,43 @@ type DashboardSnapshot struct {
 	RefreshSecond int                    `json:"refresh_seconds"`
 }
 
+// DashboardStateSource describes one state root used to build a snapshot.
+type DashboardStateSource struct {
+	Root  string `json:"root"`
+	Kind  string `json:"kind"`
+	Found bool   `json:"found"`
+	Error string `json:"error,omitempty"`
+}
+
 // DashboardPipeline is a compact, UI-ready view of PipelineState.
 type DashboardPipeline struct {
-	ID             string              `json:"id"`
-	Repo           string              `json:"repo"`
-	Issue          int                 `json:"issue"`
-	Status         string              `json:"status"`
-	DisplayStatus  string              `json:"display_status"`
-	Stage          string              `json:"stage"`
-	Iteration      int                 `json:"iteration,omitempty"`
-	Branch         string              `json:"branch,omitempty"`
-	PRNumber       int                 `json:"pr_number,omitempty"`
-	PRURL          string              `json:"pr_url,omitempty"`
-	WorkerPID      int                 `json:"worker_pid,omitempty"`
-	WorkerAlive    bool                `json:"worker_alive"`
-	WorkerStatus   string              `json:"worker_status"`
-	StartedAt      time.Time           `json:"started_at"`
-	UpdatedAt      time.Time           `json:"updated_at"`
-	EndedAt        *time.Time          `json:"ended_at,omitempty"`
-	StateFile      string              `json:"state_file"`
-	ErrorSummary   string              `json:"error_summary,omitempty"`
-	ErrorTruncated bool                `json:"error_truncated,omitempty"`
-	HandoffSummary string              `json:"handoff_summary,omitempty"`
-	Handoff        *HandoffDiagnostics `json:"handoff,omitempty"`
-	BlockingIssues []string            `json:"blocking_issues,omitempty"`
+	ID              string              `json:"id"`
+	Repo            string              `json:"repo"`
+	Issue           int                 `json:"issue"`
+	Status          string              `json:"status"`
+	DisplayStatus   string              `json:"display_status"`
+	Stage           string              `json:"stage"`
+	Iteration       int                 `json:"iteration,omitempty"`
+	Branch          string              `json:"branch,omitempty"`
+	PRNumber        int                 `json:"pr_number,omitempty"`
+	PRURL           string              `json:"pr_url,omitempty"`
+	WorkerPID       int                 `json:"worker_pid,omitempty"`
+	WorkerAlive     bool                `json:"worker_alive"`
+	WorkerStatus    string              `json:"worker_status"`
+	StartedAt       time.Time           `json:"started_at"`
+	UpdatedAt       time.Time           `json:"updated_at"`
+	EndedAt         *time.Time          `json:"ended_at,omitempty"`
+	StateRoot       string              `json:"state_root,omitempty"`
+	StateSource     string              `json:"state_source,omitempty"`
+	StateFile       string              `json:"state_file"`
+	LatestForIssue  bool                `json:"latest_for_issue"`
+	Historical      bool                `json:"historical"`
+	RecoverySummary string              `json:"recovery_summary,omitempty"`
+	ErrorSummary    string              `json:"error_summary,omitempty"`
+	ErrorTruncated  bool                `json:"error_truncated,omitempty"`
+	HandoffSummary  string              `json:"handoff_summary,omitempty"`
+	Handoff         *HandoffDiagnostics `json:"handoff,omitempty"`
+	BlockingIssues  []string            `json:"blocking_issues,omitempty"`
 }
 
 // DashboardIssue is a queued GitHub issue shown on the dashboard.
@@ -102,6 +128,15 @@ type DashboardPR struct {
 	BaseRef   string     `json:"base_ref,omitempty"`
 }
 
+// DashboardIssueRecovery is closed-issue recovery evidence for a pipeline run.
+type DashboardIssueRecovery struct {
+	Number          int    `json:"number"`
+	State           string `json:"state"`
+	URL             string `json:"url,omitempty"`
+	Recovered       bool   `json:"recovered"`
+	RecoverySummary string `json:"recovery_summary,omitempty"`
+}
+
 // DashboardBlocker highlights failed or blocked local pipeline state.
 type DashboardBlocker struct {
 	Source    string    `json:"source"`
@@ -121,10 +156,6 @@ type DashboardSourceError struct {
 
 // Collect builds a dashboard snapshot without mutating pipeline state.
 func (c DashboardCollector) Collect(ctx context.Context) (*DashboardSnapshot, error) {
-	store := c.Store
-	if store == nil {
-		store = NewDiskStore()
-	}
 	now := time.Now
 	if c.Now != nil {
 		now = c.Now
@@ -133,9 +164,20 @@ func (c DashboardCollector) Collect(ctx context.Context) (*DashboardSnapshot, er
 	if errLimit <= 0 {
 		errLimit = DefaultDashboardErrorLimit
 	}
+	stores, sources := c.dashboardStores(errLimit)
+	stateDirs := make([]string, 0, len(stores))
+	for _, store := range stores {
+		stateDirs = append(stateDirs, store.Dir())
+	}
+	stateDir := ""
+	if len(stateDirs) > 0 {
+		stateDir = stateDirs[0]
+	}
 	snap := &DashboardSnapshot{
 		GeneratedAt:   now(),
-		StateDir:      store.Dir(),
+		StateDir:      stateDir,
+		StateDirs:     stateDirs,
+		StateSources:  sources,
 		Repo:          c.Repo,
 		Pipelines:     []DashboardPipeline{},
 		QueuedIssues:  []DashboardIssue{},
@@ -146,35 +188,14 @@ func (c DashboardCollector) Collect(ctx context.Context) (*DashboardSnapshot, er
 		RefreshSecond: 10,
 	}
 
-	for _, st := range store.ListStates() {
-		if st == nil {
-			continue
+	for _, store := range stores {
+		for _, st := range store.ListStates() {
+			if st == nil {
+				continue
+			}
+			snap.Pipelines = append(snap.Pipelines, dashboardPipelineFromState(store, st, errLimit))
 		}
-		item := dashboardPipelineFromState(store, st, errLimit)
-		if item.DisplayStatus == "running" {
-			snap.RunningCount++
-		}
-		if item.DisplayStatus == "failed" || item.DisplayStatus == "blocked" || item.ErrorSummary != "" || len(item.BlockingIssues) > 0 {
-			summary := firstNonEmptyDashboard(item.HandoffSummary, item.ErrorSummary, strings.Join(item.BlockingIssues, "; "), item.DisplayStatus)
-			snap.Blockers = append(snap.Blockers, DashboardBlocker{
-				Source:    "pipeline",
-				Pipeline:  item.ID,
-				Issue:     item.Issue,
-				Stage:     item.Stage,
-				Summary:   summary,
-				StateFile: item.StateFile,
-				UpdatedAt: item.UpdatedAt,
-			})
-		}
-		snap.Pipelines = append(snap.Pipelines, item)
 	}
-	sort.Slice(snap.Pipelines, func(i, j int) bool {
-		return snap.Pipelines[i].UpdatedAt.After(snap.Pipelines[j].UpdatedAt)
-	})
-	sort.Slice(snap.Blockers, func(i, j int) bool {
-		return snap.Blockers[i].UpdatedAt.After(snap.Blockers[j].UpdatedAt)
-	})
-
 	if !c.SkipGitHub && c.GitHub != nil && strings.TrimSpace(c.Repo) != "" {
 		issueLimit := c.IssueLimit
 		if issueLimit <= 0 {
@@ -198,6 +219,30 @@ func (c DashboardCollector) Collect(ctx context.Context) (*DashboardSnapshot, er
 		}
 	}
 
+	c.classifyDashboardPipelines(ctx, snap, errLimit)
+	for _, item := range snap.Pipelines {
+		if item.DisplayStatus == "running" {
+			snap.RunningCount++
+		}
+		if dashboardPipelineBlocks(item) {
+			summary := firstNonEmptyDashboard(item.HandoffSummary, item.ErrorSummary, strings.Join(item.BlockingIssues, "; "), item.WorkerStatus, item.DisplayStatus)
+			snap.Blockers = append(snap.Blockers, DashboardBlocker{
+				Source:    "pipeline",
+				Pipeline:  item.ID,
+				Issue:     item.Issue,
+				Stage:     item.Stage,
+				Summary:   summary,
+				StateFile: item.StateFile,
+				UpdatedAt: item.UpdatedAt,
+			})
+		}
+	}
+	sort.Slice(snap.Pipelines, func(i, j int) bool {
+		return dashboardPipelineNewer(snap.Pipelines[i], snap.Pipelines[j])
+	})
+	sort.Slice(snap.Blockers, func(i, j int) bool {
+		return snap.Blockers[i].UpdatedAt.After(snap.Blockers[j].UpdatedAt)
+	})
 	return snap, nil
 }
 
@@ -222,6 +267,8 @@ func dashboardPipelineFromState(store *DiskStore, st *PipelineState, errLimit in
 		StartedAt:      st.StartedAt,
 		UpdatedAt:      st.UpdatedAt,
 		EndedAt:        st.EndedAt,
+		StateRoot:      store.Dir(),
+		StateSource:    store.Dir(),
 		StateFile:      store.StateFilePath(st.ID),
 		ErrorSummary:   summary,
 		ErrorTruncated: truncated,
@@ -229,6 +276,163 @@ func dashboardPipelineFromState(store *DiskStore, st *PipelineState, errLimit in
 		Handoff:        st.Handoff,
 		BlockingIssues: blockers,
 	}
+}
+
+func (c DashboardCollector) dashboardStores(errLimit int) ([]*DiskStore, []DashboardStateSource) {
+	seen := map[string]struct{}{}
+	var stores []*DiskStore
+	var sources []DashboardStateSource
+	addDir := func(dir, kind string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		if _, ok := seen[dir]; ok {
+			return
+		}
+		seen[dir] = struct{}{}
+		found := false
+		var sourceErr string
+		if info, err := os.Stat(dir); err == nil {
+			found = info.IsDir()
+			if !found {
+				sourceErr = "not a directory"
+			}
+		} else {
+			sourceErr = truncateRunes(err.Error(), errLimit)
+		}
+		sources = append(sources, DashboardStateSource{Root: dir, Kind: kind, Found: found, Error: sourceErr})
+		stores = append(stores, NewDiskStoreAt(dir))
+	}
+	for _, dir := range c.StateDirs {
+		addDir(dir, "dir")
+	}
+	for _, pattern := range c.StateGlobs {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" {
+			continue
+		}
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			sources = append(sources, DashboardStateSource{Root: pattern, Kind: "glob", Error: truncateRunes(err.Error(), errLimit)})
+			continue
+		}
+		sort.Strings(matches)
+		if len(matches) == 0 {
+			sources = append(sources, DashboardStateSource{Root: pattern, Kind: "glob", Error: "no matches"})
+			continue
+		}
+		for _, match := range matches {
+			addDir(match, "glob")
+		}
+	}
+	if len(stores) == 0 {
+		store := c.Store
+		if store == nil {
+			store = NewDiskStore()
+		}
+		addDir(store.Dir(), "default")
+	}
+	return stores, sources
+}
+
+func (c DashboardCollector) classifyDashboardPipelines(ctx context.Context, snap *DashboardSnapshot, errLimit int) {
+	latest := map[string]int{}
+	for i, item := range snap.Pipelines {
+		key := dashboardIssueKey(item)
+		if current, ok := latest[key]; !ok || dashboardPipelineNewer(item, snap.Pipelines[current]) {
+			latest[key] = i
+		}
+	}
+	for i := range snap.Pipelines {
+		key := dashboardIssueKey(snap.Pipelines[i])
+		snap.Pipelines[i].LatestForIssue = latest[key] == i
+		snap.Pipelines[i].Historical = !snap.Pipelines[i].LatestForIssue
+		if !snap.Pipelines[i].LatestForIssue && snap.Pipelines[i].DisplayStatus == "failed" {
+			snap.Pipelines[i].DisplayStatus = "historical_failed"
+		}
+	}
+	if c.SkipGitHub || c.GitHub == nil || strings.TrimSpace(c.Repo) == "" {
+		return
+	}
+	prs := map[int]DashboardPR{}
+	for _, pr := range snap.RecentPRs {
+		prs[pr.Number] = pr
+	}
+	recoveryReader, _ := c.GitHub.(DashboardRecoveryReader)
+	for i := range snap.Pipelines {
+		item := &snap.Pipelines[i]
+		if !item.LatestForIssue || item.DisplayStatus != "failed" {
+			continue
+		}
+		if item.PRNumber > 0 {
+			if pr, ok := prs[item.PRNumber]; ok && dashboardPRMerged(pr) {
+				item.DisplayStatus = "recovered"
+				item.RecoverySummary = fmt.Sprintf("PR #%d merged", item.PRNumber)
+				continue
+			}
+			if recoveryReader != nil {
+				pr, err := recoveryReader.GetDashboardPR(ctx, c.Repo, item.PRNumber)
+				if err == nil && pr != nil && dashboardPRMerged(*pr) {
+					item.DisplayStatus = "recovered"
+					item.RecoverySummary = fmt.Sprintf("PR #%d merged", item.PRNumber)
+					continue
+				}
+				if err != nil {
+					snap.GitHubErrors = append(snap.GitHubErrors, DashboardSourceError{Source: fmt.Sprintf("pr_%d_recovery", item.PRNumber), Summary: truncateRunes(err.Error(), errLimit)})
+				}
+			}
+		}
+		if item.Issue > 0 && recoveryReader != nil {
+			recovery, err := recoveryReader.GetDashboardIssueRecovery(ctx, c.Repo, item.Issue)
+			if err == nil && recovery != nil && recovery.Recovered {
+				item.DisplayStatus = "recovered"
+				item.RecoverySummary = recovery.RecoverySummary
+				continue
+			}
+			if err != nil {
+				snap.GitHubErrors = append(snap.GitHubErrors, DashboardSourceError{Source: fmt.Sprintf("issue_%d_recovery", item.Issue), Summary: truncateRunes(err.Error(), errLimit)})
+			}
+		}
+	}
+}
+
+func dashboardIssueKey(item DashboardPipeline) string {
+	if item.Issue > 0 {
+		return fmt.Sprintf("%s#%d", item.Repo, item.Issue)
+	}
+	return "pipeline:" + item.ID
+}
+
+func dashboardPipelineNewer(a, b DashboardPipeline) bool {
+	if !a.UpdatedAt.Equal(b.UpdatedAt) {
+		return a.UpdatedAt.After(b.UpdatedAt)
+	}
+	if !a.StartedAt.Equal(b.StartedAt) {
+		return a.StartedAt.After(b.StartedAt)
+	}
+	return a.ID > b.ID
+}
+
+func dashboardPRMerged(pr DashboardPR) bool {
+	return pr.MergedAt != nil || strings.EqualFold(pr.Status, "merged") || strings.EqualFold(pr.State, "merged")
+}
+
+func dashboardPipelineBlocks(item DashboardPipeline) bool {
+	switch item.DisplayStatus {
+	case "historical_failed", "recovered", "completed", "cancelled":
+		return false
+	}
+	if !item.LatestForIssue {
+		return false
+	}
+	if item.DisplayStatus == "running" && item.WorkerPID > 0 && !item.WorkerAlive {
+		return true
+	}
+	if item.DisplayStatus == "failed" || item.DisplayStatus == "blocked" {
+		return true
+	}
+	return len(item.BlockingIssues) > 0 && (item.DisplayStatus == "running" || item.DisplayStatus == "unknown")
 }
 
 func classifyPipelineDashboardStatus(st *PipelineState) string {

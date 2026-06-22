@@ -40,6 +40,15 @@ func NewDiskStore() *DiskStore {
 	return &DiskStore{dir: StateDir()}
 }
 
+// NewDiskStoreAt returns a DiskStore rooted at dir. It is primarily used by
+// read-only tooling that needs to inspect more than one state directory.
+func NewDiskStoreAt(dir string) *DiskStore {
+	if strings.TrimSpace(dir) == "" {
+		return NewDiskStore()
+	}
+	return &DiskStore{dir: dir}
+}
+
 // Dir returns the directory this store reads and writes.
 func (d *DiskStore) Dir() string {
 	return d.dir

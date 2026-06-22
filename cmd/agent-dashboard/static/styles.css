@@ -130,7 +130,7 @@ main {
 
 table {
   width: 100%;
-  min-width: 980px;
+  min-width: 1160px;
   border-collapse: collapse;
   table-layout: fixed;
 }
@@ -162,10 +162,15 @@ td:nth-child(1) {
 
 th:nth-child(2),
 td:nth-child(2),
-th:nth-child(6),
-td:nth-child(6),
 th:nth-child(7),
 td:nth-child(7) {
+  width: 96px;
+}
+
+th:nth-child(3),
+td:nth-child(3),
+th:nth-child(8),
+td:nth-child(8) {
   width: 118px;
 }
 
@@ -204,6 +209,18 @@ td:nth-child(7) {
   color: #991b1b;
   background: #fee2e2;
   border-color: #fecaca;
+}
+
+.status-recovered {
+  color: #166534;
+  background: #dcfce7;
+  border-color: #bbf7d0;
+}
+
+.status-historical_failed {
+  color: #6b4e16;
+  background: #fef3c7;
+  border-color: #fde68a;
 }
 
 .status-blocked {
@@ -274,6 +291,14 @@ a:hover {
 .error-text {
   max-width: 100%;
   color: var(--bad);
+}
+
+.historical-row {
+  color: #4b5563;
+}
+
+.historical-row .error-text {
+  color: #6b4e16;
 }
 
 @media (max-width: 820px) {
