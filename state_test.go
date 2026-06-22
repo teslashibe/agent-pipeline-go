@@ -1,0 +1,40 @@
+package pipeline
+
+import "testing"
+
+func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
+	t.Parallel()
+	d := &DiskStore{dir: t.TempDir()}
+	if err := d.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := PipelineConfig{Provider: ProviderCodex, Repo: "o/r", IssueNumber: 7}
+	if err := d.WriteConfig("p1", cfg); err != nil {
+		t.Fatalf("WriteConfig: %v", err)
+	}
+	gotCfg, err := d.ReadConfig("p1")
+	if err != nil {
+		t.Fatalf("ReadConfig: %v", err)
+	}
+	if gotCfg.Provider != ProviderCodex || gotCfg.IssueNumber != 7 {
+		t.Fatalf("config = %#v", gotCfg)
+	}
+	st := &PipelineState{ID: "p1", Repo: "o/r", Issue: 7, Status: "running"}
+	if err := d.WriteState(st, 0); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	if states := d.ListStates(); len(states) != 1 {
+		t.Fatalf("ListStates len = %d, want 1", len(states))
+	}
+	if !d.Cancel("p1") {
+		t.Fatal("Cancel returned false")
+	}
+	cancelled, ok := d.ReadState("p1")
+	if !ok || cancelled.Status != "cancelled" {
+		t.Fatalf("state after cancel = %#v ok=%v", cancelled, ok)
+	}
+	d.Delete("p1")
+	if _, ok := d.ReadState("p1"); ok {
+		t.Fatal("state still exists after delete")
+	}
+}

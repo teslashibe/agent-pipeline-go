@@ -3,7 +3,6 @@
 // (Claude Code, Codex, Gemini, OpenCode) through the codegen-go Agent
 // interface.
 //
-// This file is a placeholder so the module builds before implementation
-// lands. See docs/specs for the build specs; the real implementation is
-// tracked by the repo's epic issue.
+// The package owns worktree setup, GitHub issue/PR operations, disk-backed
+// pipeline state, provider selection, and review/fix orchestration.
 package pipeline

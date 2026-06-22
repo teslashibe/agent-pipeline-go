@@ -1,0 +1,168 @@
+package pipeline
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// StateDir returns the directory used to persist pipeline state. It honours
+// the AGENT_STATE_DIR env var and falls back to ~/.agent-pipeline/pipelines.
+func StateDir() string {
+	if d := strings.TrimSpace(os.Getenv("AGENT_STATE_DIR")); d != "" {
+		return d
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = os.TempDir()
+	}
+	return filepath.Join(home, ".agent-pipeline", "pipelines")
+}
+
+// DiskStore is a disk-backed pipeline store. State is written atomically to
+// <StateDir()>/<pipeline_id>.json on every transition. A detached worker
+// subprocess owns the write side; the MCP server reads from disk for status/
+// list, and sends SIGTERM to the persisted WorkerPID to cancel.
+//
+// Because reads come straight from disk, a restarted MCP server sees the
+// latest state without needing the worker to be alive. If the worker died
+// unexpectedly, the state file reflects the last transition it wrote.
+type DiskStore struct {
+	dir string
+}
+
+// NewDiskStore returns a DiskStore rooted at StateDir(). The directory is
+// created on first use.
+func NewDiskStore() *DiskStore {
+	return &DiskStore{dir: StateDir()}
+}
+
+// EnsureDir creates the state directory if it does not exist.
+func (d *DiskStore) EnsureDir() error {
+	return os.MkdirAll(d.dir, 0o755)
+}
+
+// statePath returns the absolute path to the state file for one pipeline.
+func (d *DiskStore) statePath(id string) string {
+	return filepath.Join(d.dir, id+".json")
+}
+
+// configPath returns the path to the config file passed to the worker.
+func (d *DiskStore) configPath(id string) string {
+	return filepath.Join(d.dir, id+".config.json")
+}
+
+// WriteState atomically writes the pipeline state to disk. The WorkerPID field
+// is set from pid (use 0 to leave unchanged).
+func (d *DiskStore) WriteState(state *PipelineState, pid int) error {
+	if state == nil || state.ID == "" {
+		return fmt.Errorf("disk: state and state.ID are required")
+	}
+	if pid != 0 {
+		state.WorkerPID = pid
+	}
+	state.UpdatedAt = time.Now()
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("disk: marshal: %w", err)
+	}
+	tmp := d.statePath(state.ID) + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return fmt.Errorf("disk: write tmp: %w", err)
+	}
+	if err := os.Rename(tmp, d.statePath(state.ID)); err != nil {
+		return fmt.Errorf("disk: rename: %w", err)
+	}
+	return nil
+}
+
+// ReadState loads one pipeline state from disk. Returns (nil, false) if the
+// file does not exist.
+func (d *DiskStore) ReadState(id string) (*PipelineState, bool) {
+	data, err := os.ReadFile(d.statePath(id))
+	if err != nil {
+		return nil, false
+	}
+	var st PipelineState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, false
+	}
+	return &st, true
+}
+
+// ListStates scans the state dir and returns all pipeline states.
+func (d *DiskStore) ListStates() []*PipelineState {
+	entries, err := os.ReadDir(d.dir)
+	if err != nil {
+		return nil
+	}
+	var out []*PipelineState
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		// Skip config files and tmp files.
+		if strings.HasSuffix(e.Name(), ".config.json") || strings.HasSuffix(e.Name(), ".tmp") {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".json")
+		if st, ok := d.ReadState(id); ok {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+// WriteConfig writes the pipeline config to disk for the worker to read.
+func (d *DiskStore) WriteConfig(id string, cfg PipelineConfig) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("disk: marshal config: %w", err)
+	}
+	return os.WriteFile(d.configPath(id), data, 0o644)
+}
+
+// ReadConfig loads the pipeline config from disk (used by the worker).
+func (d *DiskStore) ReadConfig(id string) (*PipelineConfig, error) {
+	data, err := os.ReadFile(d.configPath(id))
+	if err != nil {
+		return nil, fmt.Errorf("disk: read config: %w", err)
+	}
+	var cfg PipelineConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("disk: parse config: %w", err)
+	}
+	return &cfg, nil
+}
+
+// Delete removes all state and config files for one pipeline.
+func (d *DiskStore) Delete(id string) {
+	_ = os.Remove(d.statePath(id))
+	_ = os.Remove(d.configPath(id))
+	_ = os.Remove(d.statePath(id) + ".tmp")
+}
+
+// Cancel kills the worker process for a pipeline (if alive) and marks the
+// state cancelled. Returns false if the pipeline is unknown or already
+// terminal.
+func (d *DiskStore) Cancel(id string) bool {
+	st, ok := d.ReadState(id)
+	if !ok {
+		return false
+	}
+	// Kill the worker subprocess if it is still running.
+	if st.WorkerPID > 0 && processAlive(st.WorkerPID) {
+		_ = killProcessGroup(st.WorkerPID)
+	}
+	// Only transition to cancelled if the pipeline is not already terminal.
+	if st.Status == "running" || st.Status == "" {
+		st.Status = "cancelled"
+		now := time.Now()
+		st.EndedAt = &now
+		_ = d.WriteState(st, 0)
+	}
+	return true
+}

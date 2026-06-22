@@ -1,0 +1,238 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+
+	codegen "github.com/teslashibe/codegen-go"
+)
+
+type Provider string
+
+const (
+	ProviderClaude   Provider = "claude"
+	ProviderCodex    Provider = "codex"
+	ProviderGemini   Provider = "gemini"
+	ProviderOpenCode Provider = "opencode"
+)
+
+type StageMode int
+
+const (
+	ModeReadOnly StageMode = iota
+	ModeWrite
+)
+
+type StageResult struct {
+	Result           string
+	StructuredOutput json.RawMessage
+	ExitCode         int
+	Output           string
+}
+
+var ErrRateLimited = errors.New("agent: rate limited")
+
+func BuildAgent(p Provider, model string, mode StageMode) (codegen.Agent, []codegen.RunOption, error) {
+	provider := normalizeProvider(p)
+	cfg := codegen.Config{Model: model}
+	var opts []codegen.RunOption
+	if model != "" {
+		opts = append(opts, codegen.WithModel(model))
+	}
+
+	switch provider {
+	case ProviderClaude:
+		cfg.Type = "claude-code"
+		if mode == ModeReadOnly {
+			cfg.AllowedTools = []string{"Read", "Grep", "Glob"}
+			opts = append(opts, codegen.WithAllowedTools("Read", "Grep", "Glob"))
+		}
+	case ProviderCodex:
+		cfg.Type = "codex"
+		sandbox := "workspace-write"
+		if mode == ModeReadOnly {
+			sandbox = "read-only"
+		}
+		cfg.Sandbox = sandbox
+		opts = append(opts, codegen.WithSandbox(sandbox))
+	case ProviderGemini:
+		cfg.Type = "gemini"
+		approval := "yolo"
+		if mode == ModeReadOnly {
+			approval = "plan"
+		}
+		cfg.ApprovalMode = approval
+		opts = append(opts, codegen.WithApprovalMode(approval))
+	case ProviderOpenCode:
+		cfg.Type = "opencode"
+		skip := mode == ModeWrite
+		cfg.SkipPermissions = &skip
+		opts = append(opts, codegen.WithSkipPermissions(skip))
+	default:
+		return nil, nil, fmt.Errorf("unknown provider %q", p)
+	}
+
+	agent, err := codegen.NewAgent(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return agent, opts, nil
+}
+
+func normalizeProvider(p Provider) Provider {
+	switch strings.ToLower(strings.TrimSpace(string(p))) {
+	case "", "claude", "claude-code":
+		return ProviderClaude
+	case "codex":
+		return ProviderCodex
+	case "gemini":
+		return ProviderGemini
+	case "opencode", "open-code":
+		return ProviderOpenCode
+	default:
+		return p
+	}
+}
+
+func modeForStage(stage string) StageMode {
+	switch stage {
+	case "plan", "review":
+		return ModeReadOnly
+	default:
+		return ModeWrite
+	}
+}
+
+func runProviderStage(ctx context.Context, cfg PipelineConfig, stage, workDir, prompt string) (*StageResult, error) {
+	agent, opts, err := BuildAgent(cfg.Provider, modelForStage(cfg, stage), modeForStage(stage))
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, codegen.WithTimeout(cfg.StageTimeout))
+
+	if stage == "review" {
+		var verdict ReviewVerdict
+		err := codegen.RunJSON(ctx, agent, prompt, workDir, &verdict, opts...)
+		b, _ := json.Marshal(verdict)
+		if err != nil {
+			if IsRateLimitError(cfg.Provider, err.Error()) {
+				return &StageResult{Result: err.Error(), StructuredOutput: b}, fmt.Errorf("%w: %s", ErrRateLimited, err.Error())
+			}
+			return &StageResult{Result: err.Error(), StructuredOutput: b}, err
+		}
+		return &StageResult{Result: string(b), StructuredOutput: b}, nil
+	}
+
+	res, err := agent.Run(ctx, prompt, workDir, opts...)
+	out := strings.TrimSpace(res.Output)
+	sr := &StageResult{Result: out, Output: res.Output, ExitCode: res.ExitCode}
+	if err != nil {
+		if IsRateLimitError(cfg.Provider, res.Output, err.Error()) {
+			return sr, fmt.Errorf("%w: %s", ErrRateLimited, truncate(res.Output+" "+err.Error(), 300))
+		}
+		return sr, err
+	}
+	if res.ExitCode != 0 {
+		if IsRateLimitError(cfg.Provider, res.Output) {
+			return sr, fmt.Errorf("%w: %s", ErrRateLimited, truncate(res.Output, 300))
+		}
+		return sr, fmt.Errorf("%s exited %d: %s", agent.Name(), res.ExitCode, truncate(res.Output, 500))
+	}
+	return sr, nil
+}
+
+func IsRateLimitError(_ Provider, outputs ...string) bool {
+	for _, s := range outputs {
+		lower := strings.ToLower(s)
+		if strings.Contains(lower, "rate limit") ||
+			strings.Contains(lower, "rate_limit") ||
+			strings.Contains(lower, "overloaded") ||
+			strings.Contains(lower, "429") ||
+			strings.Contains(lower, "capacity") ||
+			strings.Contains(lower, "slow down") ||
+			strings.Contains(lower, "too many requests") ||
+			strings.Contains(lower, "quota") ||
+			strings.Contains(lower, "resource exhausted") ||
+			strings.Contains(lower, "hit your limit") ||
+			strings.Contains(lower, "usage limit") ||
+			strings.Contains(lower, "you've hit") ||
+			strings.Contains(lower, "limit · resets") ||
+			strings.Contains(lower, "limit. resets") ||
+			(strings.Contains(lower, "limit") && strings.Contains(lower, "resets")) {
+			return true
+		}
+	}
+	return false
+}
+
+type AuthStatus struct {
+	Provider Provider `json:"provider"`
+	LoggedIn bool     `json:"logged_in"`
+	Detail   string   `json:"detail,omitempty"`
+}
+
+func ProviderAuthStatus(ctx context.Context, p Provider) (*AuthStatus, error) {
+	provider := normalizeProvider(p)
+	switch provider {
+	case ProviderClaude:
+		out, err := runAuth(ctx, "claude", "auth", "status")
+		return &AuthStatus{Provider: provider, LoggedIn: err == nil, Detail: strings.TrimSpace(out)}, nil
+	case ProviderCodex:
+		out, err := runAuth(ctx, "codex", "login", "status")
+		return &AuthStatus{Provider: provider, LoggedIn: err == nil, Detail: strings.TrimSpace(out)}, nil
+	case ProviderGemini:
+		if os.Getenv("GEMINI_API_KEY") != "" {
+			return &AuthStatus{Provider: provider, LoggedIn: true, Detail: "GEMINI_API_KEY is set"}, nil
+		}
+		return &AuthStatus{Provider: provider, LoggedIn: false, Detail: "unknown: gemini relies on OAuth or GEMINI_API_KEY"}, nil
+	case ProviderOpenCode:
+		out, err := runAuth(ctx, "opencode", "auth", "list")
+		return &AuthStatus{Provider: provider, LoggedIn: err == nil, Detail: strings.TrimSpace(out)}, nil
+	default:
+		return nil, fmt.Errorf("unknown provider %q", p)
+	}
+}
+
+func ProviderAuthLogin(ctx context.Context, p Provider) (string, error) {
+	switch normalizeProvider(p) {
+	case ProviderClaude:
+		return runAuth(ctx, "claude", "auth", "login")
+	case ProviderCodex:
+		return runAuth(ctx, "codex", "login")
+	case ProviderGemini:
+		return "", fmt.Errorf("gemini auth is managed by OAuth or GEMINI_API_KEY")
+	case ProviderOpenCode:
+		return runAuth(ctx, "opencode", "auth", "login")
+	default:
+		return "", fmt.Errorf("unknown provider %q", p)
+	}
+}
+
+func ProviderAuthLogout(ctx context.Context, p Provider) (string, error) {
+	switch normalizeProvider(p) {
+	case ProviderClaude:
+		return runAuth(ctx, "claude", "auth", "logout")
+	case ProviderCodex:
+		return runAuth(ctx, "codex", "logout")
+	case ProviderGemini:
+		return "", fmt.Errorf("gemini auth is managed by OAuth or GEMINI_API_KEY")
+	case ProviderOpenCode:
+		return runAuth(ctx, "opencode", "auth", "logout")
+	default:
+		return "", fmt.Errorf("unknown provider %q", p)
+	}
+}
+
+func runAuth(ctx context.Context, bin string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("%s %s: %w: %s", bin, strings.Join(args, " "), err, truncate(string(out), 300))
+	}
+	return string(out), nil
+}

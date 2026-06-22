@@ -19,10 +19,9 @@ codegen-go   →   ClaudeCode | Codex | Gemini | OpenCode presets
 
 ## Status
 
-🚧 **Bootstrapping.** This repo currently contains the build specs only. The
-implementation is being produced by an autonomous agent (OpenCode) working
-through the issues below. See [`docs/specs/`](./docs/specs) for the full,
-self-contained build specs and the [tracking epic](../../issues).
+This repo now contains the generic pipeline library plus the `agent-mcp` and
+`agent-mcp-worker` binaries. The original build specs remain in
+[`docs/specs/`](./docs/specs) for traceability to the tracking epic.
 
 ## Providers
 
@@ -33,16 +32,23 @@ self-contained build specs and the [tracking epic](../../issues).
 | Gemini | `gemini` | `gemini -p` | `--approval-mode plan` | `--approval-mode yolo` |
 | OpenCode | `opencode` | `opencode run` | no-skip + prompt | `--dangerously-skip-permissions` |
 
-## Build specs
+## MCP tools
 
-The work is broken into four self-contained issues (see `docs/specs/`):
+`cmd/agent-mcp` exposes one provider-neutral server:
 
-1. `01-codegen-codex-preset.md` — add a first-class Codex preset to `codegen-go`.
-2. `02-codegen-gemini-preset.md` — add a first-class Gemini preset to `codegen-go`.
-3. `03-codegen-opencode-preset.md` — add a first-class OpenCode preset to `codegen-go`.
-4. `04-agent-pipeline-go.md` — build this package: generic pipeline + single multi-provider MCP server.
+| Tool | Purpose |
+|---|---|
+| `agent_run` | One-shot `codegen.Agent.Run` in a directory. |
+| `agent_pipeline_run` | Full plan -> code -> review/fix -> PR pipeline. |
+| `agent_pipeline_status` | Read a pipeline state by ID. |
+| `agent_pipeline_list` | List persisted pipeline states. |
+| `agent_pipeline_cancel` | Cancel the detached worker process group. |
+| `agent_pipeline_resume` | Resume a paused or failed pipeline. |
+| `agent_auth_status` | Check provider auth status. |
+| `agent_auth_login` | Run provider login where supported. |
+| `agent_auth_logout` | Run provider logout where supported. |
 
-Issues 1–3 land in `codegen-go`; issue 4 builds this repo on top of them.
+Provider defaults come from `AGENT_DEFAULT_PROVIDER` and fall back to `claude`.
 
 ## Prerequisites (at runtime)
 
@@ -50,6 +56,19 @@ Issues 1–3 land in `codegen-go`; issue 4 builds this repo on top of them.
 - Whichever provider CLIs you intend to use, each logged in:
   `claude`, `codex`, `gemini`, `opencode`.
 - Go 1.25.x to build.
+
+## Environment
+
+| Variable | Purpose |
+|---|---|
+| `AGENT_DEFAULT_PROVIDER` | Default provider: `claude`, `codex`, `gemini`, or `opencode`. |
+| `AGENT_DEFAULT_REPO` | Default GitHub repo as `owner/name`. |
+| `AGENT_REPO_DIR` | Local checkout used as the worktree source. |
+| `AGENT_WORKTREE_PARENT` | Optional parent directory for generated worktrees. |
+| `AGENT_RULES_DIR` | Optional `.cursor/rules` directory to inject. |
+| `AGENT_INJECT_ALL_RULES` | Set `true` to inject all rules, not only `alwaysApply`. |
+| `AGENT_STATE_DIR` | State directory; default `~/.agent-pipeline/pipelines`. |
+| `AGENT_WORKER_BIN` | Override path to `agent-mcp-worker`. |
 
 ## License
 
