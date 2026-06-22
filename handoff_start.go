@@ -12,6 +12,7 @@ const HandedOffLabel = "agent:handed-off"
 
 type HandoffGitHubClient interface {
 	FetchIssue(ctx context.Context, repo string, number int) (*Issue, error)
+	CreateIssue(ctx context.Context, repo, title, body string, labels []string) (*Issue, error)
 	CommentIssue(ctx context.Context, repo string, number int, body string) error
 	AddIssueLabels(ctx context.Context, repo string, number int, labels []string) error
 }
@@ -52,12 +53,13 @@ type HandoffInput struct {
 }
 
 type HandoffResult struct {
-	Command     IntakeCommandResult `json:"command"`
-	DryRun      bool                `json:"dry_run"`
-	PipelineIDs []string            `json:"pipeline_ids,omitempty"`
-	Configs     []PipelineConfig    `json:"configs,omitempty"`
-	Records     []HandoffRecord     `json:"records,omitempty"`
-	Message     string              `json:"message,omitempty"`
+	Command       IntakeCommandResult `json:"command"`
+	DryRun        bool                `json:"dry_run"`
+	PipelineIDs   []string            `json:"pipeline_ids,omitempty"`
+	Configs       []PipelineConfig    `json:"configs,omitempty"`
+	Records       []HandoffRecord     `json:"records,omitempty"`
+	Orchestration *OrchestrationState `json:"orchestration,omitempty"`
+	Message       string              `json:"message,omitempty"`
 }
 
 func (s HandoffService) Start(ctx context.Context, state *IntakeState, in HandoffInput) (HandoffResult, error) {
@@ -109,21 +111,17 @@ func (s HandoffService) Start(ctx context.Context, state *IntakeState, in Handof
 	if s.Starter == nil {
 		return HandoffResult{}, errors.New("handoff: pipeline starter is required")
 	}
-	pipelineIDs := make([]string, 0, len(configs))
-	for i, cfg := range configs {
-		pipelineID, err := s.Starter.StartPipeline(ctx, cfg)
-		if err != nil {
-			return HandoffResult{}, fmt.Errorf("handoff: start pipeline for %s: %w", cfg.Repo, err)
-		}
-		pipelineID = strings.TrimSpace(pipelineID)
-		if pipelineID == "" {
-			return HandoffResult{}, fmt.Errorf("handoff: pipeline starter returned empty ID for %s", cfg.Repo)
-		}
-		configs[i].PipelineID = pipelineID
-		records[i].PipelineID = pipelineID
-		records[i].Config.PipelineID = pipelineID
-		pipelineIDs = append(pipelineIDs, pipelineID)
+	orchResult, err := (OrchestrationService{
+		GitHub:  s.GitHub,
+		Store:   s.Store,
+		Starter: s.Starter,
+		Now:     s.Now,
+	}).Begin(ctx, state, *workspace, in)
+	if err != nil {
+		return HandoffResult{}, err
 	}
+	records = orchResult.Records
+	configs = handoffConfigsForRecords(records)
 
 	command, err := HandleIntakeCommand(state, IntakeCommandInput{
 		ActionID: actionID,
@@ -136,9 +134,12 @@ func (s HandoffService) Start(ctx context.Context, state *IntakeState, in Handof
 	if err != nil {
 		return HandoffResult{}, err
 	}
-	state.Handoffs = append(state.Handoffs, records...)
 	for _, record := range records {
-		state.AuditEvents = append(state.AuditEvents, s.auditEvent(state, in, now, "handoff_started", record.PipelineID, state.Status, record.Repo))
+		action := "handoff_pending"
+		if strings.TrimSpace(record.PipelineID) != "" {
+			action = "handoff_started"
+		}
+		state.AuditEvents = append(state.AuditEvents, s.auditEvent(state, in, now, action, record.PipelineID, state.Status, record.Repo))
 	}
 	if err := s.persist(state); err != nil {
 		return HandoffResult{}, err
@@ -146,7 +147,7 @@ func (s HandoffService) Start(ctx context.Context, state *IntakeState, in Handof
 	if err := s.recordExternalState(ctx, state, records); err != nil {
 		return HandoffResult{}, err
 	}
-	return HandoffResult{Command: command, PipelineIDs: pipelineIDs, Configs: configs, Records: records, Message: handoffSummary(records, false)}, nil
+	return HandoffResult{Command: command, PipelineIDs: orchResult.PipelineIDs, Configs: configs, Records: records, Orchestration: state.Orchestration, Message: handoffSummary(records, false)}, nil
 }
 
 func (s HandoffService) validateBase(ctx context.Context, state *IntakeState, in HandoffInput) error {
@@ -337,8 +338,13 @@ func handoffSummary(records []HandoffRecord, dryRun bool) string {
 		if record.NodeID != "" {
 			fmt.Fprintf(&b, " (%s)", record.NodeID)
 		}
+		if record.Scope.MergeOrder > 0 {
+			fmt.Fprintf(&b, " [merge/release order %d]", record.Scope.MergeOrder)
+		}
 		if record.PipelineID != "" {
 			fmt.Fprintf(&b, ": %s", record.PipelineID)
+		} else if !dryRun {
+			b.WriteString(": pending dependencies")
 		}
 	}
 	return b.String()
@@ -367,4 +373,12 @@ func handoffRecordsForAction(state *IntakeState, actionID string) []HandoffRecor
 		}
 	}
 	return out
+}
+
+func handoffConfigsForRecords(records []HandoffRecord) []PipelineConfig {
+	configs := make([]PipelineConfig, 0, len(records))
+	for _, record := range records {
+		configs = append(configs, record.Config)
+	}
+	return configs
 }

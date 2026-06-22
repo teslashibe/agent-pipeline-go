@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -301,7 +302,7 @@ func handleHandoffRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 			if err := disk.WriteConfig(cfg.PipelineID, cfg); err != nil {
 				return "", err
 			}
-			if err := pipeline.StartWorker(ctx, cfg.PipelineID, false, pipeline.WorkerStarterConfig{}); err != nil {
+			if err := pipeline.StartWorker(context.Background(), cfg.PipelineID, false, pipeline.WorkerStarterConfig{}); err != nil {
 				return "", err
 			}
 			return cfg.PipelineID, nil
@@ -310,6 +311,11 @@ func handleHandoffRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 	result, err := service.Start(ctx, state, input)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
+	}
+	if !input.DryRun && result.Orchestration != nil {
+		if err := startOrchestrationWorker(intakeID); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 	}
 	return jsonResult(result)
 }
@@ -369,6 +375,19 @@ func pipelineConfigFromRequest(req mcp.CallToolRequest) pipeline.PipelineConfig 
 
 func providerArg(req mcp.CallToolRequest) pipeline.Provider {
 	return pipeline.Provider(firstNonEmpty(req.GetString("provider", ""), os.Getenv("AGENT_DEFAULT_PROVIDER"), "claude"))
+}
+
+func startOrchestrationWorker(intakeID string) error {
+	bin, err := pipeline.WorkerBin("")
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(bin, "-orchestration", intakeID)
+	configureDetachedWorker(cmd)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start orchestration worker: %w", err)
+	}
+	return cmd.Process.Release()
 }
 
 func jsonResult(v any) (*mcp.CallToolResult, error) {

@@ -34,6 +34,7 @@ type IntakeState struct {
 	StructuredGraph      *ExecutionGraph                `json:"structured_graph,omitempty"`
 	ScopePackets         []ScopePacket                  `json:"scope_packets,omitempty"`
 	Handoffs             []HandoffRecord                `json:"handoffs,omitempty"`
+	Orchestration        *OrchestrationState            `json:"orchestration,omitempty"`
 	AuditEvents          []AuditEvent                   `json:"audit_events,omitempty"`
 	ProcessedActions     map[string]IntakeCommandResult `json:"processed_actions,omitempty"`
 	CreatedAt            time.Time                      `json:"created_at"`
@@ -69,6 +70,63 @@ type HandoffRecord struct {
 	StartedAt  time.Time      `json:"started_at"`
 	Scope      ScopePacket    `json:"scope"`
 	Config     PipelineConfig `json:"config"`
+}
+
+const (
+	OrchestrationStatusPending   = "pending"
+	OrchestrationStatusRunning   = "running"
+	OrchestrationStatusCompleted = "completed"
+	OrchestrationStatusBlocked   = "blocked"
+	OrchestrationStatusFailed    = "failed"
+)
+
+const (
+	OrchestrationNodePending   = "pending"
+	OrchestrationNodeRunning   = "running"
+	OrchestrationNodeCompleted = "completed"
+	OrchestrationNodeBlocked   = "blocked"
+	OrchestrationNodeFailed    = "failed"
+)
+
+const OrchestrationVerificationNodeID = "integration-verification"
+
+// OrchestrationState is the persisted parent run ledger for one scoped ticket.
+// It records child issues, child pipeline IDs, PRs, dependency status, and the
+// planned merge/release order without changing the child PipelineState schema.
+type OrchestrationState struct {
+	ID             string              `json:"id"`
+	ActionID       string              `json:"action_id"`
+	Status         string              `json:"status"`
+	SourceIssue    TicketRef           `json:"source_issue"`
+	ScopedTicket   TicketRef           `json:"scoped_ticket"`
+	MergeOrder     []string            `json:"merge_order,omitempty"`
+	ReleaseOrder   []string            `json:"release_order,omitempty"`
+	Verification   []VerificationGate  `json:"verification,omitempty"`
+	Nodes          []OrchestrationNode `json:"nodes"`
+	StartedAt      time.Time           `json:"started_at"`
+	UpdatedAt      time.Time           `json:"updated_at"`
+	CompletedAt    *time.Time          `json:"completed_at,omitempty"`
+	BlockingReason string              `json:"blocking_reason,omitempty"`
+}
+
+type OrchestrationNode struct {
+	NodeID       string         `json:"node_id"`
+	Repo         string         `json:"repo"`
+	Role         string         `json:"role,omitempty"`
+	ChangeType   string         `json:"change_type,omitempty"`
+	Status       string         `json:"status"`
+	Dependencies []string       `json:"dependencies,omitempty"`
+	Issue        TicketRef      `json:"issue"`
+	PipelineID   string         `json:"pipeline_id,omitempty"`
+	PRNumber     int            `json:"pr_number,omitempty"`
+	PRURL        string         `json:"pr_url,omitempty"`
+	MergeOrder   int            `json:"merge_order"`
+	ReleaseOrder int            `json:"release_order,omitempty"`
+	StartedAt    *time.Time     `json:"started_at,omitempty"`
+	CompletedAt  *time.Time     `json:"completed_at,omitempty"`
+	Error        string         `json:"error,omitempty"`
+	Scope        ScopePacket    `json:"scope"`
+	Config       PipelineConfig `json:"config"`
 }
 
 type RepoImpact struct {

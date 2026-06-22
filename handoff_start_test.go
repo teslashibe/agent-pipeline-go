@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -33,32 +34,38 @@ func TestHandoffServiceStartApprovedScopedTicket(t *testing.T) {
 	if result.Command.State != IntakeStatusHandedOff || state.Status != IntakeStatusHandedOff {
 		t.Fatalf("state = result %q persisted %q, want handed_off", result.Command.State, state.Status)
 	}
-	if got, want := result.PipelineIDs, []string{"pipe-shared", "pipe-verum"}; strings.Join(got, ",") != strings.Join(want, ",") {
+	if got, want := result.PipelineIDs, []string{"pipe-shared"}; strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("PipelineIDs = %#v, want %#v", got, want)
 	}
-	if len(starter.configs) != 2 || starter.configs[0].Repo != "teslashibe/shared-packages" || starter.configs[1].Repo != "teslashibe/verum" {
+	if len(starter.configs) != 1 || starter.configs[0].Repo != "teslashibe/shared-packages" {
 		t.Fatalf("starter configs = %#v", starter.configs)
 	}
-	if starter.configs[0].Provider != ProviderCodex || starter.configs[0].IssueNumber != 123 || starter.configs[0].RepoDir != "/tmp/repo" {
+	if starter.configs[0].Provider != ProviderCodex || starter.configs[0].IssueNumber != 456 || starter.configs[0].RepoDir != "/tmp/repo" {
 		t.Fatalf("starter config[0] = %#v", starter.configs[0])
 	}
-	if len(state.Handoffs) != 2 || state.Handoffs[0].PipelineID != "pipe-shared" || state.Handoffs[1].PipelineID != "pipe-verum" {
+	if len(state.Handoffs) != 3 || state.Handoffs[0].PipelineID != "pipe-shared" || state.Handoffs[1].PipelineID != "" || state.Handoffs[2].NodeID != OrchestrationVerificationNodeID {
 		t.Fatalf("handoffs = %#v", state.Handoffs)
 	}
-	if len(state.AuditEvents) < 3 || state.AuditEvents[len(state.AuditEvents)-1].PipelineID != "pipe-verum" {
+	if state.Orchestration == nil || len(state.Orchestration.Nodes) != 3 || state.Orchestration.Nodes[0].Status != OrchestrationNodeRunning || state.Orchestration.Nodes[1].Status != OrchestrationNodePending {
+		t.Fatalf("orchestration = %#v", state.Orchestration)
+	}
+	if len(gh.created) != 1 || gh.created[0].repo != "teslashibe/shared-packages" {
+		t.Fatalf("created child issues = %#v", gh.created)
+	}
+	if len(state.AuditEvents) < 4 || state.AuditEvents[1].PipelineID != "pipe-shared" {
 		t.Fatalf("AuditEvents = %#v", state.AuditEvents)
 	}
 	if !gh.hasLabel("teslashibe/verum", 123, HandedOffLabel) {
 		t.Fatalf("labels = %#v, want handed-off label", gh.labels)
 	}
-	if len(gh.comments) != 1 || !strings.Contains(gh.comments[0].body, "pipe-shared") {
+	if !fakeCommentsContain(gh.comments, "pipe-shared") {
 		t.Fatalf("comments = %#v", gh.comments)
 	}
-	if len(slack.replies) != 1 || !strings.Contains(slack.replies[0], "pipe-verum") || slack.updated == 0 {
+	if len(slack.replies) != 1 || !strings.Contains(slack.replies[0], "pipe-shared") || slack.updated == 0 {
 		t.Fatalf("slack replies = %#v updated=%d", slack.replies, slack.updated)
 	}
 	got, ok := store.ReadState(state.ID)
-	if !ok || got.Status != IntakeStatusHandedOff || len(got.Handoffs) != 2 {
+	if !ok || got.Status != IntakeStatusHandedOff || len(got.Handoffs) != 3 || got.Orchestration == nil {
 		t.Fatalf("persisted state = %#v ok=%v", got, ok)
 	}
 }
@@ -229,11 +236,14 @@ func ptrWorkspace(w Workspace) *Workspace {
 }
 
 type fakePipelineStarter struct {
+	mu      sync.Mutex
 	ids     []string
 	configs []PipelineConfig
 }
 
 func (f *fakePipelineStarter) StartPipeline(_ context.Context, cfg PipelineConfig) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.configs = append(f.configs, cfg)
 	if len(f.ids) >= len(f.configs) {
 		return f.ids[len(f.configs)-1], nil
@@ -242,9 +252,11 @@ func (f *fakePipelineStarter) StartPipeline(_ context.Context, cfg PipelineConfi
 }
 
 type fakeHandoffGitHub struct {
-	issues   map[string]*Issue
-	comments []fakeIssueComment
-	labels   map[string][]string
+	issues    map[string]*Issue
+	created   []fakeIssueWrite
+	comments  []fakeIssueComment
+	labels    map[string][]string
+	nextIssue int
 }
 
 func (f *fakeHandoffGitHub) FetchIssue(_ context.Context, repo string, number int) (*Issue, error) {
@@ -260,6 +272,23 @@ func (f *fakeHandoffGitHub) CommentIssue(_ context.Context, repo string, number 
 	return nil
 }
 
+func (f *fakeHandoffGitHub) CreateIssue(_ context.Context, repo, title, body string, labels []string) (*Issue, error) {
+	f.nextIssue++
+	number := f.nextIssue
+	if number == 1 {
+		number = 456
+		f.nextIssue = 456
+	}
+	url := fmt.Sprintf("https://github.com/%s/issues/%d", repo, number)
+	f.created = append(f.created, fakeIssueWrite{repo: repo, number: number, title: title, body: body, labels: labels})
+	if f.issues == nil {
+		f.issues = map[string]*Issue{}
+	}
+	issue := &Issue{Number: number, Title: title, Body: body, URL: url, HTMLURL: url, Labels: labels}
+	f.issues[fmt.Sprintf("%s#%d", repo, number)] = issue
+	return issue, nil
+}
+
 func (f *fakeHandoffGitHub) AddIssueLabels(_ context.Context, repo string, number int, labels []string) error {
 	if f.labels == nil {
 		f.labels = map[string][]string{}
@@ -271,6 +300,15 @@ func (f *fakeHandoffGitHub) AddIssueLabels(_ context.Context, repo string, numbe
 func (f *fakeHandoffGitHub) hasLabel(repo string, number int, label string) bool {
 	for _, got := range f.labels[fmt.Sprintf("%s#%d", repo, number)] {
 		if got == label {
+			return true
+		}
+	}
+	return false
+}
+
+func fakeCommentsContain(comments []fakeIssueComment, text string) bool {
+	for _, comment := range comments {
+		if strings.Contains(comment.body, text) {
 			return true
 		}
 	}
