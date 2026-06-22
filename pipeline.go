@@ -62,19 +62,26 @@ type PipelineConfig struct {
 	// AutoCommitProviderChanges lets the orchestrator stage, commit, and push
 	// provider worktree changes after a successful code/fix stage. Default false.
 	AutoCommitProviderChanges bool `json:"auto_commit_provider_changes,omitempty"`
+
+	// Slack stores the originating Slack thread when this run was started from
+	// Slack intake. It is persisted into PipelineState for event rendering and
+	// command audit records.
+	Slack SlackThreadRef `json:"slack,omitempty"`
 }
 
 // PipelineState is the live status of a pipeline run.
 type PipelineState struct {
-	ID        string     `json:"pipeline_id"`
-	Repo      string     `json:"repo"`
-	Issue     int        `json:"issue"`
-	Status    string     `json:"status"` // running | completed | failed | cancelled
-	Stage     string     `json:"stage"`  // plan | code | review | fix | pr | done
-	Iteration int        `json:"iteration,omitempty"`
-	StartedAt time.Time  `json:"started_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
-	EndedAt   *time.Time `json:"ended_at,omitempty"`
+	ID             string     `json:"pipeline_id"`
+	Repo           string     `json:"repo"`
+	Issue          int        `json:"issue"`
+	Status         string     `json:"status"` // running | completed | failed | cancelled
+	PreviousStatus string     `json:"previous_status,omitempty"`
+	Stage          string     `json:"stage"` // plan | code | review | fix | pr | done
+	Iteration      int        `json:"iteration,omitempty"`
+	Version        int        `json:"version,omitempty"`
+	StartedAt      time.Time  `json:"started_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	EndedAt        *time.Time `json:"ended_at,omitempty"`
 
 	WorktreePath string `json:"worktree_path,omitempty"`
 	Branch       string `json:"branch,omitempty"`
@@ -91,6 +98,14 @@ type PipelineState struct {
 	Error string `json:"error,omitempty"`
 
 	Handoff *HandoffDiagnostics `json:"handoff,omitempty"`
+
+	Slack            SlackThreadRef                   `json:"slack,omitempty"`
+	Checks           *PipelineCheckSummary            `json:"checks,omitempty"`
+	Approval         *PipelineApprovalState           `json:"approval,omitempty"`
+	MergeEligibility *PipelineMergeEligibility        `json:"merge_eligibility,omitempty"`
+	Events           []PipelineEvent                  `json:"events,omitempty"`
+	AuditEvents      []AuditEvent                     `json:"audit_events,omitempty"`
+	ProcessedActions map[string]PipelineCommandResult `json:"processed_actions,omitempty"`
 
 	// WorkerPID is the OS PID of the detached worker subprocess running this
 	// pipeline. Persisted so a restarted MCP server can cancel the pipeline.
@@ -230,6 +245,7 @@ func RunPipeline(parentCtx context.Context, gh *GHClient, cfg PipelineConfig, st
 		Stage:     "plan",
 		StartedAt: time.Now(),
 		UpdatedAt: time.Now(),
+		Slack:     cfg.Slack,
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, cfg.Timeout)
 	store.Add(pid, state, cancel)
@@ -265,6 +281,7 @@ func RunPipelineDetached(parentCtx context.Context, gh *GHClient, cfg PipelineCo
 		StartedAt: time.Now(),
 		UpdatedAt: time.Now(),
 		WorkerPID: workerPID,
+		Slack:     cfg.Slack,
 	}
 	// Persist the worker PID on the very first write so a quick MCP server
 	// restart can still cancel us.
@@ -316,6 +333,7 @@ func ResumePipeline(parentCtx context.Context, gh *GHClient, disk *DiskStore, pi
 	state.EndedAt = nil
 	state.UpdatedAt = time.Now()
 	state.WorkerPID = workerPID
+	recordPipelineEvent(state, PipelineEventStageChanged, "pipeline resumed", time.Now())
 	if err := disk.WriteState(state, workerPID); err != nil {
 		return nil, fmt.Errorf("resume: write state: %w", err)
 	}
@@ -366,10 +384,20 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			}
 		}
 	}
+	emit := func(eventType PipelineEventType, message string) {
+		store.mu.Lock()
+		recordPipelineEvent(state, eventType, message, time.Now())
+		store.mu.Unlock()
+		persist()
+	}
+	if len(state.Events) == 0 {
+		emit(PipelineEventStarted, "pipeline started")
+	}
 	setStage := func(stage string) {
 		store.mu.Lock()
 		state.Stage = stage
 		state.UpdatedAt = time.Now()
+		recordPipelineEvent(state, PipelineEventStageChanged, "stage changed to "+stage, state.UpdatedAt)
 		store.mu.Unlock()
 		persist()
 	}
@@ -381,6 +409,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		now := time.Now()
 		state.EndedAt = &now
 		state.UpdatedAt = now
+		recordPipelineEvent(state, PipelineEventFailed, msg, now)
 		store.mu.Unlock()
 		persist()
 		if cfg.RemoveWorktree && state.WorktreePath != "" {
@@ -391,11 +420,13 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	}
 	pause := func(stage, msg string) {
 		store.mu.Lock()
+		state.PreviousStatus = state.Status
 		state.Status = "paused"
 		state.Stage = stage
 		state.Error = msg
 		state.UpdatedAt = time.Now()
 		state.EndedAt = nil // paused is not terminal
+		recordPipelineEvent(state, PipelineEventPaused, msg, state.UpdatedAt)
 		store.mu.Unlock()
 		persist()
 		log.Printf("pipeline %s paused at %s: %s (resume with agent_pipeline_resume)", state.ID, stage, msg)
@@ -407,6 +438,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		now := time.Now()
 		state.EndedAt = &now
 		state.UpdatedAt = now
+		recordPipelineEvent(state, PipelineEventCompleted, "pipeline completed", now)
 		store.mu.Unlock()
 		persist()
 		if cfg.RemoveWorktree && state.WorktreePath != "" {
@@ -422,6 +454,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			now := time.Now()
 			state.EndedAt = &now
 			state.UpdatedAt = now
+			recordPipelineEvent(state, PipelineEventCancelled, "pipeline cancelled", now)
 			store.mu.Unlock()
 			persist()
 			if cfg.RemoveWorktree && state.WorktreePath != "" {
@@ -559,6 +592,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			store.mu.Lock()
 			state.PRNumber = prNumber
 			state.PRURL = prURL
+			recordPipelineEvent(state, PipelineEventPROpened, "PR opened", time.Now())
 			store.mu.Unlock()
 			persist()
 			if prContent.OverflowComment != "" {
@@ -619,6 +653,10 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		if reviewResult != nil {
 			state.ReviewRawOutput = reviewResult.Output
 		}
+		state.Checks = summarizePipelineChecks(verdict, time.Now())
+		state.MergeEligibility = EvaluatePipelineMergeEligibility(state, time.Now())
+		recordPipelineEvent(state, PipelineEventReviewVerdict, verdict.Summary, time.Now())
+		recordPipelineEvent(state, PipelineEventChecksCompleted, state.Checks.Status, time.Now())
 		store.mu.Unlock()
 		persist()
 
@@ -629,6 +667,14 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			if err := gh.ReadyPR(ctx, cfg.Repo, prNumber); err != nil {
 				log.Printf("pipeline %s: ready PR: %v", state.ID, err)
 			}
+			store.mu.Lock()
+			if state.Approval == nil {
+				state.Approval = &PipelineApprovalState{Status: PipelineApprovalPending}
+			}
+			state.MergeEligibility = EvaluatePipelineMergeEligibility(state, time.Now())
+			recordPipelineEvent(state, PipelineEventApprovalRequested, "approval requested", time.Now())
+			store.mu.Unlock()
+			persist()
 			finish()
 			return
 		}
@@ -661,6 +707,29 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	}
 
 	fail("review", "review loop exited unexpectedly")
+}
+
+func summarizePipelineChecks(verdict *ReviewVerdict, now time.Time) *PipelineCheckSummary {
+	if verdict == nil {
+		return &PipelineCheckSummary{
+			Status:         "pending",
+			BlockingReason: "review has not completed",
+			EvaluatedAt:    now,
+		}
+	}
+	if verdict.AllMet {
+		return &PipelineCheckSummary{Status: "passed", Passed: true, EvaluatedAt: now}
+	}
+	reason := "review verdict has blocking findings"
+	if len(verdict.BlockingIssues) > 0 {
+		reason = strings.Join(verdict.BlockingIssues, "; ")
+	}
+	return &PipelineCheckSummary{
+		Status:         "failed",
+		Failed:         true,
+		EvaluatedAt:    now,
+		BlockingReason: reason,
+	}
 }
 
 type branchCommitChecker interface {

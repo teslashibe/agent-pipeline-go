@@ -176,3 +176,27 @@ func (d *DiskStore) Cancel(id string) bool {
 	}
 	return true
 }
+
+// ApplyPipelineCommand loads a pipeline state, applies one audited command, and
+// writes the updated state back atomically. Callers can use the returned result
+// to decide whether to start/stop workers outside the state mutation.
+func (d *DiskStore) ApplyPipelineCommand(id string, input PipelineCommandInput) (PipelineCommandResult, error) {
+	st, ok := d.ReadState(id)
+	if !ok {
+		return PipelineCommandResult{}, fmt.Errorf("disk: pipeline %s not found", id)
+	}
+	result, err := HandlePipelineCommand(st, input)
+	if err != nil {
+		return PipelineCommandResult{}, err
+	}
+	if result.Status == "duplicate" {
+		return result, nil
+	}
+	if result.Cancel && st.WorkerPID > 0 && processAlive(st.WorkerPID) {
+		_ = killProcessGroup(st.WorkerPID)
+	}
+	if err := d.WriteState(st, 0); err != nil {
+		return PipelineCommandResult{}, err
+	}
+	return result, nil
+}

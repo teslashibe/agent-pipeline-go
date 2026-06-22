@@ -18,17 +18,18 @@ type SlackIntakeClient interface {
 }
 
 type SlackInteraction struct {
-	Type      string
-	TeamID    string
-	ChannelID string
-	ThreadTS  string
-	MessageTS string
-	UserID    string
-	ActionID  string
-	Command   IntakeCommand
-	IntakeID  string
-	Version   int
-	Text      string
+	Type       string
+	TeamID     string
+	ChannelID  string
+	ThreadTS   string
+	MessageTS  string
+	UserID     string
+	ActionID   string
+	Command    IntakeCommand
+	IntakeID   string
+	PipelineID string
+	Version    int
+	Text       string
 }
 
 type SlackIntakeAdapter struct {
@@ -145,7 +146,12 @@ func ParseSlackInteraction(rawBody []byte) (SlackInteraction, error) {
 	}
 	if interaction.IntakeID == "" {
 		interaction.IntakeID = raw.Container.Metadata.IntakeID
-		interaction.Version = raw.Container.Metadata.Version
+		if interaction.Version == 0 {
+			interaction.Version = raw.Container.Metadata.Version
+		}
+	}
+	if interaction.PipelineID == "" {
+		interaction.PipelineID = raw.Container.Metadata.PipelineID
 	}
 	if interaction.ActionID == "" || interaction.Command == "" {
 		return SlackInteraction{}, fmt.Errorf("slack intake: action ID and command are required")
@@ -165,6 +171,9 @@ func applySlackMetadata(value string, interaction *SlackInteraction) error {
 	}
 	if meta.IntakeID != "" {
 		interaction.IntakeID = meta.IntakeID
+	}
+	if meta.PipelineID != "" {
+		interaction.PipelineID = meta.PipelineID
 	}
 	if meta.Command != "" {
 		interaction.Command = IntakeCommand(meta.Command)
@@ -217,11 +226,12 @@ type slackInteractionPayload struct {
 }
 
 type slackActionMetadata struct {
-	IntakeID string `json:"intake_id"`
-	Command  string `json:"command"`
-	ActionID string `json:"action_id"`
-	Version  int    `json:"version"`
-	Text     string `json:"text"`
+	IntakeID   string `json:"intake_id"`
+	PipelineID string `json:"pipeline_id"`
+	Command    string `json:"command"`
+	ActionID   string `json:"action_id"`
+	Version    int    `json:"version"`
+	Text       string `json:"text"`
 }
 
 type slackViewStateValue struct {
