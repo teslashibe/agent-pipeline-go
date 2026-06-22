@@ -78,12 +78,51 @@ QA/runtime summaries come from `PipelineState.qa_runtime`. Required lanes block
 release handoff when missing or failed; optional lanes are shown for audit
 context without making the pipeline row a blocker. The supervisor panel also
 shows the top QA/runtime gate summaries from the dry-run decision engine.
+The `ui_review` lane records dashboard route and viewport coverage, expected
+dashboard states, Slack message payload checks, findings with surface and
+viewport metadata, and optional artifact paths for screenshots or JSON reports.
 Backend lane reports include command evidence for `go test ./...`,
 `go vet ./...`, `go build ./...`, any configured replacement commands, and
 focused findings for intake, scoped ticket, handoff, pipeline command,
 persistence, and review-gate state-machine coverage. Critical backend findings
 block readiness even when the backend lane is surfaced through the QA/runtime
 summary.
+
+## UI review lane
+
+Run the dashboard locally, then run the UI review lane against the local URL:
+
+```json
+{
+  "target_url":"http://127.0.0.1:8787",
+  "routes":"/,/api/dashboard",
+  "viewports":"desktop:1440x900,mobile:390x844",
+  "artifact_dir":"/tmp/agent-ui-review"
+}
+```
+
+The default lane contract covers dashboard `running`, `empty`, `error`,
+`manual_review`, and `recovered` states. It also inspects locally rendered Slack
+message payloads for fallback text, routing fields, update timestamps, and
+threading. Live Slack workspace automation and authenticated browser flows are
+not required.
+
+In dogfood mode, persist the report on the pipeline state and make the lane
+required before release handoff:
+
+```json
+{
+  "pipeline_id":"agent-pipe-codex-62",
+  "target_url":"http://127.0.0.1:8787",
+  "artifact_dir":"/tmp/agent-ui-review",
+  "qa_required_lanes":"ui_review"
+}
+```
+
+Use `agent_supervisor_run` with `qa_required_lanes=ui_review` to see whether the
+latest UI report passes the release gate. Screenshots captured manually or with
+browser automation should be stored under the same artifact directory and
+referenced from the report evidence.
 
 Provider-output failures are not product-code failures. They mean the review
 agent did not produce a valid `ReviewVerdict` object even after a strict JSON
@@ -106,6 +145,12 @@ provider, or record manual recovery.
 | `AGENT_DASHBOARD_PR_LIMIT` | `20` | Recent PR read limit. |
 | `AGENT_DASHBOARD_SKIP_GITHUB` | `false` | Disable GitHub reads for smoke tests or offline use. |
 | `AGENT_STATE_DIR` | `~/.agent-pipeline/pipelines` | Pipeline state directory. |
+| `AGENT_UI_REVIEW_TARGET_URL` | `http://127.0.0.1:8787` | Dashboard base URL used by `agent_ui_review_run`. |
+| `AGENT_UI_REVIEW_ROUTES` | `/,/api/dashboard` | Comma-separated dashboard routes to review. |
+| `AGENT_UI_REVIEW_VIEWPORTS` | `desktop:1440x900,mobile:390x844` | Comma-separated viewport names and dimensions. |
+| `AGENT_UI_REVIEW_EXPECTED_STATES` | `running,empty,error,manual_review,recovered` | Comma-separated dashboard states expected in the report. |
+| `AGENT_UI_REVIEW_ARTIFACT_DIR` | unset | Directory for UI review JSON report and optional screenshots/artifacts. |
+| `AGENT_UI_REVIEW_SLACK_PAYLOADS` | built-in fixtures | Optional JSON Slack payload or payload array to inspect offline. |
 
 Equivalent flags are available as `-state-dirs` and `-state-globs`. When neither
 dashboard-specific setting is provided, the dashboard preserves the original

@@ -17,22 +17,54 @@ type SlackWebClient struct {
 	HTTPClient   *http.Client
 }
 
-func (c SlackWebClient) PostParent(req IntakeRequest, workspace Workspace) (SlackThreadRef, error) {
-	text := renderIntakeParentText(req, workspace, c.Presentation)
-	channel := strings.TrimSpace(workspace.SlackChannel)
-	payload := map[string]any{
-		"channel": channel,
-		"text":    text,
+type SlackMessagePayload struct {
+	Surface  string           `json:"surface,omitempty"`
+	Method   string           `json:"method,omitempty"`
+	Channel  string           `json:"channel,omitempty"`
+	ThreadTS string           `json:"thread_ts,omitempty"`
+	TS       string           `json:"ts,omitempty"`
+	Text     string           `json:"text,omitempty"`
+	Username string           `json:"username,omitempty"`
+	IconURL  string           `json:"icon_url,omitempty"`
+	Blocks   []map[string]any `json:"blocks,omitempty"`
+}
+
+func (p SlackMessagePayload) Map() map[string]any {
+	out := map[string]any{}
+	if p.Channel != "" {
+		out["channel"] = p.Channel
 	}
-	applySlackPresentationPayload(payload, c.Presentation.Identity(IntakeRoleScopingAgent))
-	resp, err := c.call("chat.postMessage", payload)
+	if p.ThreadTS != "" {
+		out["thread_ts"] = p.ThreadTS
+	}
+	if p.TS != "" {
+		out["ts"] = p.TS
+	}
+	if p.Text != "" {
+		out["text"] = p.Text
+	}
+	if p.Username != "" {
+		out["username"] = p.Username
+	}
+	if p.IconURL != "" {
+		out["icon_url"] = p.IconURL
+	}
+	if len(p.Blocks) > 0 {
+		out["blocks"] = p.Blocks
+	}
+	return out
+}
+
+func (c SlackWebClient) PostParent(req IntakeRequest, workspace Workspace) (SlackThreadRef, error) {
+	payload := RenderIntakeParentSlackPayload(req, workspace, c.Presentation)
+	resp, err := c.call(payload.Method, payload.Map())
 	if err != nil {
 		return SlackThreadRef{}, err
 	}
 	ref := SlackThreadRef{
 		TeamID:      resp.Team,
-		ChannelID:   firstNonEmptyIntake(resp.Channel, channel),
-		ChannelName: channel,
+		ChannelID:   firstNonEmptyIntake(resp.Channel, payload.Channel),
+		ChannelName: payload.Channel,
 		ParentTS:    resp.TS,
 		ThreadTS:    resp.TS,
 	}
@@ -41,24 +73,14 @@ func (c SlackWebClient) PostParent(req IntakeRequest, workspace Workspace) (Slac
 }
 
 func (c SlackWebClient) PostReply(thread SlackThreadRef, text string) error {
-	payload := map[string]any{
-		"channel":   thread.ChannelID,
-		"thread_ts": firstNonEmptyIntake(thread.ThreadTS, thread.ParentTS),
-		"text":      text,
-	}
-	applySlackPresentationPayload(payload, c.Presentation.Identity(IntakeRolePipelineRunner))
-	_, err := c.call("chat.postMessage", payload)
+	payload := RenderSlackReplyPayload(thread, text, "slack_reply", c.Presentation.Identity(IntakeRolePipelineRunner))
+	_, err := c.call(payload.Method, payload.Map())
 	return err
 }
 
 func (c SlackWebClient) UpdateParent(thread SlackThreadRef, state IntakeState) error {
-	payload := map[string]any{
-		"channel": thread.ChannelID,
-		"ts":      firstNonEmptyIntake(thread.ParentTS, thread.ThreadTS),
-		"text":    renderIntakeStateText(state, c.Presentation),
-	}
-	applySlackPresentationPayload(payload, c.Presentation.Identity(IntakeRoleMaintainer))
-	_, err := c.call("chat.update", payload)
+	payload := RenderIntakeStateSlackPayload(thread, state, c.Presentation)
+	_, err := c.call(payload.Method, payload.Map())
 	return err
 }
 
@@ -67,11 +89,8 @@ func (c SlackWebClient) PostPipelineReply(thread SlackThreadRef, text string) er
 }
 
 func (c SlackWebClient) UpdatePipelineParent(thread SlackThreadRef, text string) error {
-	_, err := c.call("chat.update", map[string]any{
-		"channel": thread.ChannelID,
-		"ts":      firstNonEmptyIntake(thread.ParentTS, thread.ThreadTS),
-		"text":    text,
-	})
+	payload := RenderSlackUpdatePayload(thread, text, "pipeline_parent", SlackPresentationIdentity{})
+	_, err := c.call(payload.Method, payload.Map())
 	return err
 }
 
@@ -152,11 +171,61 @@ func renderIntakeStateText(state IntakeState, presentation SlackPresentationConf
 		maintainer)
 }
 
-func applySlackPresentationPayload(payload map[string]any, identity SlackPresentationIdentity) {
+func RenderIntakeParentSlackPayload(req IntakeRequest, workspace Workspace, presentation SlackPresentationConfig) SlackMessagePayload {
+	payload := SlackMessagePayload{
+		Surface: "intake_parent",
+		Method:  "chat.postMessage",
+		Channel: strings.TrimSpace(workspace.SlackChannel),
+		Text:    renderIntakeParentText(req, workspace, presentation),
+	}
+	applySlackPresentationPayload(&payload, presentation.Identity(IntakeRoleScopingAgent))
+	return payload
+}
+
+func RenderIntakeStateSlackPayload(thread SlackThreadRef, state IntakeState, presentation SlackPresentationConfig) SlackMessagePayload {
+	payload := SlackMessagePayload{
+		Surface: "intake_state",
+		Method:  "chat.update",
+		Channel: thread.ChannelID,
+		TS:      firstNonEmptyIntake(thread.ParentTS, thread.ThreadTS),
+		Text:    renderIntakeStateText(state, presentation),
+	}
+	applySlackPresentationPayload(&payload, presentation.Identity(IntakeRoleMaintainer))
+	return payload
+}
+
+func RenderSlackReplyPayload(thread SlackThreadRef, text, surface string, identity SlackPresentationIdentity) SlackMessagePayload {
+	payload := SlackMessagePayload{
+		Surface:  strings.TrimSpace(surface),
+		Method:   "chat.postMessage",
+		Channel:  thread.ChannelID,
+		ThreadTS: firstNonEmptyIntake(thread.ThreadTS, thread.ParentTS),
+		Text:     strings.TrimSpace(text),
+	}
+	applySlackPresentationPayload(&payload, identity)
+	return payload
+}
+
+func RenderSlackUpdatePayload(thread SlackThreadRef, text, surface string, identity SlackPresentationIdentity) SlackMessagePayload {
+	payload := SlackMessagePayload{
+		Surface: strings.TrimSpace(surface),
+		Method:  "chat.update",
+		Channel: thread.ChannelID,
+		TS:      firstNonEmptyIntake(thread.ParentTS, thread.ThreadTS),
+		Text:    strings.TrimSpace(text),
+	}
+	applySlackPresentationPayload(&payload, identity)
+	return payload
+}
+
+func applySlackPresentationPayload(payload *SlackMessagePayload, identity SlackPresentationIdentity) {
+	if payload == nil {
+		return
+	}
 	if name := strings.TrimSpace(identity.DisplayName); name != "" {
-		payload["username"] = name
+		payload.Username = name
 	}
 	if icon := firstNonEmptyIntake(identity.IconURL, identity.AvatarURL); icon != "" {
-		payload["icon_url"] = icon
+		payload.IconURL = icon
 	}
 }

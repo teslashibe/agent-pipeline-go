@@ -47,6 +47,7 @@ This repo now contains the generic pipeline library plus the `agent-mcp`,
 | `agent_supervisor_run` | Dry-run supervisor queue, recovery, hardening, and merge-gate decisions. |
 | `agent_backend_test_run` | Run the backend QA/runtime lane and optionally persist the report on a pipeline state. |
 | `agent_live_harness_run` | Run the live harness QA/runtime lane in fixture, sandbox, or live mode and optionally persist the report on a pipeline state. |
+| `agent_ui_review_run` | Run the UI review QA/runtime lane for dashboard and Slack-facing surfaces and optionally persist the report on a pipeline state. |
 | `agent_auth_status` | Check provider auth status. |
 | `agent_auth_login` | Run provider login where supported. |
 | `agent_auth_logout` | Run provider logout where supported. |
@@ -126,6 +127,46 @@ run only the commands supplied by the caller or `AGENT_LIVE_HARNESS_COMMANDS`,
 from `repo_dir` / `AGENT_REPO_DIR`, and record command evidence in the same
 report model. If no commands are configured, sandbox/live mode returns a
 blocking failed report instead of silently falling back to fixture mode.
+
+## UI review QA/runtime lane
+
+`agent_ui_review_run` records a structured UI review report for dashboard and
+Slack-facing surfaces. It is CI-safe by default: dashboard coverage is checked
+against built-in running, empty, error, manual-review, and recovered fixtures,
+and Slack coverage inspects rendered message payloads without calling a live
+Slack workspace. Browser screenshots can be attached by supplying an artifact
+directory used by the local review workflow.
+
+Local report only:
+
+```json
+{
+  "target_url":"http://127.0.0.1:8787",
+  "routes":"/,/api/dashboard",
+  "viewports":"desktop:1440x900,mobile:390x844",
+  "artifact_dir":"/tmp/agent-ui-review"
+}
+```
+
+Persist a UI review report into a pipeline state and make it required for
+release readiness:
+
+```json
+{
+  "pipeline_id":"agent-pipe-codex-62",
+  "target_url":"http://127.0.0.1:8787",
+  "artifact_dir":"/tmp/agent-ui-review",
+  "qa_required_lanes":"ui_review"
+}
+```
+
+Dogfood supervisor runs should include `qa_required_lanes=ui_review` when UI
+approval is required before release handoff. The report captures findings with
+severity, surface, viewport, evidence, and recommended action, plus route,
+viewport, dashboard-state, Slack payload, and artifact evidence. Custom Slack
+payloads can be supplied as JSON through `slack_payloads` or
+`AGENT_UI_REVIEW_SLACK_PAYLOADS`; live Slack browser automation is intentionally
+out of scope.
 
 ## Local dashboard
 

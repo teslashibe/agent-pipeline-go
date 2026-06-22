@@ -232,3 +232,42 @@ func TestEvaluateSupervisorBlocksRequiredLiveHarnessFailure(t *testing.T) {
 		t.Fatalf("decisions = %#v, want live harness blocking decision", report.Decisions)
 	}
 }
+
+func TestEvaluateSupervisorAggregatesRequiredUIReviewFindings(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	report := EvaluateSupervisor(SupervisorSnapshot{
+		Repo: "o/r",
+		PipelineStates: []*PipelineState{{
+			ID: "pipe", Repo: "o/r", Issue: 3, PRNumber: 9, Status: PipelineStatusCompleted, Stage: "done", UpdatedAt: now,
+			QARuntime: &QARuntimeState{Reports: []QARuntimeReport{{
+				ID: "ui-1", Lane: QARuntimeLaneUIReview, Status: QARuntimeReportFailed, Summary: "Slack payload fallback text missing",
+				Findings: []QARuntimeFinding{{
+					Severity:          "critical",
+					Title:             "Slack payload fallback text is missing",
+					Surface:           "slack",
+					Viewport:          "message_payload",
+					Evidence:          "payload text empty",
+					RecommendedAction: "include concise fallback text",
+					Blocking:          true,
+				}},
+				CompletedAt: now,
+			}}},
+		}},
+	}, SupervisorConfig{
+		Repo: "o/r", Now: now,
+		QARuntimePolicy: QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneUIReview}},
+	})
+	if len(report.QARuntimeGates) != 1 || report.QARuntimeGates[0].Summary.Eligible {
+		t.Fatalf("QA/runtime gates = %#v, want blocked", report.QARuntimeGates)
+	}
+	found := false
+	for _, decision := range report.Decisions {
+		if decision.Type == SupervisorDecisionQARuntimeGate && decision.Action == SupervisorRecoveryRequestHumanInput && strings.Contains(decision.Reason, "Slack payload fallback") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("decisions = %#v, want UI review blocking decision", report.Decisions)
+	}
+}
