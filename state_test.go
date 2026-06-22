@@ -91,6 +91,8 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 			Reports: []QARuntimeReport{{
 				ID: "qa-backend-1", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportPassed,
 				Summary: "go test ./... passed", CommandsRun: []QARuntimeCommand{{Command: "go test ./...", Status: QARuntimeReportPassed}},
+				Steps:                 []QARuntimeStep{{Name: "backend.run", Status: QARuntimeReportPassed, Summary: "commands passed"}},
+				Assertions:            []QARuntimeAssertion{{Name: "commands pass", Expected: "passed", Actual: "passed", Status: QARuntimeReportPassed}},
 				Evidence:              []QARuntimeEvidence{{Kind: "command", Summary: "all packages passed"}},
 				Artifacts:             []QARuntimeArtifact{{Name: "test-log", Kind: "log", Path: "artifacts/go-test.log"}},
 				RecommendedNextAction: "proceed",
@@ -125,7 +127,7 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 	if roundTrip.Release == nil || roundTrip.Release.Tag != "v1.2.4" || roundTrip.Release.Deployment == nil || roundTrip.Release.Deployment.ID != "deploy-42" || len(roundTrip.Release.AuditEvents) != 1 {
 		t.Fatalf("release round trip = %#v", roundTrip.Release)
 	}
-	if roundTrip.QARuntime == nil || len(roundTrip.QARuntime.Reports) != 1 || roundTrip.QARuntime.Reports[0].Lane != QARuntimeLaneBackendTest || roundTrip.QARuntime.Reports[0].CommandsRun[0].Command != "go test ./..." {
+	if roundTrip.QARuntime == nil || len(roundTrip.QARuntime.Reports) != 1 || roundTrip.QARuntime.Reports[0].Lane != QARuntimeLaneBackendTest || roundTrip.QARuntime.Reports[0].CommandsRun[0].Command != "go test ./..." || roundTrip.QARuntime.Reports[0].Steps[0].Name != "backend.run" || roundTrip.QARuntime.Reports[0].Assertions[0].Name != "commands pass" {
 		t.Fatalf("QA/runtime round trip = %#v", roundTrip.QARuntime)
 	}
 	if states := d.ListStates(); len(states) != 1 {

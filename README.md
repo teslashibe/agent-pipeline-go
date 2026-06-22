@@ -46,6 +46,7 @@ This repo now contains the generic pipeline library plus the `agent-mcp`,
 | `agent_pipeline_resume` | Resume a paused or failed pipeline. |
 | `agent_supervisor_run` | Dry-run supervisor queue, recovery, hardening, and merge-gate decisions. |
 | `agent_backend_test_run` | Run the backend QA/runtime lane and optionally persist the report on a pipeline state. |
+| `agent_live_harness_run` | Run the live harness QA/runtime lane in fixture, sandbox, or live mode and optionally persist the report on a pipeline state. |
 | `agent_auth_status` | Check provider auth status. |
 | `agent_auth_login` | Run provider login where supported. |
 | `agent_auth_logout` | Run provider logout where supported. |
@@ -90,6 +91,41 @@ backend report is required before release handoff. The persisted report appears
 under `PipelineState.qa_runtime.reports` and is summarized by
 `agent_pipeline_status`, `agent_pipeline_list`, `agent_supervisor_run`, and the
 dashboard.
+
+## Live harness QA/runtime lane
+
+`agent_live_harness_run` runs the Slack-to-done E2E harness lane used by the
+supervisor's QA/runtime gate. The default mode is `fixture`, which uses local
+fake Slack, GitHub, `gh`, provider, git, state, and release/deploy services. It
+does not require Slack or GitHub credentials and is safe for CI.
+
+Local fixture report only:
+
+```json
+{"mode":"fixture","target_state_dir":"/tmp/agent-live-harness-state"}
+```
+
+Persist a fixture report into a pipeline state and make the lane required for
+release readiness:
+
+```json
+{
+  "pipeline_id":"agent-pipe-codex-63",
+  "mode":"fixture",
+  "qa_required_lanes":"live_harness"
+}
+```
+
+The report records the scenario name, mode, fixture set, target state directory,
+scenario steps, state-transition assertions, commands, artifacts, findings, and
+final pass/fail status. A required failed or missing `live_harness` report blocks
+merge/release readiness through the same QA/runtime gate used by other lanes.
+
+`sandbox` and `live` modes are opt-in and configured separately from CI. They
+run only the commands supplied by the caller or `AGENT_LIVE_HARNESS_COMMANDS`,
+from `repo_dir` / `AGENT_REPO_DIR`, and record command evidence in the same
+report model. If no commands are configured, sandbox/live mode returns a
+blocking failed report instead of silently falling back to fixture mode.
 
 ## Local dashboard
 

@@ -62,3 +62,17 @@ func TestEvaluateQARuntimeGateBlocksRequiredMissingOrFailed(t *testing.T) {
 		t.Fatalf("failed summary = %#v, want blocked failed", failed)
 	}
 }
+
+func TestEvaluateQARuntimeGatePassesRequiredLiveHarness(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	summary := EvaluateQARuntimeGate(&QARuntimeState{Reports: []QARuntimeReport{{
+		ID: "harness-1", Lane: QARuntimeLaneLiveHarness, Status: QARuntimeReportPassed, Summary: "live harness passed",
+		Steps:      []QARuntimeStep{{Name: "intake.open", Status: QARuntimeReportPassed}},
+		Assertions: []QARuntimeAssertion{{Name: "release handoff reaches done", Expected: "completed", Actual: "completed", Status: QARuntimeReportPassed}},
+		CompletedAt: now,
+	}}}, QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneLiveHarness}}, now)
+	if !summary.Eligible || summary.Status != QARuntimeGatePassed || len(summary.Required) != 1 || summary.Required[0].Lane != QARuntimeLaneLiveHarness {
+		t.Fatalf("summary = %#v, want required live harness passed", summary)
+	}
+}

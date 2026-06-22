@@ -157,6 +157,26 @@ func TestEvaluatePipelineMergeEligibilityBlocksBackendQARuntime(t *testing.T) {
 	}
 }
 
+func TestEvaluatePipelineMergeEligibilityBlocksLiveHarnessQARuntime(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	state := pipelineCommandTestState(PipelineStatusCompleted, "done")
+	state.Approval = &PipelineApprovalState{Status: PipelineApprovalApproved, Actor: "octo", DecidedAt: now}
+	state.QARuntime = &QARuntimeState{
+		Policy: QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneLiveHarness}},
+		Reports: []QARuntimeReport{{
+			ID: "harness-1", Lane: QARuntimeLaneLiveHarness, Status: QARuntimeReportFailed, Summary: "live harness failed", CompletedAt: now,
+			Assertions: []QARuntimeAssertion{{Name: "approval transition", Expected: "eligible", Actual: "blocked", Status: QARuntimeReportFailed}},
+			Findings:   []QARuntimeFinding{{Severity: "critical", Title: "Slack approval transition failed", Blocking: true}},
+		}},
+	}
+	got := EvaluatePipelineMergeEligibility(state, now)
+	if got == nil || got.Eligible || !strings.Contains(got.Reason, "live harness failed") {
+		t.Fatalf("merge eligibility = %#v", got)
+	}
+}
+
 func pipelineCommandTestState(status, stage string) *PipelineState {
 	return &PipelineState{
 		ID:       "agent-pipe-codex-26",

@@ -201,3 +201,34 @@ func TestEvaluateSupervisorBlocksCriticalBackendFinding(t *testing.T) {
 		t.Fatalf("blocking reasons = %#v", report.QARuntimeGates[0].Summary.BlockingReasons)
 	}
 }
+
+func TestEvaluateSupervisorBlocksRequiredLiveHarnessFailure(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	report := EvaluateSupervisor(SupervisorSnapshot{
+		Repo: "o/r",
+		PipelineStates: []*PipelineState{{
+			ID: "pipe", Repo: "o/r", Issue: 3, PRNumber: 9, Status: PipelineStatusCompleted, Stage: "done", UpdatedAt: now,
+			QARuntime: &QARuntimeState{Reports: []QARuntimeReport{{
+				ID: "harness-1", Lane: QARuntimeLaneLiveHarness, Status: QARuntimeReportFailed, Summary: "live harness failed",
+				Findings:    []QARuntimeFinding{{Severity: "critical", Title: "Slack approval transition failed", Blocking: true}},
+				CompletedAt: now,
+			}}},
+		}},
+	}, SupervisorConfig{
+		Repo: "o/r", Now: now,
+		QARuntimePolicy: QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneLiveHarness}},
+	})
+	if len(report.QARuntimeGates) != 1 || report.QARuntimeGates[0].Summary.Eligible {
+		t.Fatalf("QA/runtime gates = %#v, want blocked", report.QARuntimeGates)
+	}
+	found := false
+	for _, decision := range report.Decisions {
+		if decision.Type == SupervisorDecisionQARuntimeGate && decision.Action == SupervisorRecoveryRequestHumanInput && strings.Contains(decision.Reason, "live harness failed") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("decisions = %#v, want live harness blocking decision", report.Decisions)
+	}
+}
