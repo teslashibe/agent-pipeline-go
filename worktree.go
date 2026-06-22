@@ -1,0 +1,130 @@
+package pipeline
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Worktree is a git worktree created for one pipeline run.
+type Worktree struct {
+	Path   string // absolute path to the worktree directory
+	Branch string // branch checked out in the worktree
+	Repo   string // owner/name (for display)
+}
+
+// WorktreeConfig controls worktree creation.
+type WorktreeConfig struct {
+	// RepoDir is the local checkout of the repo (the source of `git worktree add`).
+	// Required. Must be a git repo with an `origin` remote pointing at github.
+	RepoDir string
+	// Repo is "owner/name" (informational; used for branch naming).
+	Repo string
+	// Provider identifies the backend; it is encoded into the branch name so
+	// parallel runs of different providers do not collide.
+	Provider Provider
+	// BaseBranch is the branch/ref to fork from. Default "main".
+	BaseBranch string
+	// ParentDir is where the worktree is created. Default: parent of RepoDir.
+	ParentDir string
+	// IssueNumber is used in the branch name for traceability.
+	IssueNumber int
+}
+
+// CreateWorktree runs `git worktree add` to create an isolated working copy
+// for a pipeline run. The branch is named `agent-<provider>-<issue>-<unix>`.
+func CreateWorktree(ctx context.Context, cfg WorktreeConfig) (*Worktree, error) {
+	if cfg.RepoDir == "" {
+		return nil, fmt.Errorf("worktree: RepoDir is required")
+	}
+	if _, err := os.Stat(filepath.Join(cfg.RepoDir, ".git")); err != nil {
+		return nil, fmt.Errorf("worktree: %s is not a git repo: %w", cfg.RepoDir, err)
+	}
+	base := cfg.BaseBranch
+	if base == "" {
+		base = "main"
+	}
+	parent := cfg.ParentDir
+	if parent == "" {
+		parent = filepath.Dir(cfg.RepoDir)
+	}
+	provider := cfg.Provider
+	if provider == "" {
+		provider = ProviderClaude
+	}
+	ts := time.Now().Unix()
+	branch := fmt.Sprintf("agent-%s-%d-%d", provider, cfg.IssueNumber, ts)
+	wtName := fmt.Sprintf("%s-agent-%s-%d-%d",
+		sanitize(filepath.Base(cfg.RepoDir)), provider, cfg.IssueNumber, ts)
+	wtPath := filepath.Join(parent, wtName)
+
+	// Fetch latest base from origin first (best-effort).
+	_, _ = gitRun(ctx, cfg.RepoDir, "fetch", "origin", base+":"+base)
+
+	if out, err := gitRun(ctx, cfg.RepoDir, "worktree", "add", "-b", branch, wtPath, base); err != nil {
+		return nil, fmt.Errorf("worktree: add: %w: %s", err, out)
+	}
+	return &Worktree{
+		Path:   wtPath,
+		Branch: branch,
+		Repo:   cfg.Repo,
+	}, nil
+}
+
+// Remove deletes the worktree (best-effort; errors logged, not fatal).
+func (w *Worktree) Remove(ctx context.Context) error {
+	if w == nil || w.Path == "" {
+		return nil
+	}
+	// Find the repo root that owns this worktree.
+	// `git worktree remove` must be run from any dir inside the main repo or a worktree.
+	out, err := gitRun(ctx, w.Path, "rev-parse", "--git-common-dir")
+	if err != nil {
+		// Fall back to plain rm.
+		_ = os.RemoveAll(w.Path)
+		return nil
+	}
+	commonDir := strings.TrimSpace(out)
+	if commonDir == "" {
+		_ = os.RemoveAll(w.Path)
+		return nil
+	}
+	repoRoot := filepath.Dir(commonDir)
+	_, _ = gitRun(ctx, repoRoot, "worktree", "remove", "--force", w.Path)
+	_, _ = gitRun(ctx, repoRoot, "branch", "-D", w.Branch)
+	return nil
+}
+
+// CurrentBranch returns the branch HEAD points at in dir.
+func CurrentBranch(ctx context.Context, dir string) (string, error) {
+	out, err := gitRun(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// gitRun runs git with a bounded timeout in dir.
+func gitRun(ctx context.Context, dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	var stdout strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stdout
+	if err := cmd.Run(); err != nil {
+		return stdout.String(), fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return stdout.String(), nil
+}
+
+func sanitize(s string) string {
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.TrimSpace(s)
+	return s
+}

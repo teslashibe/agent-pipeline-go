@@ -1,8 +1,8 @@
-# Binaries
+# Binaries (root-level build outputs only; not the cmd/ source dirs)
 /bin/
 *.exe
-agent-mcp
-agent-mcp-worker
+/agent-mcp
+/agent-mcp-worker
 
 # Test / build artifacts
 *.out
