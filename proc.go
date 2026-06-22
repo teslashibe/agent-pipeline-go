@@ -29,7 +29,7 @@ func processAlive(pid int) bool {
 
 // killProcessGroup sends SIGTERM to the process group led by pid, then SIGKILL
 // after a short grace period. The worker sets itself as a process group leader
-// (via setpgid) so its child claude/git/gh subprocesses die with it.
+// (via setpgid) so its provider, git, and gh subprocesses die with it.
 func killProcessGroup(pid int) error {
 	if pid <= 0 {
 		return fmt.Errorf("kill: invalid pid %d", pid)

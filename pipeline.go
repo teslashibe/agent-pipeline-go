@@ -45,7 +45,7 @@ type PipelineConfig struct {
 	StageTimeout        time.Duration `json:"stage_timeout,omitempty"`         // default 60m per stage
 	Timeout             time.Duration `json:"timeout,omitempty"`               // default 4h pipeline-wide
 
-	// Rate-limit retry. When a stage hits a Claude rate limit the worker
+	// Rate-limit retry. When a stage hits a provider rate limit the worker
 	// sleeps for RateLimitBackoff (doubled each attempt) and retries up to
 	// RateLimitRetries times before marking the pipeline paused.
 	// Defaults: 5 retries, 3-minute initial backoff (→ 3, 6, 12, 24, 48 min).
@@ -114,11 +114,11 @@ type pipelineStore struct {
 type pipelineEntry struct {
 	state   *PipelineState
 	cancel  context.CancelFunc
-	current *claudeCancel // pointer so the goroutine can update it
+	current *stageCancel // pointer so the goroutine can update it
 }
 
-// claudeCancel holds the means to kill the in-flight claude subprocess.
-type claudeCancel struct {
+// stageCancel holds the means to cancel the in-flight provider stage.
+type stageCancel struct {
 	mu    sync.Mutex
 	kill  func()
 	stage string
@@ -133,7 +133,7 @@ func NewPipelineStore() *pipelineStore {
 func (s *pipelineStore) Add(id string, state *PipelineState, cancel context.CancelFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pipes[id] = &pipelineEntry{state: state, cancel: cancel, current: &claudeCancel{}}
+	s.pipes[id] = &pipelineEntry{state: state, cancel: cancel, current: &stageCancel{}}
 }
 
 // Get returns a copy of a pipeline state by ID.
@@ -158,7 +158,7 @@ func (s *pipelineStore) List() []string {
 	return ids
 }
 
-// Cancel kills the in-flight claude subprocess and marks the pipeline cancelled.
+// Cancel cancels the in-flight provider stage and marks the pipeline cancelled.
 func (s *pipelineStore) Cancel(id string) bool {
 	s.mu.RLock()
 	e, ok := s.pipes[id]
@@ -264,7 +264,7 @@ func RunPipelineDetached(parentCtx context.Context, gh *GHClient, cfg PipelineCo
 // stage. It reads the existing state and config from disk, reconstructs the
 // PipelineState, marks it running, and re-enters runPipelineAsync — which
 // skips stages whose results are already present (plan, code commits, PR).
-// Used when Claude rate-limits a 4h session and the user wants to continue
+// Used when a provider rate-limits a long session and the user wants to continue
 // without restarting from scratch.
 func ResumePipeline(parentCtx context.Context, gh *GHClient, disk *DiskStore, pipelineID string, workerPID int) (*PipelineState, error) {
 	if disk == nil {
