@@ -4,7 +4,7 @@ go 1.25.5
 
 require (
 	github.com/mark3labs/mcp-go v0.55.0
-	github.com/teslashibe/codegen-go v0.2.1-0.20260622022949-a15ae346ce0e
+	github.com/teslashibe/codegen-go v0.2.1-0.20260622024616-0c8f2073ce68
 	gopkg.in/yaml.v3 v3.0.1
 )
 
