@@ -71,6 +71,12 @@ the checklist below.
 
 ## Release Gate
 
+- [ ] Run the backend QA/runtime lane for the candidate pipeline state, normally
+  with `agent_backend_test_run` and `qa_required_lanes=backend_test`.
+- [ ] Confirm the backend report covers intake, scoped ticket, handoff,
+  pipeline command, persistence, and review-gate state-machine tests.
+- [ ] Confirm `agent_supervisor_run` reports no critical backend QA/runtime
+  findings before release handoff.
 - [ ] `go test ./...` passes with the no-live-credentials E2E harness.
 - [ ] `go vet ./...` passes.
 - [ ] `go build ./...` passes.

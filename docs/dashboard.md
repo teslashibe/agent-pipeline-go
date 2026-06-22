@@ -78,6 +78,12 @@ QA/runtime summaries come from `PipelineState.qa_runtime`. Required lanes block
 release handoff when missing or failed; optional lanes are shown for audit
 context without making the pipeline row a blocker. The supervisor panel also
 shows the top QA/runtime gate summaries from the dry-run decision engine.
+Backend lane reports include command evidence for `go test ./...`,
+`go vet ./...`, `go build ./...`, any configured replacement commands, and
+focused findings for intake, scoped ticket, handoff, pipeline command,
+persistence, and review-gate state-machine coverage. Critical backend findings
+block readiness even when the backend lane is surfaced through the QA/runtime
+summary.
 
 Provider-output failures are not product-code failures. They mean the review
 agent did not produce a valid `ReviewVerdict` object even after a strict JSON

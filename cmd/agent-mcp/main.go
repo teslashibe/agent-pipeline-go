@@ -85,6 +85,16 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("role"),
 	), handlePipelineCommand)
 
+	s.AddTool(mcp.NewTool("agent_backend_test_run",
+		mcp.WithDescription("Run the backend QA/runtime lane and optionally persist its report on a pipeline state."),
+		mcp.WithString("pipeline_id"),
+		mcp.WithString("repo_dir"),
+		mcp.WithString("commands"),
+		mcp.WithString("qa_required_lanes"),
+		mcp.WithString("qa_optional_lanes"),
+		mcp.WithString("actor"),
+	), handleBackendTestRun)
+
 	s.AddTool(mcp.NewTool("agent_release_start",
 		mcp.WithDescription("Start or resume release-agent tag and deployment handoff for a merged PR commit."),
 		mcp.WithString("workspace", mcp.Required()),
@@ -319,6 +329,36 @@ func handlePipelineCommand(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 		}
 	}
 	return jsonResult(result)
+}
+
+func handleBackendTestRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	repoDir := firstNonEmpty(req.GetString("repo_dir", ""), os.Getenv("AGENT_REPO_DIR"), ".")
+	report, err := pipeline.RunBackendTestLane(ctx, pipeline.BackendTestConfig{
+		RepoDir:  repoDir,
+		Commands: splitCSVArg(req.GetString("commands", "")),
+		Actor:    firstNonEmpty(req.GetString("actor", ""), "mcp"),
+		Now:      time.Now(),
+	})
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	pipelineID := req.GetString("pipeline_id", "")
+	if strings.TrimSpace(pipelineID) == "" {
+		return jsonResult(report)
+	}
+	policy := pipeline.QARuntimeGatePolicy{
+		RequiredLanes: splitCSVArg(req.GetString("qa_required_lanes", "")),
+		OptionalLanes: splitCSVArg(req.GetString("qa_optional_lanes", "")),
+	}
+	st, err := pipeline.NewDiskStore().AppendQARuntimeReport(pipelineID, report, policy, time.Now())
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return jsonResult(map[string]any{
+		"pipeline_id": pipelineID,
+		"report":      report,
+		"summary":     st.QARuntime.Summary,
+	})
 }
 
 func handleReleaseStart(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

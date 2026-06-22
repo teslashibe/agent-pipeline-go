@@ -112,6 +112,31 @@ func (d *DiskStore) ReadState(id string) (*PipelineState, bool) {
 	return &st, true
 }
 
+// AppendQARuntimeReport persists one QA/runtime report on a pipeline state and
+// refreshes the aggregate gate summary used by supervisor readiness checks.
+func (d *DiskStore) AppendQARuntimeReport(id string, report QARuntimeReport, policy QARuntimeGatePolicy, now time.Time) (*PipelineState, error) {
+	st, ok := d.ReadState(id)
+	if !ok {
+		return nil, fmt.Errorf("disk: pipeline %s not found", id)
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if st.QARuntime == nil {
+		st.QARuntime = &QARuntimeState{}
+	}
+	if len(policy.RequiredLanes) > 0 || len(policy.OptionalLanes) > 0 {
+		st.QARuntime.Policy = policy
+	}
+	st.QARuntime.Reports = append(st.QARuntime.Reports, report)
+	summary := EvaluateQARuntimeGate(st.QARuntime, QARuntimeGatePolicy{}, now)
+	st.QARuntime.Summary = &summary
+	if err := d.WriteState(st, 0); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
 // ListStates scans the state dir and returns all pipeline states.
 func (d *DiskStore) ListStates() []*PipelineState {
 	entries, err := os.ReadDir(d.dir)

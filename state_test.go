@@ -2,7 +2,9 @@ package pipeline
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
@@ -154,5 +156,45 @@ func TestPipelineStateLoadsLegacyJSONWithoutQARuntime(t *testing.T) {
 	}
 	if st.ID != "legacy" || st.QARuntime != nil {
 		t.Fatalf("legacy state = %#v", st)
+	}
+}
+
+func TestDiskStoreAppendQARuntimeReportPersistsBackendSummary(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	d := &DiskStore{dir: t.TempDir()}
+	if err := d.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteState(&PipelineState{ID: "p1", Repo: "o/r", Issue: 7, Status: PipelineStatusCompleted, Stage: "done"}, 0); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	report := QARuntimeReport{
+		ID: "backend-1", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportFailed, Summary: "backend command failed",
+		Findings: []QARuntimeFinding{{
+			Severity:          "critical",
+			Title:             "go test failed",
+			Component:         "backend_commands",
+			Evidence:          "FAIL",
+			RecommendedAction: "fix tests",
+			Blocking:          true,
+		}},
+		CommandsRun: []QARuntimeCommand{{Command: "go test ./...", Status: QARuntimeReportFailed, ExitCode: 1}},
+		CompletedAt: now,
+	}
+	st, err := d.AppendQARuntimeReport("p1", report, QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneBackendTest}}, now)
+	if err != nil {
+		t.Fatalf("AppendQARuntimeReport: %v", err)
+	}
+	if st.QARuntime == nil || st.QARuntime.Summary == nil || st.QARuntime.Summary.Eligible {
+		t.Fatalf("QA/runtime state = %#v", st.QARuntime)
+	}
+	roundTrip, ok := d.ReadState("p1")
+	if !ok || roundTrip.QARuntime == nil || len(roundTrip.QARuntime.Reports) != 1 || roundTrip.QARuntime.Reports[0].Findings[0].RecommendedAction != "fix tests" {
+		t.Fatalf("round trip = %#v ok=%v", roundTrip, ok)
+	}
+	if !strings.Contains(strings.Join(roundTrip.QARuntime.Summary.BlockingReasons, "; "), "backend command failed") {
+		t.Fatalf("blocking reasons = %#v", roundTrip.QARuntime.Summary.BlockingReasons)
 	}
 }

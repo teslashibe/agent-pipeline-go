@@ -69,10 +69,14 @@ type QARuntimeReport struct {
 }
 
 type QARuntimeFinding struct {
-	Severity string `json:"severity,omitempty"`
-	Title    string `json:"title"`
-	Detail   string `json:"detail,omitempty"`
-	Blocking bool   `json:"blocking,omitempty"`
+	Severity          string `json:"severity,omitempty"`
+	Title             string `json:"title"`
+	Detail            string `json:"detail,omitempty"`
+	Component         string `json:"component,omitempty"`
+	File              string `json:"file,omitempty"`
+	Evidence          string `json:"evidence,omitempty"`
+	RecommendedAction string `json:"recommended_action,omitempty"`
+	Blocking          bool   `json:"blocking,omitempty"`
 }
 
 type QARuntimeEvidence struct {
@@ -175,6 +179,18 @@ func EvaluateQARuntimeGate(state *QARuntimeState, policy QARuntimeGatePolicy, no
 	for _, lane := range optional {
 		item := summarizeQARuntimeLane(lane, QARuntimeRequirementOptional, byLane[lane], countReportsForLane(state.Reports, lane))
 		summary.Optional = append(summary.Optional, item)
+	}
+	for _, report := range byLane {
+		if report == nil || normalizeQARuntimeLane(report.Lane) != QARuntimeLaneBackendTest {
+			continue
+		}
+		for _, finding := range report.Findings {
+			if criticalQARuntimeFinding(finding) {
+				reason := firstNonEmptyIntake(finding.Title, report.Summary, "critical backend finding")
+				summary.Eligible = false
+				summary.BlockingReasons = append(summary.BlockingReasons, reason)
+			}
+		}
 	}
 	if len(summary.BlockingReasons) > 0 {
 		summary.Status = QARuntimeGateBlocked
@@ -319,6 +335,13 @@ func hasBlockingFinding(findings []QARuntimeFinding) bool {
 		}
 	}
 	return false
+}
+
+func criticalQARuntimeFinding(finding QARuntimeFinding) bool {
+	if !finding.Blocking {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(finding.Severity), "critical")
 }
 
 func hasPendingQARuntime(items []QARuntimeLaneSummary) bool {
