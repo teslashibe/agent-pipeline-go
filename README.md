@@ -201,6 +201,9 @@ Slack server configuration:
 The presentation config is display-only; authorization always uses mapped Slack
 user IDs, GitHub logins, and neutral role identifiers persisted in state.
 
+Before installing the live Slack app or deploying to Kubernetes, complete the
+[`docs/deploy-readiness.md`](./docs/deploy-readiness.md) checklist.
+
 ## Prerequisites (at runtime)
 
 - `git` and `gh` (authenticated) on PATH.

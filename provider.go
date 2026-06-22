@@ -124,6 +124,8 @@ func runProviderStage(ctx context.Context, cfg PipelineConfig, stage, workDir, p
 	return runAgentStageOnce(ctx, cfg, agent, stage, workDir, prompt, opts...)
 }
 
+var runProviderStageFunc = runProviderStage
+
 func runReviewStage(ctx context.Context, cfg PipelineConfig, agent codegen.Agent, prompt, workDir string, opts ...codegen.RunOption) (*StageResult, error) {
 	first, err := runAgentStageOnce(ctx, cfg, agent, "review", workDir, prompt, opts...)
 	if err != nil {
