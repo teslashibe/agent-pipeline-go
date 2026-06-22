@@ -131,7 +131,7 @@ func TestRunRuntimeMonitorLaneFluxFallsBackToCRDs(t *testing.T) {
 	exec := newRuntimeHealthyExecutor("prod", "agent-system", "app=agent-pipeline")
 	exec.add("flux check", 127, "flux: command not found", errors.New("not found"))
 	exec.add("flux get all --namespace agent-system", 127, "flux: command not found", errors.New("not found"))
-	exec.add("kubectl --context prod get kustomizations.toolkit.fluxcd.io,helmreleases.helm.toolkit.fluxcd.io -A -o json", 0, runtimeNamedListJSON("agent-pipeline"), nil)
+	exec.add("kubectl --context prod get kustomizations.toolkit.fluxcd.io,helmreleases.helm.toolkit.fluxcd.io -A -o json", 0, runtimeFluxCRDJSON("Kustomization", "agent-system", "agent-pipeline", "True", "ReconciliationSucceeded", "Applied revision main@sha1:abc"), nil)
 
 	report, err := RunRuntimeMonitorLane(context.Background(), RuntimeMonitorConfig{
 		KubeContext: "prod", Namespace: "agent-system", AppSelectors: []string{"app=agent-pipeline"}, IncludeFlux: true, Executor: exec,
@@ -141,6 +141,28 @@ func TestRunRuntimeMonitorLaneFluxFallsBackToCRDs(t *testing.T) {
 	}
 	if report.Status != QARuntimeReportPassed || !runtimeReportHasEvidence(report, "flux") {
 		t.Fatalf("report = %#v", report)
+	}
+}
+
+func TestRunRuntimeMonitorLaneFluxCRDNotReadyCreatesFinding(t *testing.T) {
+	t.Parallel()
+
+	exec := newRuntimeHealthyExecutor("prod", "agent-system", "app=agent-pipeline")
+	exec.add("flux check", 127, "flux: command not found", errors.New("not found"))
+	exec.add("flux get all --namespace agent-system", 127, "flux: command not found", errors.New("not found"))
+	exec.add("kubectl --context prod get kustomizations.toolkit.fluxcd.io,helmreleases.helm.toolkit.fluxcd.io -A -o json", 0, runtimeFluxCRDJSON("Kustomization", "agent-system", "agent-pipeline", "False", "HealthCheckFailed", "deployment/agent is not ready"), nil)
+
+	report, err := RunRuntimeMonitorLane(context.Background(), RuntimeMonitorConfig{
+		KubeContext: "prod", Namespace: "agent-system", AppSelectors: []string{"app=agent-pipeline"}, IncludeFlux: true, Executor: exec,
+	})
+	if err != nil {
+		t.Fatalf("RunRuntimeMonitorLane: %v", err)
+	}
+	if report.Status != QARuntimeReportWarning {
+		t.Fatalf("status = %q findings=%#v", report.Status, report.Findings)
+	}
+	if !runtimeReportHasFinding(report, "Flux resource is not ready", "kustomization/agent-system/agent-pipeline") {
+		t.Fatalf("findings = %#v", report.Findings)
 	}
 }
 
@@ -216,6 +238,15 @@ func runtimeReportHasEvidence(report QARuntimeReport, kind string) bool {
 	return false
 }
 
+func runtimeReportHasFinding(report QARuntimeReport, title, resource string) bool {
+	for _, item := range report.Findings {
+		if item.Title == title && item.Resource == resource && item.Command != "" && item.Evidence != "" && item.RecommendedAction != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func runtimeNamedListJSON(name string) string {
 	if name == "" {
 		return `{"items":[]}`
@@ -237,6 +268,10 @@ func runtimePVCJSON(name, phase string) string {
 
 func runtimeEventJSON(reason, message string) string {
 	return `{"items":[{"metadata":{"name":"evt"},"type":"Warning","reason":"` + reason + `","message":"` + message + `","involvedObject":{"kind":"Pod","name":"worker"}}]}`
+}
+
+func runtimeFluxCRDJSON(kind, namespace, name, status, reason, message string) string {
+	return `{"items":[{"apiVersion":"kustomize.toolkit.fluxcd.io/v1","kind":"` + kind + `","metadata":{"namespace":"` + namespace + `","name":"` + name + `"},"status":{"conditions":[{"type":"Ready","status":"` + status + `","reason":"` + reason + `","message":"` + message + `"}]}}]}`
 }
 
 func boolString(value bool) string {

@@ -381,7 +381,7 @@ func collectRuntimeFlux(ctx context.Context, cfg RuntimeMonitorConfig, report *Q
 		return
 	}
 	report.Steps = append(report.Steps, QARuntimeStep{Name: "flux.crds", Status: QARuntimeReportPassed, Summary: "Flux CRDs queried through kubectl"})
-	parseRuntimeGenericJSON("flux", result.Output, report)
+	parseRuntimeFluxCRDs(result.Output, report)
 }
 
 func runRuntimeMonitorCommand(ctx context.Context, executor RuntimeMonitorCommandExecutor, command RuntimeMonitorCommand, report *QARuntimeReport) (RuntimeMonitorCommandResult, error) {
@@ -594,6 +594,36 @@ func parseRuntimeGenericJSON(resource, output string, report *QARuntimeReport) {
 	report.Evidence = append(report.Evidence, QARuntimeEvidence{Kind: resource, Summary: fmt.Sprintf("%d %s resource(s): %s", len(names), resource, strings.Join(names, ",")), Ref: summarizeRuntimeMonitorOutput(output)})
 }
 
+func parseRuntimeFluxCRDs(output string, report *QARuntimeReport) {
+	list := runtimeKubernetesList{}
+	if err := json.Unmarshal([]byte(output), &list); err != nil {
+		addRuntimeFinding(report, "warning", "Flux CRD output could not be parsed", err.Error(), "flux", "kubectl get Flux CRDs -o json", summarizeRuntimeMonitorOutput(output), "use kubectl JSON output for Flux runtime monitor parsing", false)
+		return
+	}
+	ready, notReady := 0, 0
+	for _, item := range list.Items {
+		resource := runtimeFluxResource(item)
+		condition, ok := runtimeFluxReadyCondition(item)
+		if !ok {
+			addRuntimeFinding(report, "warning", "Flux resource has no Ready condition", "Ready condition missing", resource, "kubectl get Flux CRDs -o json", runtimeFluxEvidence(item, condition), "inspect Flux resource status and reconciliation events", false)
+			notReady++
+			continue
+		}
+		if strings.EqualFold(condition.Status, "True") {
+			ready++
+			continue
+		}
+		notReady++
+		addRuntimeFinding(report, "warning", "Flux resource is not ready", runtimeFluxConditionDetail(condition), resource, "kubectl get Flux CRDs -o json", runtimeFluxEvidence(item, condition), "inspect Flux reconciliation status, source readiness, and controller logs", false)
+	}
+	names := runtimeMonitorNames(list.Items)
+	report.Evidence = append(report.Evidence, QARuntimeEvidence{
+		Kind:    "flux",
+		Summary: fmt.Sprintf("%d Flux resource(s) ready, %d not ready: %s", ready, notReady, strings.Join(names, ",")),
+		Ref:     summarizeRuntimeMonitorOutput(output),
+	})
+}
+
 type runtimeKubernetesList struct {
 	Items []runtimeKubernetesItem `json:"items"`
 }
@@ -623,6 +653,7 @@ type runtimeKubernetesItem struct {
 				} `json:"waiting"`
 			} `json:"state"`
 		} `json:"containerStatuses"`
+		Conditions []runtimeKubernetesCondition `json:"conditions"`
 	} `json:"status"`
 	Type           string `json:"type"`
 	Reason         string `json:"reason"`
@@ -631,6 +662,15 @@ type runtimeKubernetesItem struct {
 		Kind string `json:"kind"`
 		Name string `json:"name"`
 	} `json:"involvedObject"`
+	Kind       string `json:"kind"`
+	APIVersion string `json:"apiVersion"`
+}
+
+type runtimeKubernetesCondition struct {
+	Type    string `json:"type"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
 }
 
 func addRuntimeAccessFinding(report *QARuntimeReport, title, detail, resource, command string, optional bool) {
@@ -742,6 +782,50 @@ func runtimeEventResource(item runtimeKubernetesItem) string {
 		return strings.ToLower(item.InvolvedObject.Kind) + "/" + item.InvolvedObject.Name
 	}
 	return "event/" + item.Metadata.Name
+}
+
+func runtimeFluxReadyCondition(item runtimeKubernetesItem) (runtimeKubernetesCondition, bool) {
+	for _, condition := range item.Status.Conditions {
+		if strings.EqualFold(condition.Type, "Ready") {
+			return condition, true
+		}
+	}
+	return runtimeKubernetesCondition{}, false
+}
+
+func runtimeFluxResource(item runtimeKubernetesItem) string {
+	kind := strings.TrimSpace(item.Kind)
+	if kind == "" {
+		kind = strings.TrimSpace(item.APIVersion)
+	}
+	if kind == "" {
+		kind = "flux"
+	}
+	name := strings.TrimSpace(item.Metadata.Name)
+	if item.Metadata.Namespace != "" {
+		name = item.Metadata.Namespace + "/" + name
+	}
+	if name == "" {
+		return strings.ToLower(kind)
+	}
+	return strings.ToLower(kind) + "/" + name
+}
+
+func runtimeFluxConditionDetail(condition runtimeKubernetesCondition) string {
+	parts := []string{
+		"status=" + strings.TrimSpace(condition.Status),
+	}
+	if strings.TrimSpace(condition.Reason) != "" {
+		parts = append(parts, "reason="+strings.TrimSpace(condition.Reason))
+	}
+	if strings.TrimSpace(condition.Message) != "" {
+		parts = append(parts, strings.TrimSpace(condition.Message))
+	}
+	return strings.Join(parts, " ")
+}
+
+func runtimeFluxEvidence(item runtimeKubernetesItem, condition runtimeKubernetesCondition) string {
+	return strings.TrimSpace(fmt.Sprintf("kind=%s namespace=%s name=%s %s", item.Kind, item.Metadata.Namespace, item.Metadata.Name, runtimeFluxConditionDetail(condition)))
 }
 
 func firstPositive(values ...int) int {
