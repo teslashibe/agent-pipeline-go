@@ -7,7 +7,21 @@ export AGENT_WORKTREE_PARENT="${AGENT_WORKTREE_PARENT:-/tmp/agent-pipeline/workt
 export AGENT_WORKSPACE_REGISTRY="${AGENT_WORKSPACE_REGISTRY:-/app/agent-workspaces.yaml}"
 export AGENT_DASHBOARD_SKIP_GITHUB=true
 export AGENT_SLACK_SIGNING_SECRET="${AGENT_SLACK_SIGNING_SECRET:-smoke-signing-secret}"
-export AGENT_SLACK_IDENTITY_MAPPINGS="${AGENT_SLACK_IDENTITY_MAPPINGS:-[{\"slack_user_id\":\"USMOKE\",\"github_login\":\"smoke\",\"roles\":[\"maintainer\",\"pipeline_runner\",\"product_owner\"]}]}"
+
+if [ -z "${AGENT_SLACK_IDENTITY_MAPPINGS:-}" ] && [ -z "${AGENT_SLACK_IDENTITY_FILE:-}" ]; then
+	identity_file="/tmp/agent-pipeline/slack-identity.json"
+	mkdir -p "$(dirname "$identity_file")"
+	cat >"$identity_file" <<'JSON'
+[
+  {
+    "slack_user_id": "USMOKE",
+    "github_login": "smoke",
+    "roles": ["maintainer", "pipeline_runner", "product_owner"]
+  }
+]
+JSON
+	export AGENT_SLACK_IDENTITY_FILE="$identity_file"
+fi
 
 mkdir -p "$AGENT_STATE_DIR" "$AGENT_INTAKE_STATE_DIR" "$AGENT_WORKTREE_PARENT"
 
