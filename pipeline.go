@@ -1652,6 +1652,7 @@ func extractReviewVerdict(raw string, structured json.RawMessage) (*ReviewVerdic
 		{name: "fenced_json", candidates: fencedReviewVerdictCandidates(s)},
 		{name: "prose_wrapped_json_object", candidates: proseReviewVerdictCandidates(s)},
 		{name: "transcript_final_json_object", candidates: transcriptFinalReviewVerdictCandidates(s)},
+		{name: "json_string_unwrap", candidates: jsonStringReviewVerdictCandidates(s)},
 		{name: "bounded_repair", candidates: repairReviewVerdictCandidates(s)},
 	}
 
@@ -1757,6 +1758,34 @@ func transcriptFinalReviewVerdictCandidates(s string) []reviewVerdictCandidate {
 		source: fmt.Sprintf("final_json_object[%d]", len(objects)-1),
 		raw:    objects[len(objects)-1],
 	}}
+}
+
+func jsonStringReviewVerdictCandidates(s string) []reviewVerdictCandidate {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, `"`) {
+		return nil
+	}
+	var decoded string
+	if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
+		return nil
+	}
+	decoded = strings.TrimSpace(decoded)
+	if decoded == "" {
+		return nil
+	}
+	out := []reviewVerdictCandidate{{
+		source: "decoded_json_string",
+		raw:    decoded,
+		repair: true,
+	}}
+	for i, object := range extractJSONObjects(decoded) {
+		out = append(out, reviewVerdictCandidate{
+			source: fmt.Sprintf("decoded_json_string_object[%d]", i),
+			raw:    object,
+			repair: true,
+		})
+	}
+	return out
 }
 
 func repairReviewVerdictCandidates(s string) []reviewVerdictCandidate {

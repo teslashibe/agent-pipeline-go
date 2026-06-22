@@ -161,6 +161,22 @@ func TestExtractReviewVerdictRepairsKnownWrappers(t *testing.T) {
 	}
 }
 
+func TestExtractReviewVerdictRepairsJSONStringWrapper(t *testing.T) {
+	t.Parallel()
+
+	raw := fmt.Sprintf("%q", "codex\nHere is the verdict:\n"+validReviewVerdictJSON("ok", true))
+	v, recovery, err := extractReviewVerdict(raw, nil)
+	if err != nil {
+		t.Fatalf("extract JSON string wrapped verdict: %v", err)
+	}
+	if !v.AllMet || v.Summary != "ok" {
+		t.Fatalf("verdict = %#v", v)
+	}
+	if recovery.Strategy != "json_string_unwrap" || !recovery.RepairUsed || recovery.SelectedSource != "decoded_json_string_object[0]" {
+		t.Fatalf("recovery = %#v", recovery)
+	}
+}
+
 func TestExtractReviewVerdictRejectsConflictingCandidates(t *testing.T) {
 	t.Parallel()
 
