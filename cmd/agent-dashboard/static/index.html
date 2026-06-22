@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Pipeline Dashboard</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">localhost read-only</p>
+      <h1>Agent Pipeline Dashboard</h1>
+    </div>
+    <div class="meta">
+      <span id="repo">Repo: -</span>
+      <span id="updated">Updated: -</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="summary" aria-label="Pipeline summary">
+      <div class="metric"><span class="metric-value" id="running-count">0</span><span class="metric-label">Running</span></div>
+      <div class="metric"><span class="metric-value" id="pipeline-count">0</span><span class="metric-label">Pipelines</span></div>
+      <div class="metric"><span class="metric-value" id="queue-count">0</span><span class="metric-label">Queued issues</span></div>
+      <div class="metric"><span class="metric-value" id="pr-count">0</span><span class="metric-label">Recent PRs</span></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Pipelines</h2>
+        <span class="subtle" id="state-dir"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>Stage</th>
+              <th>Issue</th>
+              <th>Branch</th>
+              <th>PR</th>
+              <th>Worker</th>
+              <th>Updated</th>
+              <th>Error</th>
+            </tr>
+          </thead>
+          <tbody id="pipelines"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="grid">
+      <div class="panel">
+        <div class="panel-head"><h2>Queued Issues</h2><span class="subtle" id="queue-labels"></span></div>
+        <div id="queued-issues" class="list"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h2>Recent PRs</h2></div>
+        <div id="recent-prs" class="list"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>Known Blockers</h2></div>
+      <div id="blockers" class="list"></div>
+    </section>
+
+    <section class="panel errors" id="github-errors" hidden>
+      <div class="panel-head"><h2>GitHub Read Errors</h2></div>
+      <div id="github-error-list" class="list"></div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

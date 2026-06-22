@@ -37,6 +37,12 @@ type Issue struct {
 	Author  string   `json:"author"`
 }
 
+// IssueListOptions controls read-only GitHub issue list queries.
+type IssueListOptions struct {
+	Labels []string
+	Limit  int
+}
+
 // FetchIssue retrieves an issue via `gh issue view --json`.
 func (g *GHClient) FetchIssue(ctx context.Context, repo string, number int) (*Issue, error) {
 	if repo == "" {
@@ -79,12 +85,52 @@ func (g *GHClient) FetchIssue(ctx context.Context, repo string, number int) (*Is
 	}, nil
 }
 
+// ListQueuedIssues lists open GitHub issues matching any configured queue
+// labels. It is read-only and uses `gh issue list --json`.
+func (g *GHClient) ListQueuedIssues(ctx context.Context, repo string, opts IssueListOptions) ([]DashboardIssue, error) {
+	if repo == "" {
+		return nil, errors.New("gh: repo is required")
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	labels := strings.Join(nonEmptyStrings(opts.Labels), ",")
+	args := []string{"issue", "list", "-R", repo, "--state", "open", "--limit", fmt.Sprintf("%d", limit),
+		"--json", "number,title,url,state,labels,author,updatedAt"}
+	if labels != "" {
+		args = append(args, "--label", labels)
+	}
+	out, err := g.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	return parseDashboardIssues(out)
+}
+
 // PullRequest is the subset of a created PR.
 type PullRequest struct {
 	Number  int    `json:"number"`
 	URL     string `json:"url"`
 	State   string `json:"state"`
 	IsDraft bool   `json:"isDraft"`
+}
+
+// ListRecentPRs lists recent pull requests for dashboard display. It is
+// read-only and uses `gh pr list --json`.
+func (g *GHClient) ListRecentPRs(ctx context.Context, repo string, limit int) ([]DashboardPR, error) {
+	if repo == "" {
+		return nil, errors.New("gh: repo is required")
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	out, err := g.run(ctx, "pr", "list", "-R", repo, "--state", "all", "--limit", fmt.Sprintf("%d", limit),
+		"--json", "number,title,url,state,isDraft,mergedAt,updatedAt,author,headRefName,baseRefName")
+	if err != nil {
+		return nil, err
+	}
+	return parseDashboardPRs(out)
 }
 
 // CreatePRRequest is the input to OpenPR.
@@ -207,4 +253,98 @@ func (g *GHClient) run(ctx context.Context, args ...string) (string, error) {
 			strings.Join(args, " "), err, truncate(errOut, 300))
 	}
 	return stdout.String(), nil
+}
+
+func parseDashboardIssues(out string) ([]DashboardIssue, error) {
+	var raw []struct {
+		Number    int       `json:"number"`
+		Title     string    `json:"title"`
+		URL       string    `json:"url"`
+		State     string    `json:"state"`
+		UpdatedAt time.Time `json:"updatedAt"`
+		Labels    []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+		Author struct {
+			Login string `json:"login"`
+		} `json:"author"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return nil, fmt.Errorf("gh: parse issues: %w", err)
+	}
+	issues := make([]DashboardIssue, 0, len(raw))
+	for _, r := range raw {
+		labels := make([]string, 0, len(r.Labels))
+		for _, label := range r.Labels {
+			labels = append(labels, label.Name)
+		}
+		status := "queued"
+		if hasAnyLabel(labels, []string{"agent:intake-blocked", "agent:blocked", "blocked"}) {
+			status = "blocked"
+		}
+		issues = append(issues, DashboardIssue{
+			Number:    r.Number,
+			Title:     r.Title,
+			URL:       r.URL,
+			State:     r.State,
+			Status:    status,
+			Labels:    labels,
+			Author:    r.Author.Login,
+			UpdatedAt: r.UpdatedAt,
+		})
+	}
+	return issues, nil
+}
+
+func parseDashboardPRs(out string) ([]DashboardPR, error) {
+	var raw []struct {
+		Number      int        `json:"number"`
+		Title       string     `json:"title"`
+		URL         string     `json:"url"`
+		State       string     `json:"state"`
+		IsDraft     bool       `json:"isDraft"`
+		MergedAt    *time.Time `json:"mergedAt"`
+		UpdatedAt   time.Time  `json:"updatedAt"`
+		HeadRefName string     `json:"headRefName"`
+		BaseRefName string     `json:"baseRefName"`
+		Author      struct {
+			Login string `json:"login"`
+		} `json:"author"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return nil, fmt.Errorf("gh: parse prs: %w", err)
+	}
+	prs := make([]DashboardPR, 0, len(raw))
+	for _, r := range raw {
+		status := strings.ToLower(r.State)
+		if r.MergedAt != nil || strings.EqualFold(r.State, "merged") {
+			status = "merged"
+		} else if r.IsDraft {
+			status = "draft"
+		}
+		prs = append(prs, DashboardPR{
+			Number:    r.Number,
+			Title:     r.Title,
+			URL:       r.URL,
+			State:     r.State,
+			Status:    status,
+			IsDraft:   r.IsDraft,
+			MergedAt:  r.MergedAt,
+			UpdatedAt: r.UpdatedAt,
+			Author:    r.Author.Login,
+			HeadRef:   r.HeadRefName,
+			BaseRef:   r.BaseRefName,
+		})
+	}
+	return prs, nil
+}
+
+func nonEmptyStrings(values []string) []string {
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			out = append(out, strings.TrimSpace(v))
+		}
+	}
+	return out
 }

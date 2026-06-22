@@ -8,6 +8,13 @@ import (
 	"syscall"
 )
 
+// WorkerAlive reports whether a worker PID appears to be alive on this host.
+// It is a read-only probe used by status surfaces; PID reuse means it should be
+// treated as best-effort health, not proof that the process owns a pipeline.
+func WorkerAlive(pid int) bool {
+	return processAlive(pid)
+}
+
 // processAlive reports whether a process with the given PID exists. It does
 // not distinguish "alive" from "zombie"; both return true. Permission errors
 // are treated as alive (safer for cancel decisions).

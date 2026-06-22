@@ -40,9 +40,19 @@ func NewDiskStore() *DiskStore {
 	return &DiskStore{dir: StateDir()}
 }
 
+// Dir returns the directory this store reads and writes.
+func (d *DiskStore) Dir() string {
+	return d.dir
+}
+
 // EnsureDir creates the state directory if it does not exist.
 func (d *DiskStore) EnsureDir() error {
 	return os.MkdirAll(d.dir, 0o755)
+}
+
+// StateFilePath returns the absolute path to the state file for one pipeline.
+func (d *DiskStore) StateFilePath(id string) string {
+	return d.statePath(id)
 }
 
 // statePath returns the absolute path to the state file for one pipeline.

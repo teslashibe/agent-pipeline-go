@@ -19,8 +19,8 @@ codegen-go   →   ClaudeCode | Codex | Gemini | OpenCode presets
 
 ## Status
 
-This repo now contains the generic pipeline library plus the `agent-mcp` and
-`agent-mcp-worker` binaries. The original build specs remain in
+This repo now contains the generic pipeline library plus the `agent-mcp`,
+`agent-mcp-worker`, and read-only `agent-dashboard` binaries. The original build specs remain in
 [`docs/specs/`](./docs/specs) for traceability to the tracking epic.
 
 ## Providers
@@ -49,6 +49,46 @@ This repo now contains the generic pipeline library plus the `agent-mcp` and
 | `agent_auth_logout` | Run provider logout where supported. |
 
 Provider defaults come from `AGENT_DEFAULT_PROVIDER` and fall back to `claude`.
+
+## Local dashboard
+
+`cmd/agent-dashboard` serves a read-only localhost dashboard over HTTP. It reads
+pipeline JSON state from `AGENT_STATE_DIR`, probes worker PIDs, and optionally
+uses `gh` to list queued issues and recent PRs. It does not start, cancel,
+resume, merge, comment on, or otherwise mutate pipeline jobs.
+
+Run it locally:
+
+```bash
+go run ./cmd/agent-dashboard \
+  -repo teslashibe/agent-pipeline-go \
+  -addr 127.0.0.1:8787
+```
+
+Then open `http://127.0.0.1:8787`. The page auto-refreshes from
+`GET /api/dashboard`; `GET /healthz` returns a plain health check.
+
+For CI or dry-run checks without GitHub auth:
+
+```bash
+go run ./cmd/agent-dashboard -smoke -skip-github
+```
+
+Dashboard configuration:
+
+| Variable | Purpose |
+|---|---|
+| `AGENT_DASHBOARD_ADDR` | Local listen address. Defaults to `127.0.0.1:8787`; non-local addresses are rejected. |
+| `AGENT_DASHBOARD_REPO` | GitHub repo to read for queued issues and recent PRs. Falls back to `AGENT_DEFAULT_REPO`. |
+| `AGENT_DASHBOARD_QUEUE_LABELS` | Comma-separated issue labels for the queue. Defaults to `agent:ready-for-dev,agent:intake-ready,agent:scoped-ticket`. |
+| `AGENT_DASHBOARD_ISSUE_LIMIT` | Maximum queued issues to read. |
+| `AGENT_DASHBOARD_PR_LIMIT` | Maximum recent PRs to read. |
+| `AGENT_DASHBOARD_SKIP_GITHUB` | Set `true` to avoid all GitHub reads. |
+
+Deployment later should keep the dashboard behind authenticated internal access,
+mount the same persisted state directory as the MCP/worker runtime, use
+read-only GitHub credentials, and continue to expose read-only endpoints only.
+See [`docs/dashboard.md`](./docs/dashboard.md) for details.
 
 ## Workspace Registry
 
@@ -90,6 +130,7 @@ be reused by intake or handoff code before starting a pipeline.
 | `AGENT_STATE_DIR` | State directory; default `~/.agent-pipeline/pipelines`. |
 | `AGENT_WORKER_BIN` | Override path to `agent-mcp-worker`. |
 | `AGENT_AUTO_COMMIT_PROVIDER_CHANGES` | Set `true` to let the orchestrator stage, commit, and push provider worktree changes after successful code/fix stages. Default is conservative: disabled. |
+| `AGENT_DASHBOARD_*` | Optional read-only dashboard settings; see Local dashboard above. |
 
 ## License
 
