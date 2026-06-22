@@ -1,0 +1,11 @@
+.git
+.github
+.agent-pipeline
+.codex
+.agents
+tmp/
+bin/
+*.out
+*.test
+*.log
+.DS_Store

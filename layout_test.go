@@ -13,6 +13,7 @@ func TestCommandSourcesPresent(t *testing.T) {
 		"cmd/agent-mcp/main.go",
 		"cmd/agent-mcp/detached_darwin.go",
 		"cmd/agent-mcp-worker/main.go",
+		"cmd/agent-slack-server/main.go",
 		"cmd/agent-dashboard/main.go",
 		"cmd/agent-dashboard/static/index.html",
 		"cmd/agent-dashboard/static/styles.css",

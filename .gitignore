@@ -3,6 +3,7 @@
 *.exe
 /agent-mcp
 /agent-mcp-worker
+/agent-slack-server
 
 # Test / build artifacts
 *.out
