@@ -97,9 +97,11 @@ without starting workers or mutating GitHub.
 Review provider output failures are reported separately from product-code
 failures: if the review agent cannot produce a valid `ReviewVerdict` after the
 bounded JSON retry, the run enters `manual_review` with bounded raw attempts
-preserved in state. A maintainer or supervisor can record `recover` after an
-out-of-band review without rewriting the failed model output or claiming the
-model review passed.
+preserved in state. Review-output diagnostics also record the extraction
+strategy, candidate count, selected source, repair use, and rejection reason so
+operators can audit recovered or rejected verdicts. A maintainer or supervisor
+can record `recover` after an out-of-band review without rewriting the failed
+model output or claiming the model review passed.
 
 Deployment later should keep the dashboard behind authenticated internal access,
 mount the same persisted state directory as the MCP/worker runtime, use

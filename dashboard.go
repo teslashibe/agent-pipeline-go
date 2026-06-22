@@ -523,9 +523,27 @@ func summarizeReviewOutputDiagnostics(d *ReviewOutputDiagnostics, max int) strin
 	if d == nil {
 		return ""
 	}
-	parts := []string{"provider-output failure"}
+	label := "review verdict recovery"
+	if d.FailureKind == PipelineFailureProviderOutput || d.Status == PipelineStatusManualReview {
+		label = "provider-output failure"
+	}
+	parts := []string{label}
 	if d.LastError != "" {
 		parts = append(parts, d.LastError)
+	}
+	if d.Recovery != nil {
+		if d.Recovery.Strategy != "" {
+			parts = append(parts, "strategy "+d.Recovery.Strategy)
+		}
+		if d.Recovery.SelectedSource != "" {
+			parts = append(parts, "source "+d.Recovery.SelectedSource)
+		}
+		if d.Recovery.RepairUsed {
+			parts = append(parts, "repair used")
+		}
+		if d.Recovery.RejectedReason != "" {
+			parts = append(parts, d.Recovery.RejectedReason)
+		}
 	}
 	if len(d.Attempts) > 0 {
 		parts = append(parts, fmt.Sprintf("%d review output attempt(s) preserved", len(d.Attempts)))

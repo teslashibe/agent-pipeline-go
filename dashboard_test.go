@@ -388,6 +388,7 @@ func TestDashboardCollectorClassifiesManualReviewProviderOutput(t *testing.T) {
 			CombinedTruncated: true,
 			Attempts:          []ReviewOutputAttempt{{Name: "initial"}, {Name: "strict_retry"}},
 			RecoveryHint:      "Manual review required",
+			Recovery:          &ReviewRecovery{Strategy: "bounded_repair", CandidateCount: 1, RejectedReason: "missing required field summary"},
 		},
 	}
 	if err := store.WriteState(state, 0); err != nil {
@@ -402,6 +403,9 @@ func TestDashboardCollectorClassifiesManualReviewProviderOutput(t *testing.T) {
 	}
 	if snap.Pipelines[0].FailureKind != PipelineFailureProviderOutput || !strings.Contains(snap.Pipelines[0].ReviewOutputSummary, "provider-output") {
 		t.Fatalf("pipeline = %#v", snap.Pipelines[0])
+	}
+	if !strings.Contains(snap.Pipelines[0].ReviewOutputSummary, "bounded_repair") || !strings.Contains(snap.Pipelines[0].ReviewOutputSummary, "missing required field summary") {
+		t.Fatalf("review output summary = %q", snap.Pipelines[0].ReviewOutputSummary)
 	}
 	if len(snap.Blockers) != 1 || !strings.Contains(snap.Blockers[0].Summary, "provider-output") {
 		t.Fatalf("blockers = %#v", snap.Blockers)

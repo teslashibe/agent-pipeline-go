@@ -75,8 +75,10 @@ not counted as blockers.
 Provider-output failures are not product-code failures. They mean the review
 agent did not produce a valid `ReviewVerdict` object even after a strict JSON
 retry. The state file preserves bounded raw output for the first response and
-retry response, plus parse errors, so an operator can inspect what happened and
-decide whether to retry, request another provider, or record manual recovery.
+retry response, plus parse errors and extraction diagnostics such as strategy,
+candidate count, selected source, repair use, and rejection reason. This lets an
+operator inspect what happened and decide whether to retry, request another
+provider, or record manual recovery.
 
 ## Configuration
 

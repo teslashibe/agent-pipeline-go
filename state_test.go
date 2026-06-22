@@ -48,6 +48,7 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 			CombinedTruncated: true,
 			LastError:         "not json",
 			Attempts:          []ReviewOutputAttempt{{Name: "initial", Raw: "not json", Error: "expected JSON object"}},
+			Recovery:          &ReviewRecovery{Strategy: "prose_wrapped_json_object", CandidateCount: 2, SelectedSource: "json_object[1]", RejectedReason: "multiple conflicting valid ReviewVerdict candidates"},
 		},
 		Recovery: &PipelineRecovery{Status: PipelineStatusRecovered, Actor: "octo", Source: "manual"},
 		Handoff: &HandoffDiagnostics{
@@ -90,6 +91,9 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 	}
 	if roundTrip.FailureKind != PipelineFailureProviderOutput || roundTrip.ReviewOutput == nil || roundTrip.ReviewOutput.LastError != "not json" || len(roundTrip.ReviewOutput.Attempts) != 1 {
 		t.Fatalf("review output diagnostics round trip = %#v", roundTrip.ReviewOutput)
+	}
+	if roundTrip.ReviewOutput.Recovery == nil || roundTrip.ReviewOutput.Recovery.Strategy != "prose_wrapped_json_object" || roundTrip.ReviewOutput.Recovery.CandidateCount != 2 {
+		t.Fatalf("review recovery diagnostics round trip = %#v", roundTrip.ReviewOutput.Recovery)
 	}
 	if roundTrip.Recovery == nil || roundTrip.Recovery.Status != PipelineStatusRecovered || roundTrip.Recovery.Actor != "octo" {
 		t.Fatalf("recovery round trip = %#v", roundTrip.Recovery)
