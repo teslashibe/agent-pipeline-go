@@ -184,6 +184,9 @@ func (s ScopedTicketService) FinalizeTicket(ctx context.Context, state *IntakeSt
 		return ScopedTicketResult{}, errors.New("scoped ticket: GitHub client is required")
 	}
 	draft = s.fillDraftDefaults(state, workspace, draft)
+	if err := validateScopedTicketGraph(state, workspace, draft, TicketRef{}); err != nil {
+		return ScopedTicketResult{}, err
+	}
 	body, err := BuildScopedTicketMarkdown(draft)
 	if err != nil {
 		return ScopedTicketResult{}, err
@@ -224,6 +227,9 @@ func (s ScopedTicketService) FinalizeTicket(ctx context.Context, state *IntakeSt
 		return ScopedTicketResult{}, err
 	}
 	state.ScopedTicket = &ticket
+	if err := populateScopedTicketGraph(state, workspace, draft, ticket); err != nil {
+		return ScopedTicketResult{}, err
+	}
 	if err := s.persist(state); err != nil {
 		return ScopedTicketResult{}, err
 	}
@@ -319,6 +325,40 @@ func (s ScopedTicketService) fillDraftDefaults(state *IntakeState, workspace Wor
 		draft.ExecutionGraph = state.ExecutionGraph
 	}
 	return draft
+}
+
+func validateScopedTicketGraph(state *IntakeState, workspace Workspace, draft ScopedTicketDraft, ticket TicketRef) error {
+	_, _, err := BuildScopeGraph(scopeGraphInputFromDraft(state, workspace, draft, ticket))
+	if err != nil {
+		return fmt.Errorf("scoped ticket: %w", err)
+	}
+	return nil
+}
+
+func populateScopedTicketGraph(state *IntakeState, workspace Workspace, draft ScopedTicketDraft, ticket TicketRef) error {
+	graph, packets, err := BuildScopeGraph(scopeGraphInputFromDraft(state, workspace, draft, ticket))
+	if err != nil {
+		return fmt.Errorf("scoped ticket: %w", err)
+	}
+	state.StructuredGraph = graph
+	state.ScopePackets = packets
+	return nil
+}
+
+func scopeGraphInputFromDraft(state *IntakeState, workspace Workspace, draft ScopedTicketDraft, ticket TicketRef) ScopeGraphInput {
+	return ScopeGraphInput{
+		AppKey:           firstNonEmptyIntake(draft.App, workspace.ID, state.AppKey),
+		SourceIssue:      draft.SourceIssue,
+		ScopedTicket:     ticket,
+		Summary:          draft.Summary,
+		UserStories:      draft.UserStories,
+		Acceptance:       draft.Acceptance,
+		TechnicalScope:   draft.TechnicalScope,
+		RepoImpacts:      draft.RepoImpacts,
+		ExecutionGraph:   draft.ExecutionGraph,
+		VerificationPlan: draft.VerificationPlan,
+		KnownRepos:       workspaceCandidateRepos(&workspace),
+	}
 }
 
 func (s ScopedTicketService) persist(state *IntakeState) error {

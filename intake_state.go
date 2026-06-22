@@ -31,6 +31,8 @@ type IntakeState struct {
 	ScopedTicket         *TicketRef                     `json:"scoped_ticket,omitempty"`
 	RepoImpacts          []RepoImpact                   `json:"repo_impacts,omitempty"`
 	ExecutionGraph       []GraphEdge                    `json:"execution_graph,omitempty"`
+	StructuredGraph      *ExecutionGraph                `json:"structured_graph,omitempty"`
+	ScopePackets         []ScopePacket                  `json:"scope_packets,omitempty"`
 	AuditEvents          []AuditEvent                   `json:"audit_events,omitempty"`
 	ProcessedActions     map[string]IntakeCommandResult `json:"processed_actions,omitempty"`
 	CreatedAt            time.Time                      `json:"created_at"`
