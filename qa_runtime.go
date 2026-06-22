@@ -51,21 +51,23 @@ type QARuntimeGatePolicy struct {
 }
 
 type QARuntimeReport struct {
-	ID                    string              `json:"id,omitempty"`
-	Lane                  string              `json:"lane"`
-	RoleName              string              `json:"role_name,omitempty"`
-	Status                string              `json:"status"`
-	Summary               string              `json:"summary,omitempty"`
-	Findings              []QARuntimeFinding  `json:"findings,omitempty"`
-	Evidence              []QARuntimeEvidence `json:"evidence,omitempty"`
-	CommandsRun           []QARuntimeCommand  `json:"commands_run,omitempty"`
-	Artifacts             []QARuntimeArtifact `json:"artifacts,omitempty"`
-	RecommendedNextAction string              `json:"recommended_next_action,omitempty"`
-	StartedAt             time.Time           `json:"started_at,omitempty"`
-	CompletedAt           time.Time           `json:"completed_at,omitempty"`
-	SubmittedAt           time.Time           `json:"submitted_at,omitempty"`
-	Actor                 string              `json:"actor,omitempty"`
-	Metadata              map[string]string   `json:"metadata,omitempty"`
+	ID                    string               `json:"id,omitempty"`
+	Lane                  string               `json:"lane"`
+	RoleName              string               `json:"role_name,omitempty"`
+	Status                string               `json:"status"`
+	Summary               string               `json:"summary,omitempty"`
+	Findings              []QARuntimeFinding   `json:"findings,omitempty"`
+	Evidence              []QARuntimeEvidence  `json:"evidence,omitempty"`
+	Steps                 []QARuntimeStep      `json:"steps,omitempty"`
+	Assertions            []QARuntimeAssertion `json:"assertions,omitempty"`
+	CommandsRun           []QARuntimeCommand   `json:"commands_run,omitempty"`
+	Artifacts             []QARuntimeArtifact  `json:"artifacts,omitempty"`
+	RecommendedNextAction string               `json:"recommended_next_action,omitempty"`
+	StartedAt             time.Time            `json:"started_at,omitempty"`
+	CompletedAt           time.Time            `json:"completed_at,omitempty"`
+	SubmittedAt           time.Time            `json:"submitted_at,omitempty"`
+	Actor                 string               `json:"actor,omitempty"`
+	Metadata              map[string]string    `json:"metadata,omitempty"`
 }
 
 type QARuntimeFinding struct {
@@ -84,6 +86,20 @@ type QARuntimeEvidence struct {
 	Summary string `json:"summary"`
 	URL     string `json:"url,omitempty"`
 	Ref     string `json:"ref,omitempty"`
+}
+
+type QARuntimeStep struct {
+	Name    string `json:"name"`
+	Status  string `json:"status"`
+	Summary string `json:"summary,omitempty"`
+}
+
+type QARuntimeAssertion struct {
+	Name     string `json:"name"`
+	Expected string `json:"expected,omitempty"`
+	Actual   string `json:"actual,omitempty"`
+	Status   string `json:"status"`
+	Detail   string `json:"detail,omitempty"`
 }
 
 type QARuntimeCommand struct {

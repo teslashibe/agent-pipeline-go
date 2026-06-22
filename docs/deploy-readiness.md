@@ -73,10 +73,18 @@ the checklist below.
 
 - [ ] Run the backend QA/runtime lane for the candidate pipeline state, normally
   with `agent_backend_test_run` and `qa_required_lanes=backend_test`.
+- [ ] Run the live harness QA/runtime lane for the candidate pipeline state,
+  normally with `agent_live_harness_run`, `mode=fixture`, and
+  `qa_required_lanes=live_harness` for CI-safe validation. Use `sandbox` or
+  `live` mode only when the separate sandbox configuration and credentials are
+  intentionally available.
 - [ ] Confirm the backend report covers intake, scoped ticket, handoff,
   pipeline command, persistence, and review-gate state-machine tests.
+- [ ] Confirm the live harness report records intake, scoping, handoff,
+  pipeline command handling, PR/review state, approval, release handoff state
+  transitions, and final pass/fail status.
 - [ ] Confirm `agent_supervisor_run` reports no critical backend QA/runtime
-  findings before release handoff.
+  findings or required live harness blockers before release handoff.
 - [ ] `go test ./...` passes with the no-live-credentials E2E harness.
 - [ ] `go vet ./...` passes.
 - [ ] `go build ./...` passes.

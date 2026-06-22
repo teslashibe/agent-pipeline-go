@@ -95,6 +95,20 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("actor"),
 	), handleBackendTestRun)
 
+	s.AddTool(mcp.NewTool("agent_live_harness_run",
+		mcp.WithDescription("Run the live harness QA/runtime lane in CI fixture, sandbox, or live mode and optionally persist its report on a pipeline state."),
+		mcp.WithString("pipeline_id"),
+		mcp.WithString("scenario_name"),
+		mcp.WithString("mode", mcp.Enum("fixture", "sandbox", "live")),
+		mcp.WithString("fixture_set"),
+		mcp.WithString("target_state_dir"),
+		mcp.WithString("repo_dir"),
+		mcp.WithString("commands"),
+		mcp.WithString("qa_required_lanes"),
+		mcp.WithString("qa_optional_lanes"),
+		mcp.WithString("actor"),
+	), handleLiveHarnessRun)
+
 	s.AddTool(mcp.NewTool("agent_release_start",
 		mcp.WithDescription("Start or resume release-agent tag and deployment handoff for a merged PR commit."),
 		mcp.WithString("workspace", mcp.Required()),
@@ -338,6 +352,39 @@ func handleBackendTestRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.Ca
 		Commands: splitCSVArg(req.GetString("commands", "")),
 		Actor:    firstNonEmpty(req.GetString("actor", ""), "mcp"),
 		Now:      time.Now(),
+	})
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	pipelineID := req.GetString("pipeline_id", "")
+	if strings.TrimSpace(pipelineID) == "" {
+		return jsonResult(report)
+	}
+	policy := pipeline.QARuntimeGatePolicy{
+		RequiredLanes: splitCSVArg(req.GetString("qa_required_lanes", "")),
+		OptionalLanes: splitCSVArg(req.GetString("qa_optional_lanes", "")),
+	}
+	st, err := pipeline.NewDiskStore().AppendQARuntimeReport(pipelineID, report, policy, time.Now())
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return jsonResult(map[string]any{
+		"pipeline_id": pipelineID,
+		"report":      report,
+		"summary":     st.QARuntime.Summary,
+	})
+}
+
+func handleLiveHarnessRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	report, err := pipeline.RunLiveHarnessLane(ctx, pipeline.LiveHarnessConfig{
+		ScenarioName:   req.GetString("scenario_name", ""),
+		Mode:           firstNonEmpty(req.GetString("mode", ""), os.Getenv("AGENT_LIVE_HARNESS_MODE"), pipeline.LiveHarnessModeFixture),
+		FixtureSet:     firstNonEmpty(req.GetString("fixture_set", ""), os.Getenv("AGENT_LIVE_HARNESS_FIXTURE_SET")),
+		TargetStateDir: firstNonEmpty(req.GetString("target_state_dir", ""), os.Getenv("AGENT_LIVE_HARNESS_STATE_DIR")),
+		RepoDir:        firstNonEmpty(req.GetString("repo_dir", ""), os.Getenv("AGENT_REPO_DIR"), "."),
+		Commands:       splitCSVArg(firstNonEmpty(req.GetString("commands", ""), os.Getenv("AGENT_LIVE_HARNESS_COMMANDS"))),
+		Actor:          firstNonEmpty(req.GetString("actor", ""), "mcp"),
+		Now:            time.Now(),
 	})
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil

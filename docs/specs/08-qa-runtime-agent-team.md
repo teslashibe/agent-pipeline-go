@@ -23,6 +23,8 @@ Every lane returns a `QARuntimeReport` with:
 - `status`: `passed`, `failed`, `warning`, `skipped`, or `running`;
 - `findings`: severity, title, detail, and whether the finding is blocking;
 - `evidence`: concise proof such as command output, screenshots, health URLs, or log references;
+- `steps`: named scenario steps with status and concise summaries;
+- `assertions`: expected versus actual state-transition checks;
 - `commands_run`: command, status, exit code, and output summary;
 - `artifacts`: named paths or URLs for logs, screenshots, and reports;
 - `recommended_next_action`: what the supervisor or maintainer should do next.
@@ -60,6 +62,24 @@ supervisor includes these summaries in dry-run reports and emits
 7. Optional lane warnings remain visible in dashboard/status output.
 8. When required QA/runtime gates and existing readiness gates pass, release
    handoff can proceed.
+
+## Live Harness Execution Modes
+
+The `live_harness` lane has a concrete runner exposed as
+`agent_live_harness_run`.
+
+- `fixture` is the CI-safe default. It runs the Slack-to-done flow with local
+  fake Slack, GitHub, `gh`, provider, git, state, and release/deploy services,
+  and does not require live credentials.
+- `sandbox` and `live` are explicit opt-in modes. They are configured
+  separately through tool arguments or `AGENT_LIVE_HARNESS_*` environment
+  variables, run only the supplied commands, and write results into the same
+  report model.
+
+Fixture reports include the scenario name, mode, fixture set, target state
+directory, commands, scenario steps, assertions for intake/scoping/handoff/
+pipeline approval/release handoff transitions, artifacts, findings, and final
+pass/fail status.
 
 ## Status Surfaces
 

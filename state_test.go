@@ -91,6 +91,8 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 			Reports: []QARuntimeReport{{
 				ID: "qa-backend-1", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportPassed,
 				Summary: "go test ./... passed", CommandsRun: []QARuntimeCommand{{Command: "go test ./...", Status: QARuntimeReportPassed}},
+				Steps:                 []QARuntimeStep{{Name: "backend.run", Status: QARuntimeReportPassed, Summary: "commands passed"}},
+				Assertions:            []QARuntimeAssertion{{Name: "commands pass", Expected: "passed", Actual: "passed", Status: QARuntimeReportPassed}},
 				Evidence:              []QARuntimeEvidence{{Kind: "command", Summary: "all packages passed"}},
 				Artifacts:             []QARuntimeArtifact{{Name: "test-log", Kind: "log", Path: "artifacts/go-test.log"}},
 				RecommendedNextAction: "proceed",
@@ -125,7 +127,7 @@ func TestDiskStoreRoundTripCancelDelete(t *testing.T) {
 	if roundTrip.Release == nil || roundTrip.Release.Tag != "v1.2.4" || roundTrip.Release.Deployment == nil || roundTrip.Release.Deployment.ID != "deploy-42" || len(roundTrip.Release.AuditEvents) != 1 {
 		t.Fatalf("release round trip = %#v", roundTrip.Release)
 	}
-	if roundTrip.QARuntime == nil || len(roundTrip.QARuntime.Reports) != 1 || roundTrip.QARuntime.Reports[0].Lane != QARuntimeLaneBackendTest || roundTrip.QARuntime.Reports[0].CommandsRun[0].Command != "go test ./..." {
+	if roundTrip.QARuntime == nil || len(roundTrip.QARuntime.Reports) != 1 || roundTrip.QARuntime.Reports[0].Lane != QARuntimeLaneBackendTest || roundTrip.QARuntime.Reports[0].CommandsRun[0].Command != "go test ./..." || roundTrip.QARuntime.Reports[0].Steps[0].Name != "backend.run" || roundTrip.QARuntime.Reports[0].Assertions[0].Name != "commands pass" {
 		t.Fatalf("QA/runtime round trip = %#v", roundTrip.QARuntime)
 	}
 	if states := d.ListStates(); len(states) != 1 {
@@ -196,5 +198,50 @@ func TestDiskStoreAppendQARuntimeReportPersistsBackendSummary(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(roundTrip.QARuntime.Summary.BlockingReasons, "; "), "backend command failed") {
 		t.Fatalf("blocking reasons = %#v", roundTrip.QARuntime.Summary.BlockingReasons)
+	}
+}
+
+func TestDiskStoreAppendQARuntimeReportRecomputesMergeEligibility(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	d := &DiskStore{dir: t.TempDir()}
+	if err := d.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	state := &PipelineState{
+		ID:       "p1",
+		Repo:     "o/r",
+		Issue:    7,
+		Status:   PipelineStatusCompleted,
+		Stage:    "done",
+		PRNumber: 12,
+		Review:   &ReviewVerdict{AllMet: true, Summary: "all criteria met"},
+		Checks:   &PipelineCheckSummary{Status: "passed", Passed: true},
+		Approval: &PipelineApprovalState{Status: PipelineApprovalApproved, Actor: "octo", DecidedAt: now},
+	}
+	state.MergeEligibility = EvaluatePipelineMergeEligibility(state, now)
+	if state.MergeEligibility == nil || !state.MergeEligibility.Eligible {
+		t.Fatalf("initial merge eligibility = %#v", state.MergeEligibility)
+	}
+	if err := d.WriteState(state, 0); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+
+	report := QARuntimeReport{
+		ID: "harness-1", Lane: QARuntimeLaneLiveHarness, Status: QARuntimeReportFailed, Summary: "live harness failed",
+		Findings:    []QARuntimeFinding{{Severity: "critical", Title: "approval transition failed", Blocking: true}},
+		CompletedAt: now,
+	}
+	st, err := d.AppendQARuntimeReport("p1", report, QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneLiveHarness}}, now)
+	if err != nil {
+		t.Fatalf("AppendQARuntimeReport: %v", err)
+	}
+	if st.MergeEligibility == nil || st.MergeEligibility.Eligible || !strings.Contains(st.MergeEligibility.Reason, "live harness failed") {
+		t.Fatalf("merge eligibility after append = %#v", st.MergeEligibility)
+	}
+	roundTrip, ok := d.ReadState("p1")
+	if !ok || roundTrip.MergeEligibility == nil || roundTrip.MergeEligibility.Eligible {
+		t.Fatalf("round trip merge eligibility = %#v ok=%v", roundTrip, ok)
 	}
 }
