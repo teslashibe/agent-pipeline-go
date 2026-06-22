@@ -52,6 +52,7 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("rules_dir"),
 		mcp.WithBoolean("inject_all"),
 		mcp.WithBoolean("remove_worktree"),
+		mcp.WithBoolean("auto_commit_provider_changes"),
 	), handlePipelineRun)
 
 	s.AddTool(mcp.NewTool("agent_pipeline_status",
@@ -205,21 +206,24 @@ func handleAuthLogout(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 }
 
 func pipelineConfigFromRequest(req mcp.CallToolRequest) pipeline.PipelineConfig {
+	autoCommitProviderChanges := req.GetBool("auto_commit_provider_changes",
+		strings.EqualFold(os.Getenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES"), "true"))
 	cfg := pipeline.PipelineConfig{
-		Provider:            providerArg(req),
-		Repo:                firstNonEmpty(req.GetString("repo", ""), os.Getenv("AGENT_DEFAULT_REPO")),
-		IssueNumber:         req.GetInt("issue_number", 0),
-		BaseBranch:          req.GetString("base_branch", "main"),
-		RepoDir:             firstNonEmpty(req.GetString("repo_dir", ""), os.Getenv("AGENT_REPO_DIR")),
-		WorktreeParent:      firstNonEmpty(req.GetString("worktree_parent", ""), os.Getenv("AGENT_WORKTREE_PARENT")),
-		PlanModel:           req.GetString("plan_model", ""),
-		CodeModel:           req.GetString("code_model", ""),
-		ReviewModel:         req.GetString("review_model", ""),
-		FixModel:            req.GetString("fix_model", ""),
-		MaxReviewIterations: req.GetInt("max_review_iterations", 0),
-		RulesDir:            firstNonEmpty(req.GetString("rules_dir", ""), os.Getenv("AGENT_RULES_DIR")),
-		InjectAll:           req.GetBool("inject_all", strings.EqualFold(os.Getenv("AGENT_INJECT_ALL_RULES"), "true")),
-		RemoveWorktree:      req.GetBool("remove_worktree", false),
+		Provider:                  providerArg(req),
+		Repo:                      firstNonEmpty(req.GetString("repo", ""), os.Getenv("AGENT_DEFAULT_REPO")),
+		IssueNumber:               req.GetInt("issue_number", 0),
+		BaseBranch:                req.GetString("base_branch", "main"),
+		RepoDir:                   firstNonEmpty(req.GetString("repo_dir", ""), os.Getenv("AGENT_REPO_DIR")),
+		WorktreeParent:            firstNonEmpty(req.GetString("worktree_parent", ""), os.Getenv("AGENT_WORKTREE_PARENT")),
+		PlanModel:                 req.GetString("plan_model", ""),
+		CodeModel:                 req.GetString("code_model", ""),
+		ReviewModel:               req.GetString("review_model", ""),
+		FixModel:                  req.GetString("fix_model", ""),
+		MaxReviewIterations:       req.GetInt("max_review_iterations", 0),
+		RulesDir:                  firstNonEmpty(req.GetString("rules_dir", ""), os.Getenv("AGENT_RULES_DIR")),
+		InjectAll:                 req.GetBool("inject_all", strings.EqualFold(os.Getenv("AGENT_INJECT_ALL_RULES"), "true")),
+		RemoveWorktree:            req.GetBool("remove_worktree", false),
+		AutoCommitProviderChanges: autoCommitProviderChanges,
 	}
 	if mins := req.GetInt("stage_timeout_minutes", 0); mins > 0 {
 		cfg.StageTimeout = time.Duration(mins) * time.Minute
