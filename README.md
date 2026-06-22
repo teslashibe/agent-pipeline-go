@@ -138,6 +138,7 @@ trigger listens for `issues.labeled`, `issues.edited`, and
 | `AGENT_RULES_DIR` | Optional `.cursor/rules` directory to inject. |
 | `AGENT_INJECT_ALL_RULES` | Set `true` to inject all rules, not only `alwaysApply`. |
 | `AGENT_STATE_DIR` | State directory; default `~/.agent-pipeline/pipelines`. |
+| `AGENT_INTAKE_STATE_DIR` | Optional Slack intake state directory; defaults to `AGENT_STATE_DIR/intake` when `AGENT_STATE_DIR` is set, otherwise `~/.agent-pipeline/intake`. |
 | `AGENT_WORKER_BIN` | Override path to `agent-mcp-worker`. |
 | `AGENT_AUTO_COMMIT_PROVIDER_CHANGES` | Set `true` to let the orchestrator stage, commit, and push provider worktree changes after successful code/fix stages. Default is conservative: disabled. |
 | `AGENT_DASHBOARD_*` | Optional read-only dashboard settings; see Local dashboard above. |
