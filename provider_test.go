@@ -63,7 +63,7 @@ func TestRunReviewStageRetriesWithStrictJSONInstructions(t *testing.T) {
 	agent := &fakeReviewAgent{
 		outputs: []string{
 			"[]",
-			`{"all_met":true,"summary":"ok","acceptance_criteria":[]}`,
+			validReviewVerdictJSON("ok", true),
 		},
 	}
 	res, err := runReviewStage(context.Background(), PipelineConfig{Provider: ProviderCodex}, agent, "review prompt", t.TempDir())
@@ -78,6 +78,36 @@ func TestRunReviewStageRetriesWithStrictJSONInstructions(t *testing.T) {
 	}
 	if res.Output != agent.outputs[1] {
 		t.Fatalf("raw output = %q, want final output %q", res.Output, agent.outputs[1])
+	}
+	v, err := parseReviewVerdictResult(res)
+	if err != nil {
+		t.Fatalf("parse result: %v", err)
+	}
+	if !v.AllMet || v.Summary != "ok" {
+		t.Fatalf("verdict = %#v", v)
+	}
+}
+
+func TestRunReviewStageRecoversWrappedVerdictWithoutRetry(t *testing.T) {
+	t.Parallel()
+
+	agent := &fakeReviewAgent{
+		outputs: []string{
+			"OpenAI Codex v0.141.0\n--------\nreview transcript\n" + validReviewVerdictJSON("ok", true),
+		},
+	}
+	res, err := runReviewStage(context.Background(), PipelineConfig{Provider: ProviderCodex}, agent, "review prompt", t.TempDir())
+	if err != nil {
+		t.Fatalf("runReviewStage: %v", err)
+	}
+	if len(agent.prompts) != 1 {
+		t.Fatalf("calls = %d, want 1", len(agent.prompts))
+	}
+	if res.ReviewOutput == nil || res.ReviewOutput.Recovery == nil {
+		t.Fatalf("missing recovery diagnostics: %#v", res.ReviewOutput)
+	}
+	if res.ReviewOutput.Recovery.Strategy != "prose_wrapped_json_object" {
+		t.Fatalf("recovery = %#v", res.ReviewOutput.Recovery)
 	}
 	v, err := parseReviewVerdictResult(res)
 	if err != nil {
@@ -113,6 +143,9 @@ func TestRunReviewStageReturnsRetryableFailureWithRawOutput(t *testing.T) {
 	}
 	if len(res.ReviewOutput.Attempts) != 2 || res.ReviewOutput.Status != PipelineStatusManualReview {
 		t.Fatalf("review attempts = %#v", res.ReviewOutput)
+	}
+	if res.ReviewOutput.Recovery == nil || res.ReviewOutput.Recovery.RejectedReason == "" {
+		t.Fatalf("missing recovery rejection diagnostics: %#v", res.ReviewOutput.Recovery)
 	}
 }
 

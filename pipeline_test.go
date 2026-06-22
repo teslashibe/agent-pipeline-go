@@ -1,13 +1,26 @@
 package pipeline
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
 
+func validReviewVerdictJSON(summary string, allMet bool) string {
+	met := "true"
+	if !allMet {
+		met = "false"
+	}
+	blocking := "[]"
+	if !allMet {
+		blocking = `["AC 1 needs work"]`
+	}
+	return fmt.Sprintf(`{"all_met":%t,"summary":%q,"acceptance_criteria":[{"criterion":"AC 1","met":%s,"reason":"covered"}],"blocking_issues":%s,"suggestions":[]}`, allMet, summary, met, blocking)
+}
+
 func TestParseReviewVerdictResultStructuredAndFallback(t *testing.T) {
 	t.Parallel()
-	raw := []byte(`{"all_met":true,"summary":"ok","acceptance_criteria":[]}`)
+	raw := []byte(validReviewVerdictJSON("ok", true))
 	v, err := parseReviewVerdictResult(&StageResult{StructuredOutput: raw})
 	if err != nil {
 		t.Fatalf("structured parse: %v", err)
@@ -16,7 +29,7 @@ func TestParseReviewVerdictResultStructuredAndFallback(t *testing.T) {
 		t.Fatalf("verdict = %#v", v)
 	}
 
-	v, err = parseReviewVerdictResult(&StageResult{Result: "```json\n{\"all_met\":false,\"summary\":\"fix\",\"acceptance_criteria\":[]}\n```"})
+	v, err = parseReviewVerdictResult(&StageResult{Result: "```json\n" + validReviewVerdictJSON("fix", false) + "\n```"})
 	if err != nil {
 		t.Fatalf("fallback parse: %v", err)
 	}
@@ -29,7 +42,7 @@ func TestParseReviewVerdictExtractsProseWrappedJSON(t *testing.T) {
 	t.Parallel()
 	raw := `OpenAI Codex reviewed this PR.
 
-{"all_met":true,"summary":"ok","acceptance_criteria":[{"criterion":"AC 1","met":true,"reason":"covered"}],"blocking_issues":[],"suggestions":[]}
+` + validReviewVerdictJSON("ok", true) + `
 
 No further notes.`
 	v, err := parseReviewVerdict(raw)
@@ -43,7 +56,7 @@ No further notes.`
 
 func TestParseReviewVerdictExtractsFencedJSON(t *testing.T) {
 	t.Parallel()
-	raw := "Here is the review verdict:\n\n```json\n{\"all_met\":true,\"summary\":\"ok\",\"acceptance_criteria\":[{\"criterion\":\"AC 1\",\"met\":true,\"reason\":\"covered\"}],\"blocking_issues\":[],\"suggestions\":[]}\n```\n"
+	raw := "Here is the review verdict:\n\n```json\n" + validReviewVerdictJSON("ok", true) + "\n```\n"
 	v, err := parseReviewVerdict(raw)
 	if err != nil {
 		t.Fatalf("parse fenced JSON: %v", err)
@@ -67,8 +80,12 @@ func TestParseReviewVerdictRejectsMalformedAndNonObjectJSON(t *testing.T) {
 		{name: "boolean", raw: "true", want: "expected JSON object"},
 		{name: "null", raw: "null", want: "expected JSON object"},
 		{name: "array structured", raw: `[{"all_met":true}]`, want: "expected JSON object"},
-		{name: "missing all_met", raw: `{"summary":"ok","acceptance_criteria":[]}`, want: "missing required field all_met"},
-		{name: "missing acceptance field", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[{"criterion":"AC","reason":"covered"}]}`, want: "missing required field met"},
+		{name: "missing all_met", raw: `{"summary":"ok","acceptance_criteria":[],"blocking_issues":[],"suggestions":[]}`, want: "missing required field all_met"},
+		{name: "missing blocking issues", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[],"suggestions":[]}`, want: "missing required field blocking_issues"},
+		{name: "missing suggestions", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[],"blocking_issues":[]}`, want: "missing required field suggestions"},
+		{name: "missing acceptance field", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[{"criterion":"AC","reason":"covered"}],"blocking_issues":[],"suggestions":[]}`, want: "missing required field met"},
+		{name: "unsafe all met with blocking issues", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[{"criterion":"AC","met":true,"reason":"covered"}],"blocking_issues":["bug"],"suggestions":[]}`, want: "unsafe ReviewVerdict"},
+		{name: "unsafe all met with unmet acceptance", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[{"criterion":"AC","met":false,"reason":"missing"}],"blocking_issues":[],"suggestions":[]}`, want: "unsafe ReviewVerdict"},
 	}
 	for _, tc := range tests {
 		tc := tc
@@ -82,6 +99,94 @@ func TestParseReviewVerdictRejectsMalformedAndNonObjectJSON(t *testing.T) {
 				t.Fatalf("error = %q, want substring %q", err.Error(), tc.want)
 			}
 		})
+	}
+}
+
+func TestExtractReviewVerdictRecordsStrategyDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	raw := "Review complete.\n```json\n" + validReviewVerdictJSON("ok", true) + "\n```\n"
+	v, recovery, err := extractReviewVerdict(raw, nil)
+	if err != nil {
+		t.Fatalf("extract verdict: %v", err)
+	}
+	if !v.AllMet || recovery == nil {
+		t.Fatalf("verdict=%#v recovery=%#v", v, recovery)
+	}
+	if recovery.Strategy != "fenced_json" || recovery.CandidateCount != 1 || recovery.SelectedSource != "fenced_json[0]" || recovery.RepairUsed {
+		t.Fatalf("recovery = %#v", recovery)
+	}
+}
+
+func TestExtractReviewVerdictRecoversDogfoodCodexTranscript(t *testing.T) {
+	t.Parallel()
+
+	raw := `OpenAI Codex v0.141.0
+--------
+workdir: /tmp/worktree
+model: gpt-5.5
+--------
+tool
+{"cmd":"go test ./...","exit_code":0}
+codex
+The implementation satisfies the issue and CI is green.
+
+` + validReviewVerdictJSON("all acceptance criteria are met", true)
+
+	v, recovery, err := extractReviewVerdict(raw, nil)
+	if err != nil {
+		t.Fatalf("extract dogfood transcript: %v", err)
+	}
+	if !v.AllMet || v.Summary != "all acceptance criteria are met" {
+		t.Fatalf("verdict = %#v", v)
+	}
+	if recovery.Strategy != "prose_wrapped_json_object" || recovery.SelectedSource == "" {
+		t.Fatalf("recovery = %#v", recovery)
+	}
+}
+
+func TestExtractReviewVerdictRepairsKnownWrappers(t *testing.T) {
+	t.Parallel()
+
+	raw := "<result>\n" + validReviewVerdictJSON("ok", true) + "\n</result>"
+	v, recovery, err := extractReviewVerdict(raw, nil)
+	if err != nil {
+		t.Fatalf("extract repaired verdict: %v", err)
+	}
+	if !v.AllMet {
+		t.Fatalf("verdict = %#v", v)
+	}
+	if recovery.Strategy != "bounded_repair" || !recovery.RepairUsed || recovery.SelectedSource != "tagged_result" {
+		t.Fatalf("recovery = %#v", recovery)
+	}
+}
+
+func TestExtractReviewVerdictRepairsJSONStringWrapper(t *testing.T) {
+	t.Parallel()
+
+	raw := fmt.Sprintf("%q", "codex\nHere is the verdict:\n"+validReviewVerdictJSON("ok", true))
+	v, recovery, err := extractReviewVerdict(raw, nil)
+	if err != nil {
+		t.Fatalf("extract JSON string wrapped verdict: %v", err)
+	}
+	if !v.AllMet || v.Summary != "ok" {
+		t.Fatalf("verdict = %#v", v)
+	}
+	if recovery.Strategy != "json_string_unwrap" || !recovery.RepairUsed || recovery.SelectedSource != "decoded_json_string_object[0]" {
+		t.Fatalf("recovery = %#v", recovery)
+	}
+}
+
+func TestExtractReviewVerdictRejectsConflictingCandidates(t *testing.T) {
+	t.Parallel()
+
+	raw := validReviewVerdictJSON("ok", true) + "\n" + validReviewVerdictJSON("different", true)
+	_, recovery, err := extractReviewVerdict(raw, nil)
+	if err == nil {
+		t.Fatal("expected conflicting candidate error")
+	}
+	if recovery == nil || !strings.Contains(recovery.RejectedReason, "multiple conflicting") {
+		t.Fatalf("recovery = %#v err=%v", recovery, err)
 	}
 }
 

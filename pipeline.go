@@ -146,13 +146,24 @@ type ReviewOutputDiagnostics struct {
 	CombinedTruncated bool                  `json:"combined_truncated,omitempty"`
 	LastError         string                `json:"last_error,omitempty"`
 	RecoveryHint      string                `json:"recovery_hint,omitempty"`
+	Recovery          *ReviewRecovery       `json:"recovery,omitempty"`
 }
 
 type ReviewOutputAttempt struct {
-	Name      string `json:"name"`
-	Raw       string `json:"raw,omitempty"`
-	Truncated bool   `json:"truncated,omitempty"`
-	Error     string `json:"error,omitempty"`
+	Name      string          `json:"name"`
+	Raw       string          `json:"raw,omitempty"`
+	Truncated bool            `json:"truncated,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	Recovery  *ReviewRecovery `json:"recovery,omitempty"`
+}
+
+type ReviewRecovery struct {
+	Strategy       string `json:"strategy,omitempty"`
+	CandidateCount int    `json:"candidate_count,omitempty"`
+	SelectedSource string `json:"selected_source,omitempty"`
+	RepairUsed     bool   `json:"repair_used,omitempty"`
+	RejectedReason string `json:"rejected_reason,omitempty"`
+	Confidence     string `json:"confidence,omitempty"`
 }
 
 type PipelineRecovery struct {
@@ -186,8 +197,8 @@ type ReviewVerdict struct {
 	AllMet         bool           `json:"all_met"`
 	Summary        string         `json:"summary"`
 	Acceptance     []ACAssessment `json:"acceptance_criteria"`
-	BlockingIssues []string       `json:"blocking_issues,omitempty"`
-	Suggestions    []string       `json:"suggestions,omitempty"`
+	BlockingIssues []string       `json:"blocking_issues"`
+	Suggestions    []string       `json:"suggestions"`
 }
 
 // ACAssessment is the review agent's verdict on one acceptance criterion.
@@ -731,7 +742,10 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		store.mu.Lock()
 		state.Review = verdict
 		if reviewResult != nil {
-			state.ReviewRawOutput = reviewResult.Output
+			state.ReviewRawOutput, _ = truncateReviewOutput(reviewResult.Output, reviewRawCombinedLimit)
+			if reviewResult.ReviewOutput != nil {
+				state.ReviewOutput = reviewResult.ReviewOutput
+			}
 		}
 		state.Checks = summarizePipelineChecks(verdict, time.Now())
 		state.MergeEligibility = EvaluatePipelineMergeEligibility(state, time.Now())
@@ -817,7 +831,7 @@ func recordReviewOutputFailure(state *PipelineState, res *StageResult, err error
 		return
 	}
 	if res != nil {
-		state.ReviewRawOutput = res.Output
+		state.ReviewRawOutput, _ = truncateReviewOutput(res.Output, reviewRawCombinedLimit)
 		if res.ReviewOutput != nil {
 			state.ReviewOutput = res.ReviewOutput
 		}
@@ -1594,86 +1608,272 @@ func buildReviewIterationComment(v *ReviewVerdict, iteration int) string {
 }
 
 // parseReviewVerdictResult prefers structured output and falls back to
-// scraping the text result.
+// deterministic extraction from the text result.
 func parseReviewVerdictResult(res *StageResult) (*ReviewVerdict, error) {
-	if res != nil && len(res.StructuredOutput) > 0 {
-		v, err := decodeReviewVerdictObject(res.StructuredOutput)
-		if err == nil {
-			return v, nil
-		}
-	}
-	if res == nil {
-		return nil, fmt.Errorf("parse review verdict: nil result")
-	}
-	return parseReviewVerdict(res.Result)
+	v, _, err := extractReviewVerdictResult(res)
+	return v, err
 }
 
 // parseReviewVerdict extracts the JSON object from the review agent's reply.
 func parseReviewVerdict(raw string) (*ReviewVerdict, error) {
-	s := strings.TrimSpace(raw)
+	v, _, err := extractReviewVerdict(raw, nil)
+	return v, err
+}
 
-	// Strip wrapping code fence (```json ... ``` or ``` ... ```)
-	if strings.HasPrefix(s, "```") {
-		if nl := strings.IndexByte(s, '\n'); nl != -1 {
-			s = s[nl+1:]
+func extractReviewVerdictResult(res *StageResult) (*ReviewVerdict, *ReviewRecovery, error) {
+	if res == nil {
+		recovery := &ReviewRecovery{Strategy: "none", RejectedReason: "nil result"}
+		return nil, recovery, fmt.Errorf("parse review verdict: nil result")
+	}
+	return extractReviewVerdict(res.Result, res.StructuredOutput)
+}
+
+func extractReviewVerdict(raw string, structured json.RawMessage) (*ReviewVerdict, *ReviewRecovery, error) {
+	if len(structured) > 0 {
+		if v, err := decodeReviewVerdictObject(structured); err == nil {
+			recovery := &ReviewRecovery{
+				Strategy:       "structured_output",
+				CandidateCount: 1,
+				SelectedSource: "structured_output",
+				Confidence:     "high",
+			}
+			return v, recovery, nil
 		}
-		if i := strings.LastIndex(s, "```"); i > 0 {
-			s = s[:i]
-		}
-		s = strings.TrimSpace(s)
 	}
 
-	// Strip <json>...</json> or <result>...</result> tags opus sometimes emits.
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		recovery := &ReviewRecovery{Strategy: "none", RejectedReason: "empty review output"}
+		return nil, recovery, fmt.Errorf("parse review verdict: empty review output")
+	}
+
+	strategies := []reviewExtractionStrategy{
+		{name: "direct_json_object", candidates: directReviewVerdictCandidates(s)},
+		{name: "fenced_json", candidates: fencedReviewVerdictCandidates(s)},
+		{name: "prose_wrapped_json_object", candidates: proseReviewVerdictCandidates(s)},
+		{name: "transcript_final_json_object", candidates: transcriptFinalReviewVerdictCandidates(s)},
+		{name: "json_string_unwrap", candidates: jsonStringReviewVerdictCandidates(s)},
+		{name: "bounded_repair", candidates: repairReviewVerdictCandidates(s)},
+	}
+
+	var firstErr error
+	var lastRecovery *ReviewRecovery
+	for _, strategy := range strategies {
+		if len(strategy.candidates) == 0 {
+			continue
+		}
+		v, recovery, err := selectReviewVerdictCandidate(strategy.name, strategy.candidates, len(raw))
+		lastRecovery = recovery
+		if err == nil {
+			return v, recovery, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if strings.Contains(recovery.RejectedReason, "multiple conflicting") {
+			return nil, recovery, err
+		}
+	}
+
+	if firstErr == nil {
+		firstErr = fmt.Errorf("expected JSON object for ReviewVerdict, got %s", jsonValueKind(s))
+		lastRecovery = &ReviewRecovery{Strategy: "none", RejectedReason: firstErr.Error()}
+	}
+	return nil, lastRecovery, fmt.Errorf("parse review verdict: %w (raw length %d)", firstErr, len(raw))
+}
+
+type reviewExtractionStrategy struct {
+	name       string
+	candidates []reviewVerdictCandidate
+}
+
+type reviewVerdictCandidate struct {
+	source string
+	raw    string
+	repair bool
+}
+
+func directReviewVerdictCandidates(s string) []reviewVerdictCandidate {
+	return []reviewVerdictCandidate{{source: "whole_output", raw: s}}
+}
+
+func fencedReviewVerdictCandidates(s string) []reviewVerdictCandidate {
+	var out []reviewVerdictCandidate
+	search := s
+	offset := 0
+	for {
+		start := strings.Index(search, "```")
+		if start < 0 {
+			break
+		}
+		start += offset
+		lineStart := start + len("```")
+		lineEnd := strings.IndexByte(s[lineStart:], '\n')
+		if lineEnd < 0 {
+			break
+		}
+		lang := strings.TrimSpace(s[lineStart : lineStart+lineEnd])
+		bodyStart := lineStart + lineEnd + 1
+		endRel := strings.Index(s[bodyStart:], "```")
+		if endRel < 0 {
+			break
+		}
+		bodyEnd := bodyStart + endRel
+		if lang == "" || strings.EqualFold(lang, "json") {
+			out = append(out, reviewVerdictCandidate{
+				source: fmt.Sprintf("fenced_json[%d]", len(out)),
+				raw:    strings.TrimSpace(s[bodyStart:bodyEnd]),
+			})
+		}
+		offset = bodyEnd + len("```")
+		search = s[offset:]
+	}
+	return out
+}
+
+func proseReviewVerdictCandidates(s string) []reviewVerdictCandidate {
+	if hasReviewVerdictRepairWrapper(s) {
+		return nil
+	}
+	objects := extractJSONObjects(s)
+	out := make([]reviewVerdictCandidate, 0, len(objects))
+	for i, object := range objects {
+		out = append(out, reviewVerdictCandidate{
+			source: fmt.Sprintf("json_object[%d]", i),
+			raw:    object,
+		})
+	}
+	return out
+}
+
+func transcriptFinalReviewVerdictCandidates(s string) []reviewVerdictCandidate {
+	if hasReviewVerdictRepairWrapper(s) {
+		return nil
+	}
+	objects := extractJSONObjects(s)
+	if len(objects) == 0 {
+		return nil
+	}
+	return []reviewVerdictCandidate{{
+		source: fmt.Sprintf("final_json_object[%d]", len(objects)-1),
+		raw:    objects[len(objects)-1],
+	}}
+}
+
+func jsonStringReviewVerdictCandidates(s string) []reviewVerdictCandidate {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, `"`) {
+		return nil
+	}
+	var decoded string
+	if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
+		return nil
+	}
+	decoded = strings.TrimSpace(decoded)
+	if decoded == "" {
+		return nil
+	}
+	out := []reviewVerdictCandidate{{
+		source: "decoded_json_string",
+		raw:    decoded,
+		repair: true,
+	}}
+	for i, object := range extractJSONObjects(decoded) {
+		out = append(out, reviewVerdictCandidate{
+			source: fmt.Sprintf("decoded_json_string_object[%d]", i),
+			raw:    object,
+			repair: true,
+		})
+	}
+	return out
+}
+
+func repairReviewVerdictCandidates(s string) []reviewVerdictCandidate {
+	var out []reviewVerdictCandidate
 	for _, tag := range []string{"json", "result"} {
 		open := "<" + tag + ">"
 		close := "</" + tag + ">"
 		if i := strings.Index(s, open); i >= 0 {
-			s = s[i+len(open):]
-			if j := strings.Index(s, close); j >= 0 {
-				s = s[:j]
+			body := s[i+len(open):]
+			if j := strings.Index(body, close); j >= 0 {
+				body = body[:j]
 			}
-			s = strings.TrimSpace(s)
-			break
+			out = append(out, reviewVerdictCandidate{
+				source: "tagged_" + tag,
+				raw:    strings.TrimSpace(body),
+				repair: true,
+			})
 		}
 	}
-
-	if strings.HasPrefix(s, "[") {
-		return nil, fmt.Errorf("parse review verdict: expected JSON object, got array (raw length %d)", len(raw))
+	if i := strings.IndexByte(s, '{'); i >= 0 {
+		if end, ok := matchClosingJSON(s, i, '{', '}'); ok {
+			out = append(out, reviewVerdictCandidate{
+				source: "trimmed_prefix_suffix",
+				raw:    strings.TrimSpace(s[i : end+1]),
+				repair: true,
+			})
+		}
 	}
+	return out
+}
 
-	candidates := extractJSONObjects(s)
-	if len(candidates) > 0 {
-		var valid *ReviewVerdict
-		var firstErr error
-		validCount := 0
-		for _, candidate := range candidates {
-			v, err := decodeReviewVerdictObject([]byte(candidate))
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
+func hasReviewVerdictRepairWrapper(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return strings.HasPrefix(trimmed, "<json>") || strings.HasPrefix(trimmed, "<result>")
+}
+
+func selectReviewVerdictCandidate(strategy string, candidates []reviewVerdictCandidate, rawLen int) (*ReviewVerdict, *ReviewRecovery, error) {
+	recovery := &ReviewRecovery{
+		Strategy:       strategy,
+		CandidateCount: len(candidates),
+		Confidence:     "low",
+	}
+	var selected *ReviewVerdict
+	var selectedSource string
+	var selectedCanonical string
+	var selectedRepair bool
+	validCount := 0
+	var firstErr error
+	for _, candidate := range candidates {
+		v, err := decodeReviewVerdictObject([]byte(candidate.raw))
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
 			}
-			valid = v
-			validCount++
+			continue
 		}
-		if validCount == 1 {
-			return valid, nil
+		canonical := canonicalReviewVerdict(v)
+		validCount++
+		if selected == nil {
+			selected = v
+			selectedSource = candidate.source
+			selectedCanonical = canonical
+			selectedRepair = candidate.repair
+			continue
 		}
-		if validCount > 1 {
-			return nil, fmt.Errorf("parse review verdict: found multiple valid ReviewVerdict JSON objects (raw length %d)", len(raw))
-		}
-		if firstErr != nil {
-			return nil, fmt.Errorf("parse review verdict: %w (raw length %d)", firstErr, len(raw))
+		if canonical != selectedCanonical {
+			recovery.RepairUsed = recovery.RepairUsed || candidate.repair || selectedRepair
+			recovery.RejectedReason = fmt.Sprintf("multiple conflicting valid ReviewVerdict candidates for %s", strategy)
+			return nil, recovery, fmt.Errorf("found multiple conflicting valid ReviewVerdict JSON objects")
 		}
 	}
+	recovery.CandidateCount = len(candidates)
+	if validCount == 0 {
+		if firstErr == nil {
+			firstErr = fmt.Errorf("no valid ReviewVerdict JSON object candidates")
+		}
+		recovery.RejectedReason = firstErr.Error()
+		return nil, recovery, firstErr
+	}
+	recovery.SelectedSource = selectedSource
+	recovery.RepairUsed = selectedRepair
+	recovery.Confidence = "high"
+	return selected, recovery, nil
+}
 
-	// Last resort: try the whole string.
-	v, err := decodeReviewVerdictObject([]byte(s))
-	if err != nil {
-		return nil, fmt.Errorf("parse review verdict: %w (raw length %d)", err, len(raw))
-	}
-	return v, nil
+func canonicalReviewVerdict(v *ReviewVerdict) string {
+	b, _ := json.Marshal(v)
+	return string(b)
 }
 
 func decodeReviewVerdictObject(data []byte) (*ReviewVerdict, error) {
@@ -1707,6 +1907,12 @@ func decodeReviewVerdictObject(data []byte) (*ReviewVerdict, error) {
 	if _, ok := fields["acceptance_criteria"]; !ok || raw.Acceptance == nil {
 		return nil, fmt.Errorf("missing required field acceptance_criteria")
 	}
+	if _, ok := fields["blocking_issues"]; !ok || raw.BlockingIssues == nil {
+		return nil, fmt.Errorf("missing required field blocking_issues")
+	}
+	if _, ok := fields["suggestions"]; !ok || raw.Suggestions == nil {
+		return nil, fmt.Errorf("missing required field suggestions")
+	}
 	v := &ReviewVerdict{
 		AllMet:         *raw.AllMet,
 		Summary:        strings.TrimSpace(*raw.Summary),
@@ -1738,10 +1944,23 @@ func decodeReviewVerdictObject(data []byte) (*ReviewVerdict, error) {
 			Reason:    strings.TrimSpace(*ac.Reason),
 		})
 	}
+	if v.AllMet {
+		if len(v.BlockingIssues) > 0 {
+			return nil, fmt.Errorf("unsafe ReviewVerdict: all_met true with blocking_issues")
+		}
+		for i, ac := range v.Acceptance {
+			if !ac.Met {
+				return nil, fmt.Errorf("unsafe ReviewVerdict: all_met true with acceptance_criteria[%d].met false", i)
+			}
+		}
+	}
 	return v, nil
 }
 
 func jsonValueKind(s string) string {
+	if s == "" {
+		return "empty"
+	}
 	switch s[0] {
 	case '[':
 		return "array"
@@ -1771,9 +1990,6 @@ func extractJSONObjects(s string) []string {
 				out = append(out, s[i:end+1])
 				i = end
 			}
-		}
-		if s[i] == '[' {
-			return nil
 		}
 	}
 	return out

@@ -553,7 +553,7 @@ func (p *harnessProvider) run(ctx context.Context, _ PipelineConfig, stage, work
 		}
 		return &StageResult{Result: stage + " done", Output: stage + " done"}, nil
 	case "review":
-		out := `{"all_met":true,"summary":"all criteria met","acceptance_criteria":[{"criterion":"Harness PR is opened.","met":true,"reason":"PR opened"}]}`
+		out := `{"all_met":true,"summary":"all criteria met","acceptance_criteria":[{"criterion":"Harness PR is opened.","met":true,"reason":"PR opened"}],"blocking_issues":[],"suggestions":[]}`
 		return &StageResult{Result: out, Output: out}, nil
 	default:
 		return &StageResult{Result: stage + " done", Output: stage + " done"}, nil

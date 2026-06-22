@@ -132,19 +132,19 @@ func runReviewStage(ctx context.Context, cfg PipelineConfig, agent codegen.Agent
 		return first, err
 	}
 
-	if verdict, perr := parseReviewVerdictResult(first); perr == nil {
-		return reviewStageSuccess(first, verdict), nil
+	if verdict, recovery, perr := extractReviewVerdictResult(first); perr == nil {
+		return reviewStageSuccess(first, verdict, recovery), nil
 	} else {
 		strictPrompt := buildStrictReviewRetryPrompt(first.Output, perr)
 		second, err := runAgentStageOnce(ctx, cfg, agent, "review", workDir, strictPrompt, opts...)
 		if err != nil {
 			return second, err
 		}
-		if verdict, retryErr := parseReviewVerdictResult(second); retryErr == nil {
-			return reviewStageSuccess(second, verdict), nil
+		if verdict, retryRecovery, retryErr := extractReviewVerdictResult(second); retryErr == nil {
+			return reviewStageSuccess(second, verdict, retryRecovery), nil
 		} else {
 			raw, rawTruncated := combineReviewRawOutputs(first.Output, second.Output)
-			second.ReviewOutput = reviewOutputDiagnostics(first.Output, perr, second.Output, retryErr, raw, rawTruncated)
+			second.ReviewOutput = reviewOutputDiagnostics(first.Output, perr, recovery, second.Output, retryErr, retryRecovery, raw, rawTruncated)
 			second.Output = raw
 			second.Result = strings.TrimSpace(raw)
 			return second, fmt.Errorf("%w: could not parse ReviewVerdict JSON object after strict retry: first attempt: %v; strict retry: %v; raw output length %d", ErrReviewVerdictInvalid, perr, retryErr, len(raw))
@@ -152,13 +152,19 @@ func runReviewStage(ctx context.Context, cfg PipelineConfig, agent codegen.Agent
 	}
 }
 
-func reviewStageSuccess(res *StageResult, verdict *ReviewVerdict) *StageResult {
+func reviewStageSuccess(res *StageResult, verdict *ReviewVerdict, recovery *ReviewRecovery) *StageResult {
 	if res == nil {
 		res = &StageResult{}
 	}
 	b, _ := json.Marshal(verdict)
 	res.StructuredOutput = b
 	res.Result = string(b)
+	if recovery != nil {
+		res.ReviewOutput = &ReviewOutputDiagnostics{
+			Status:   PipelineStatusCompleted,
+			Recovery: recovery,
+		}
+	}
 	return res
 }
 
@@ -180,7 +186,7 @@ func combineReviewRawOutputs(first, second string) (string, bool) {
 	return raw, truncated || combinedTruncated
 }
 
-func reviewOutputDiagnostics(first string, firstErr error, second string, secondErr error, combined string, combinedTruncated bool) *ReviewOutputDiagnostics {
+func reviewOutputDiagnostics(first string, firstErr error, firstRecovery *ReviewRecovery, second string, secondErr error, secondRecovery *ReviewRecovery, combined string, combinedTruncated bool) *ReviewOutputDiagnostics {
 	firstRaw, firstTruncated := truncateReviewOutput(first, reviewRawAttemptLimit)
 	secondRaw, secondTruncated := truncateReviewOutput(second, reviewRawAttemptLimit)
 	return &ReviewOutputDiagnostics{
@@ -190,9 +196,10 @@ func reviewOutputDiagnostics(first string, firstErr error, second string, second
 		CombinedTruncated: combinedTruncated,
 		LastError:         secondErr.Error(),
 		RecoveryHint:      "Manual review required: provider returned unparsable ReviewVerdict output after strict JSON retry.",
+		Recovery:          secondRecovery,
 		Attempts: []ReviewOutputAttempt{
-			{Name: "initial", Raw: firstRaw, Truncated: firstTruncated, Error: firstErr.Error()},
-			{Name: "strict_retry", Raw: secondRaw, Truncated: secondTruncated, Error: secondErr.Error()},
+			{Name: "initial", Raw: firstRaw, Truncated: firstTruncated, Error: firstErr.Error(), Recovery: firstRecovery},
+			{Name: "strict_retry", Raw: secondRaw, Truncated: secondTruncated, Error: secondErr.Error(), Recovery: secondRecovery},
 		},
 	}
 }
