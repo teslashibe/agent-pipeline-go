@@ -68,6 +68,10 @@ the checklist below.
   restart.
 - [ ] Verify logs and Slack messages do not expose Slack tokens, GitHub tokens,
   provider tokens, or raw secret environment values.
+- [ ] Create a read-only runtime monitor ServiceAccount/RoleBinding for the
+  deployed namespace if `agent_runtime_monitor_run` will execute in-cluster.
+- [ ] Confirm `kubectl auth can-i get` passes for pods, pods/log, deployments,
+  services, ingresses, PVCs, and events from the runtime monitor identity.
 
 ## Release Gate
 
@@ -83,8 +87,15 @@ the checklist below.
 - [ ] Confirm the live harness report records intake, scoping, handoff,
   pipeline command handling, PR/review state, approval, release handoff state
   transitions, and final pass/fail status.
+- [ ] Run the runtime monitor lane for the deployed candidate, normally with
+  `agent_runtime_monitor_run`, `app_selectors=app=agent-pipeline`, and
+  `qa_required_lanes=runtime_monitor` when Kubernetes health must block release
+  handoff.
+- [ ] Confirm the runtime monitor report includes pod, rollout, service,
+  ingress, PVC, event, log, health endpoint, and optional Flux evidence.
 - [ ] Confirm `agent_supervisor_run` reports no critical backend QA/runtime
-  findings or required live harness blockers before release handoff.
+  findings, required live harness blockers, or required runtime monitor
+  blockers before release handoff.
 - [ ] `go test ./...` passes with the no-live-credentials E2E harness.
 - [ ] `go vet ./...` passes.
 - [ ] `go build ./...` passes.
