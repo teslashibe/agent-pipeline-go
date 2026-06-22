@@ -338,9 +338,6 @@ func hasBlockingFinding(findings []QARuntimeFinding) bool {
 }
 
 func criticalQARuntimeFinding(finding QARuntimeFinding) bool {
-	if !finding.Blocking {
-		return false
-	}
 	return strings.EqualFold(strings.TrimSpace(finding.Severity), "critical")
 }
 

@@ -27,6 +27,7 @@ type BackendFocusArea struct {
 	Component         string   `json:"component"`
 	TargetPackages    []string `json:"target_packages,omitempty"`
 	TestFiles         []string `json:"test_files,omitempty"`
+	CoverageTerms     []string `json:"coverage_terms,omitempty"`
 	Focus             string   `json:"focus"`
 	RecommendedAction string   `json:"recommended_action,omitempty"`
 }
@@ -85,12 +86,12 @@ func DefaultBackendTestContract() BackendTestContract {
 		TargetPackages: []string{"./..."},
 		Commands:       DefaultBackendTestCommands(),
 		FocusAreas: []BackendFocusArea{
-			{Component: "intake", TargetPackages: []string{"."}, TestFiles: []string{"intake_service_test.go", "intake_commands_test.go", "intake_state_test.go"}, Focus: "intake service, authorization, idempotency, and state transitions", RecommendedAction: "keep intake service and command state-machine tests green"},
-			{Component: "scoped_ticket", TargetPackages: []string{"."}, TestFiles: []string{"scoped_ticket_test.go"}, Focus: "scoped ticket validation, generated issue body, and approval handoff", RecommendedAction: "cover scoped-ticket validation and approval transitions"},
-			{Component: "handoff", TargetPackages: []string{"."}, TestFiles: []string{"handoff_start_test.go", "handoff_test.go"}, Focus: "handoff validation, pipeline config creation, idempotency, and persistence", RecommendedAction: "cover handoff dry-run, duplicate action, and pipeline-start behavior"},
-			{Component: "pipeline_command", TargetPackages: []string{"."}, TestFiles: []string{"pipeline_commands_test.go"}, Focus: "pipeline command authorization, idempotency, approval, pause, cancel, resume, and recovery transitions", RecommendedAction: "cover privileged command handling and merge eligibility changes"},
-			{Component: "persistence", TargetPackages: []string{"."}, TestFiles: []string{"state_test.go"}, Focus: "pipeline state persistence, legacy JSON compatibility, QA/runtime report storage, and atomic writes", RecommendedAction: "cover state round trips and legacy state loading"},
-			{Component: "review_gate", TargetPackages: []string{"."}, TestFiles: []string{"qa_runtime_test.go", "supervisor_test.go"}, Focus: "QA/runtime report aggregation, supervisor readiness gates, and backend blockers", RecommendedAction: "cover required backend lane blockers in supervisor and merge eligibility tests"},
+			{Component: "intake", TargetPackages: []string{"."}, TestFiles: []string{"intake_service_test.go", "intake_commands_test.go", "intake_state_test.go"}, CoverageTerms: []string{"OpenOrResumeSlackThread", "duplicate", "not allowed", "WriteState"}, Focus: "intake service, authorization, idempotency, and state transitions", RecommendedAction: "keep intake service and command state-machine tests green"},
+			{Component: "scoped_ticket", TargetPackages: []string{"."}, TestFiles: []string{"scoped_ticket_test.go"}, CoverageTerms: []string{"FinalizeTicket", "ApproveTicket", "not allowed from state", "ReadyForDev"}, Focus: "scoped ticket validation, generated issue body, and approval handoff", RecommendedAction: "cover scoped-ticket validation and approval transitions"},
+			{Component: "handoff", TargetPackages: []string{"."}, TestFiles: []string{"handoff_start_test.go", "handoff_test.go"}, CoverageTerms: []string{"DryRun", "duplicate", "not allowed from state", "ensureRemoteBranchReady"}, Focus: "handoff validation, pipeline config creation, idempotency, and persistence", RecommendedAction: "cover handoff dry-run, duplicate action, and pipeline-start behavior"},
+			{Component: "pipeline_command", TargetPackages: []string{"."}, TestFiles: []string{"pipeline_commands_test.go"}, CoverageTerms: []string{"not allowed", "duplicate", "PipelineCommandRecover", "EvaluatePipelineMergeEligibility"}, Focus: "pipeline command authorization, idempotency, approval, pause, cancel, resume, and recovery transitions", RecommendedAction: "cover privileged command handling and merge eligibility changes"},
+			{Component: "persistence", TargetPackages: []string{"."}, TestFiles: []string{"state_test.go"}, CoverageTerms: []string{"WriteState", "ReadState", "legacy", "AppendQARuntimeReport"}, Focus: "pipeline state persistence, legacy JSON compatibility, QA/runtime report storage, and atomic writes", RecommendedAction: "cover state round trips and legacy state loading"},
+			{Component: "review_gate", TargetPackages: []string{"."}, TestFiles: []string{"qa_runtime_test.go", "supervisor_test.go"}, CoverageTerms: []string{"EvaluateQARuntimeGate", "EvaluateSupervisor", "QARuntimeLaneBackendTest", "critical"}, Focus: "QA/runtime report aggregation, supervisor readiness gates, and backend blockers", RecommendedAction: "cover required backend lane blockers in supervisor and merge eligibility tests"},
 		},
 	}
 }
@@ -188,9 +189,12 @@ func RunBackendTestLane(ctx context.Context, cfg BackendTestConfig) (QARuntimeRe
 func validateBackendFocusTests(repoDir string, focusAreas []BackendFocusArea) []QARuntimeFinding {
 	var findings []QARuntimeFinding
 	for _, focus := range focusAreas {
+		var combined strings.Builder
+		readFiles := []string{}
 		for _, file := range focus.TestFiles {
 			path := filepath.Join(repoDir, file)
-			if _, err := os.Stat(path); err != nil {
+			data, err := os.ReadFile(path)
+			if err != nil {
 				findings = append(findings, QARuntimeFinding{
 					Severity:          "warning",
 					Title:             fmt.Sprintf("Missing backend state-machine test file: %s", file),
@@ -200,7 +204,27 @@ func validateBackendFocusTests(repoDir string, focusAreas []BackendFocusArea) []
 					Evidence:          err.Error(),
 					RecommendedAction: firstNonEmptyIntake(focus.RecommendedAction, "add focused backend coverage for this component"),
 				})
+				continue
 			}
+			readFiles = append(readFiles, file)
+			combined.WriteByte('\n')
+			combined.Write(data)
+		}
+		content := strings.ToLower(combined.String())
+		for _, term := range focus.CoverageTerms {
+			term = strings.TrimSpace(term)
+			if term == "" || strings.Contains(content, strings.ToLower(term)) {
+				continue
+			}
+			findings = append(findings, QARuntimeFinding{
+				Severity:          "warning",
+				Title:             fmt.Sprintf("Backend state-machine coverage term missing: %s", term),
+				Detail:            focus.Focus,
+				Component:         focus.Component,
+				File:              strings.Join(readFiles, ","),
+				Evidence:          fmt.Sprintf("expected %q in %s", term, firstNonEmptyIntake(strings.Join(readFiles, ","), strings.Join(focus.TestFiles, ","))),
+				RecommendedAction: firstNonEmptyIntake(focus.RecommendedAction, "add focused backend coverage for this component"),
+			})
 		}
 	}
 	return findings

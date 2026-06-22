@@ -187,7 +187,6 @@ func TestEvaluateSupervisorBlocksCriticalBackendFinding(t *testing.T) {
 					Severity:  "critical",
 					Title:     "go test failed",
 					Component: "backend_commands",
-					Blocking:  true,
 				}},
 			}}},
 		}},

@@ -22,7 +22,7 @@ func TestDefaultBackendTestContractDefinesCommandsAndFocusAreas(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for _, focus := range contract.FocusAreas {
-		seen[focus.Component] = len(focus.TestFiles) > 0 && focus.Focus != "" && focus.RecommendedAction != ""
+		seen[focus.Component] = len(focus.TestFiles) > 0 && len(focus.CoverageTerms) > 0 && focus.Focus != "" && focus.RecommendedAction != ""
 	}
 	for _, component := range []string{"intake", "scoped_ticket", "handoff", "pipeline_command", "persistence", "review_gate"} {
 		if !seen[component] {
@@ -89,12 +89,13 @@ func TestRunBackendTestLaneReportsMissingCoverageWarnings(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	mustWriteFile(t, filepath.Join(dir, "intake_service_test.go"))
+	mustWriteFile(t, filepath.Join(dir, "intake_service_test.go"), "OpenOrResumeSlackThread duplicate")
 	report, err := RunBackendTestLane(context.Background(), BackendTestConfig{
 		RepoDir: dir,
 		FocusAreas: []BackendFocusArea{{
 			Component:         "intake",
 			TestFiles:         []string{"intake_service_test.go", "missing_state_test.go"},
+			CoverageTerms:     []string{"OpenOrResumeSlackThread", "duplicate"},
 			Focus:             "intake state transitions",
 			RecommendedAction: "add missing state tests",
 		}},
@@ -114,20 +115,50 @@ func TestRunBackendTestLaneReportsMissingCoverageWarnings(t *testing.T) {
 	}
 }
 
+func TestRunBackendTestLaneReportsPlaceholderCoverageWarnings(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	mustWriteFile(t, filepath.Join(dir, "pipeline_commands_test.go"), "package pipeline\n")
+	report, err := RunBackendTestLane(context.Background(), BackendTestConfig{
+		RepoDir: dir,
+		FocusAreas: []BackendFocusArea{{
+			Component:         "pipeline_command",
+			TestFiles:         []string{"pipeline_commands_test.go"},
+			CoverageTerms:     []string{"not allowed", "duplicate", "EvaluatePipelineMergeEligibility"},
+			Focus:             "pipeline command authorization, idempotency, and merge eligibility",
+			RecommendedAction: "add command state-machine tests",
+		}},
+		Commands: []string{"go test ./..."},
+		Executor: BackendCommandExecutorFunc(func(_ context.Context, _ string, command string) (BackendCommandResult, error) {
+			return BackendCommandResult{Command: command, ExitCode: 0, Output: "ok"}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("RunBackendTestLane: %v", err)
+	}
+	if report.Status != QARuntimeReportWarning || len(report.Findings) != 3 {
+		t.Fatalf("report = %#v, want three coverage warnings", report)
+	}
+	if !strings.Contains(report.Findings[0].Evidence, "pipeline_commands_test.go") {
+		t.Fatalf("finding evidence = %#v", report.Findings[0])
+	}
+}
+
 func backendLaneFixtureDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	for _, focus := range DefaultBackendTestContract().FocusAreas {
 		for _, file := range focus.TestFiles {
-			mustWriteFile(t, filepath.Join(dir, file))
+			mustWriteFile(t, filepath.Join(dir, file), strings.Join(focus.CoverageTerms, "\n"))
 		}
 	}
 	return dir
 }
 
-func mustWriteFile(t *testing.T, path string) {
+func mustWriteFile(t *testing.T, path, body string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte("package pipeline\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("package pipeline\n"+body+"\n"), 0o644); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
