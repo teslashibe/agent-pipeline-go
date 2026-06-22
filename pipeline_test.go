@@ -161,6 +161,181 @@ func TestBuildPRContentTruncationIsDeterministic(t *testing.T) {
 	}
 }
 
+func TestBuildPRContentStripsPlanningTranscript(t *testing.T) {
+	t.Parallel()
+
+	plan := `OpenAI Codex v0.141.0
+--------
+workdir: /tmp/work
+model: gpt-5
+provider: openai
+approval: never
+sandbox: read-only
+session id: 123
+--------
+user
+You are planning the implementation of GitHub issue #47 in the repository teslashibe/agent-pipeline-go.
+
+ISSUE TITLE: Clean generated PR bodies
+
+ISSUE BODY:
+## User Stories
+- As a <role>, I want <goal>, so that <benefit>.
+
+STRICT CONSTRAINTS:
+- This is planning only.
+
+OUTPUT FORMAT
+## User Stories
+- US 1: As a <role>, I want <goal>, so that <benefit>.
+
+## Acceptance Criteria
+- [ ] AC 1: <criterion>
+
+codex
+## User Stories
+- US 1: As a reviewer, I want clean PR bodies, so that review is faster.
+
+## Acceptance Criteria
+- [ ] AC 1: Strip raw provider transcripts from generated PR bodies.
+
+## Implementation Plan
+1. Sanitize the generated plan before rendering the PR body.
+2. Add regression tests.`
+
+	content := buildPRContent(&Issue{Number: 47, Title: "Clean generated PR bodies"}, plan, "agent-codex-47-1", ProviderCodex)
+
+	for _, bad := range []string{
+		"OpenAI Codex",
+		"workdir:",
+		"ISSUE TITLE:",
+		"STRICT CONSTRAINTS:",
+		"OUTPUT FORMAT",
+		"As a <role>",
+		"<criterion>",
+		"session id:",
+	} {
+		if strings.Contains(content.Body, bad) {
+			t.Fatalf("body leaked %q:\n%s", bad, content.Body)
+		}
+	}
+	for _, want := range []string{
+		"- US 1: As a reviewer, I want clean PR bodies, so that review is faster.",
+		"- [ ] AC 1: Strip raw provider transcripts from generated PR bodies.",
+		"1. Sanitize the generated plan before rendering the PR body.",
+	} {
+		if !strings.Contains(content.Body, want) {
+			t.Fatalf("body missing %q:\n%s", want, content.Body)
+		}
+	}
+}
+
+func TestBuildPRContentStripsPlaceholders(t *testing.T) {
+	t.Parallel()
+
+	plan := `## User Stories
+- US 1: As a <role>, I want <goal>, so that <benefit>.
+(add one bullet per user story)
+- US 2: As a maintainer, I want useful generated PR bodies, so that handoff stays readable.
+
+## Acceptance Criteria
+- [ ] AC 1: <criterion>
+(add one bullet per acceptance criterion extracted from the issue)
+- [ ] AC 2: Generated PR bodies omit placeholder template text.
+
+## Implementation Plan
+<numbered steps referencing concrete file paths and components>
+1. Filter placeholders from rendered sections.
+
+## Risks
+- <risk>`
+
+	content := buildPRContent(&Issue{Number: 47, Title: "Clean generated PR bodies"}, plan, "agent-codex-47-1", ProviderCodex)
+
+	for _, bad := range []string{"<role>", "<goal>", "<benefit>", "<criterion>", "add one bullet", "<numbered steps", "<risk>"} {
+		if strings.Contains(content.Body, bad) {
+			t.Fatalf("body leaked placeholder %q:\n%s", bad, content.Body)
+		}
+	}
+	for _, want := range []string{
+		"- US 2: As a maintainer, I want useful generated PR bodies, so that handoff stays readable.",
+		"- [ ] AC 2: Generated PR bodies omit placeholder template text.",
+		"1. Filter placeholders from rendered sections.",
+	} {
+		if !strings.Contains(content.Body, want) {
+			t.Fatalf("body missing %q:\n%s", want, content.Body)
+		}
+	}
+}
+
+func TestBuildPRContentMissingUserStoriesFallsBackToIssueThenNote(t *testing.T) {
+	t.Parallel()
+
+	issue := &Issue{
+		Number: 47,
+		Title:  "Clean generated PR bodies",
+		Body: `## User Stories
+- As a reviewer, I want issue-derived user stories, so that missing plan sections are still useful.
+
+## Acceptance Criteria
+- [ ] Keep PR bodies concise.`,
+	}
+	content := buildPRContent(issue, "## Implementation Plan\n1. Build sanitized PR content.", "agent-codex-47-1", ProviderCodex)
+	for _, want := range []string{
+		"- As a reviewer, I want issue-derived user stories, so that missing plan sections are still useful.",
+		"- [ ] Keep PR bodies concise.",
+	} {
+		if !strings.Contains(content.Body, want) {
+			t.Fatalf("body missing issue fallback %q:\n%s", want, content.Body)
+		}
+	}
+
+	missing := buildPRContent(&Issue{Number: 48, Title: "No stories"}, "## Implementation Plan\n1. Build sanitized PR content.", "agent-codex-48-1", ProviderCodex)
+	if strings.Contains(missing.Body, "(see Implementation Plan below)") {
+		t.Fatalf("body used old placeholder fallback:\n%s", missing.Body)
+	}
+	if !strings.Contains(missing.Body, "- Not provided.") {
+		t.Fatalf("body missing not provided note:\n%s", missing.Body)
+	}
+}
+
+func TestBuildPRContentOverflowUsesSanitizedPlanOnly(t *testing.T) {
+	t.Parallel()
+
+	plan := `OpenAI Codex v0.141.0
+workdir: /tmp/work
+## User Stories
+- US 1: As a reviewer, I want clean overflow comments, so that audit records stay readable.
+
+## Acceptance Criteria
+- [ ] AC 1: Bound overflow comments.
+
+## Implementation Plan
+` + strings.Repeat("1. sanitized implementation detail\n", 4000)
+
+	content := buildPRContent(&Issue{Number: 47, Title: "Clean generated PR bodies"}, plan, "agent-codex-47-1", ProviderCodex)
+	if content.OverflowComment == "" {
+		t.Fatal("expected overflow comment")
+	}
+	if len(content.Body) > githubMarkdownBodyCap {
+		t.Fatalf("body length = %d, want <= %d", len(content.Body), githubMarkdownBodyCap)
+	}
+	if len(content.OverflowComment) > prOverflowDetailBudget {
+		t.Fatalf("overflow length = %d, want <= %d", len(content.OverflowComment), prOverflowDetailBudget)
+	}
+	for _, bad := range []string{"OpenAI Codex", "workdir:", "ISSUE BODY:", "STRICT CONSTRAINTS:"} {
+		if strings.Contains(content.Body, bad) || strings.Contains(content.OverflowComment, bad) {
+			t.Fatalf("content leaked transcript marker %q:\nBODY:\n%s\nCOMMENT:\n%s", bad, content.Body, content.OverflowComment)
+		}
+	}
+	if !strings.Contains(content.Body, "posted as a bounded PR comment") {
+		t.Fatalf("body missing overflow note:\n%s", content.Body)
+	}
+	if !strings.Contains(content.OverflowComment, truncatedOverflowMarker) {
+		t.Fatalf("overflow missing truncation marker:\n%s", content.OverflowComment)
+	}
+}
+
 func stringsContainsAll(s string, parts ...string) bool {
 	for _, p := range parts {
 		if !strings.Contains(s, p) {
