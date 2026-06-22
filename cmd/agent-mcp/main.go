@@ -77,7 +77,7 @@ func registerTools(s *server.MCPServer) {
 	s.AddTool(mcp.NewTool("agent_pipeline_command",
 		mcp.WithDescription("Apply an audited pipeline command shared with Slack actions."),
 		mcp.WithString("pipeline_id", mcp.Required()),
-		mcp.WithString("command", mcp.Required(), mcp.Enum("approve", "request_changes", "pause", "cancel", "resume")),
+		mcp.WithString("command", mcp.Required(), mcp.Enum("approve", "request_changes", "pause", "cancel", "resume", "recover")),
 		mcp.WithString("action_id"),
 		mcp.WithString("body"),
 		mcp.WithString("slack_user_id"),

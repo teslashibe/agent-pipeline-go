@@ -229,6 +229,13 @@ td:nth-child(8) {
   border-color: #e9d5ff;
 }
 
+.status-manual_review,
+.status-provider_output {
+  color: #7c2d12;
+  background: #ffedd5;
+  border-color: #fed7aa;
+}
+
 .status-draft,
 .status-cancelled,
 .status-queued,

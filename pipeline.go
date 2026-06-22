@@ -74,9 +74,9 @@ type PipelineState struct {
 	ID             string     `json:"pipeline_id"`
 	Repo           string     `json:"repo"`
 	Issue          int        `json:"issue"`
-	Status         string     `json:"status"` // running | completed | failed | cancelled
+	Status         string     `json:"status"` // running | completed | failed | cancelled | paused | manual_review | recovered
 	PreviousStatus string     `json:"previous_status,omitempty"`
-	Stage          string     `json:"stage"` // plan | code | review | fix | pr | done
+	Stage          string     `json:"stage"` // plan | code | review | fix | manual_review | pr | done
 	Iteration      int        `json:"iteration,omitempty"`
 	Version        int        `json:"version,omitempty"`
 	StartedAt      time.Time  `json:"started_at"`
@@ -93,7 +93,10 @@ type PipelineState struct {
 
 	Review *ReviewVerdict `json:"review,omitempty"`
 
-	ReviewRawOutput string `json:"review_raw_output,omitempty"`
+	ReviewRawOutput string                   `json:"review_raw_output,omitempty"`
+	ReviewOutput    *ReviewOutputDiagnostics `json:"review_output,omitempty"`
+	FailureKind     string                   `json:"failure_kind,omitempty"`
+	Recovery        *PipelineRecovery        `json:"recovery,omitempty"`
 
 	Error string `json:"error,omitempty"`
 
@@ -110,6 +113,49 @@ type PipelineState struct {
 	// WorkerPID is the OS PID of the detached worker subprocess running this
 	// pipeline. Persisted so a restarted MCP server can cancel the pipeline.
 	WorkerPID int `json:"worker_pid,omitempty"`
+}
+
+const (
+	PipelineStatusRunning      = "running"
+	PipelineStatusCompleted    = "completed"
+	PipelineStatusFailed       = "failed"
+	PipelineStatusPaused       = "paused"
+	PipelineStatusCancelled    = "cancelled"
+	PipelineStatusManualReview = "manual_review"
+	PipelineStatusRecovered    = "recovered"
+
+	PipelineFailureProviderOutput = "provider_output"
+)
+
+const (
+	reviewRawAttemptLimit   = 12000
+	reviewRawCombinedLimit  = 24000
+	reviewRawTruncateMarker = "\n[truncated: review output exceeded state budget]"
+)
+
+type ReviewOutputDiagnostics struct {
+	FailureKind       string                `json:"failure_kind,omitempty"`
+	Status            string                `json:"status,omitempty"`
+	Attempts          []ReviewOutputAttempt `json:"attempts,omitempty"`
+	CombinedRaw       string                `json:"combined_raw,omitempty"`
+	CombinedTruncated bool                  `json:"combined_truncated,omitempty"`
+	LastError         string                `json:"last_error,omitempty"`
+	RecoveryHint      string                `json:"recovery_hint,omitempty"`
+}
+
+type ReviewOutputAttempt struct {
+	Name      string `json:"name"`
+	Raw       string `json:"raw,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type PipelineRecovery struct {
+	Status      string    `json:"status,omitempty"`
+	Actor       string    `json:"actor,omitempty"`
+	Source      string    `json:"source,omitempty"`
+	RecoveredAt time.Time `json:"recovered_at,omitempty"`
+	Note        string    `json:"note,omitempty"`
 }
 
 // HandoffDiagnostics captures the local and GitHub branch state observed when
@@ -403,7 +449,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	}
 	fail := func(stage, msg string) {
 		store.mu.Lock()
-		state.Status = "failed"
+		state.Status = PipelineStatusFailed
 		state.Stage = stage
 		state.Error = msg
 		now := time.Now()
@@ -421,7 +467,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	pause := func(stage, msg string) {
 		store.mu.Lock()
 		state.PreviousStatus = state.Status
-		state.Status = "paused"
+		state.Status = PipelineStatusPaused
 		state.Stage = stage
 		state.Error = msg
 		state.UpdatedAt = time.Now()
@@ -431,9 +477,34 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		persist()
 		log.Printf("pipeline %s paused at %s: %s (resume with agent_pipeline_resume)", state.ID, stage, msg)
 	}
+	manualReviewGate := func(msg string, res *StageResult) {
+		store.mu.Lock()
+		state.PreviousStatus = state.Status
+		state.Status = PipelineStatusManualReview
+		state.Stage = "manual_review"
+		state.FailureKind = PipelineFailureProviderOutput
+		state.Error = msg
+		if res != nil {
+			recordReviewOutputFailure(state, res, errors.New(msg))
+		}
+		now := time.Now()
+		state.EndedAt = &now
+		state.UpdatedAt = now
+		state.Checks = &PipelineCheckSummary{
+			Status:         PipelineStatusManualReview,
+			Failed:         true,
+			EvaluatedAt:    now,
+			BlockingReason: "review provider output could not be parsed; manual review required",
+		}
+		state.MergeEligibility = EvaluatePipelineMergeEligibility(state, now)
+		recordPipelineEvent(state, PipelineEventManualReview, msg, now)
+		store.mu.Unlock()
+		persist()
+		log.Printf("pipeline %s requires manual review: %s", state.ID, msg)
+	}
 	finish := func() {
 		store.mu.Lock()
-		state.Status = "completed"
+		state.Status = PipelineStatusCompleted
 		state.Stage = "done"
 		now := time.Now()
 		state.EndedAt = &now
@@ -450,7 +521,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	cancelled := func() bool {
 		if ctx.Err() != nil {
 			store.mu.Lock()
-			state.Status = "cancelled"
+			state.Status = PipelineStatusCancelled
 			now := time.Now()
 			state.EndedAt = &now
 			state.UpdatedAt = now
@@ -621,7 +692,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		if err != nil {
 			if reviewResult != nil {
 				store.mu.Lock()
-				state.ReviewRawOutput = reviewResult.Output
+				recordReviewOutputFailure(state, reviewResult, err)
 				store.mu.Unlock()
 				persist()
 			}
@@ -630,6 +701,10 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			}
 			if errors.Is(err, ErrRateLimited) {
 				pause("review", fmt.Sprintf("review run (iter %d) rate-limited: %v", iter, err))
+				return
+			}
+			if errors.Is(err, ErrReviewVerdictInvalid) {
+				manualReviewGate(fmt.Sprintf("review provider output (iter %d): %v", iter, err), reviewResult)
 				return
 			}
 			fail("review", fmt.Sprintf("review run (iter %d): %v", iter, err))
@@ -641,11 +716,11 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			log.Printf("pipeline %s: parse review verdict (iter %d): %v", state.ID, iter, perr)
 			if reviewResult != nil {
 				store.mu.Lock()
-				state.ReviewRawOutput = reviewResult.Output
+				recordReviewOutputFailure(state, reviewResult, perr)
 				store.mu.Unlock()
 				persist()
 			}
-			fail("review", fmt.Sprintf("retryable review failure (iter %d): could not parse ReviewVerdict JSON object: %v", iter, perr))
+			manualReviewGate(fmt.Sprintf("review provider output (iter %d): could not parse ReviewVerdict JSON object: %v", iter, perr), reviewResult)
 			return
 		}
 		store.mu.Lock()
@@ -729,6 +804,41 @@ func summarizePipelineChecks(verdict *ReviewVerdict, now time.Time) *PipelineChe
 		Failed:         true,
 		EvaluatedAt:    now,
 		BlockingReason: reason,
+	}
+}
+
+func recordReviewOutputFailure(state *PipelineState, res *StageResult, err error) {
+	if state == nil {
+		return
+	}
+	if res != nil {
+		state.ReviewRawOutput = res.Output
+		if res.ReviewOutput != nil {
+			state.ReviewOutput = res.ReviewOutput
+		}
+	}
+	if state.ReviewOutput == nil {
+		raw := ""
+		if res != nil {
+			raw = res.Output
+		}
+		raw, truncated := truncateReviewOutput(raw, reviewRawCombinedLimit)
+		state.ReviewOutput = &ReviewOutputDiagnostics{
+			FailureKind:       PipelineFailureProviderOutput,
+			Status:            PipelineStatusManualReview,
+			CombinedRaw:       raw,
+			CombinedTruncated: truncated,
+			RecoveryHint:      "Manual review required: provider returned unparsable ReviewVerdict output.",
+		}
+	}
+	state.ReviewOutput.FailureKind = PipelineFailureProviderOutput
+	state.ReviewOutput.Status = PipelineStatusManualReview
+	if err != nil {
+		state.ReviewOutput.LastError = err.Error()
+	}
+	state.FailureKind = PipelineFailureProviderOutput
+	if state.ReviewRawOutput == "" && state.ReviewOutput.CombinedRaw != "" {
+		state.ReviewRawOutput = state.ReviewOutput.CombinedRaw
 	}
 }
 
@@ -1482,7 +1592,8 @@ func buildReviewIterationComment(v *ReviewVerdict, iteration int) string {
 // scraping the text result.
 func parseReviewVerdictResult(res *StageResult) (*ReviewVerdict, error) {
 	if res != nil && len(res.StructuredOutput) > 0 {
-		if v, err := decodeReviewVerdictObject(res.StructuredOutput); err == nil {
+		v, err := decodeReviewVerdictObject(res.StructuredOutput)
+		if err == nil {
 			return v, nil
 		}
 	}
@@ -1525,11 +1636,30 @@ func parseReviewVerdict(raw string) (*ReviewVerdict, error) {
 		return nil, fmt.Errorf("parse review verdict: expected JSON object, got array (raw length %d)", len(raw))
 	}
 
-	if candidate, ok := extractFirstJSONObject(s); ok {
-		if v, err := decodeReviewVerdictObject([]byte(candidate)); err == nil {
-			return v, nil
-		} else {
-			return nil, fmt.Errorf("parse review verdict: %w (raw length %d)", err, len(raw))
+	candidates := extractJSONObjects(s)
+	if len(candidates) > 0 {
+		var valid *ReviewVerdict
+		var firstErr error
+		validCount := 0
+		for _, candidate := range candidates {
+			v, err := decodeReviewVerdictObject([]byte(candidate))
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			valid = v
+			validCount++
+		}
+		if validCount == 1 {
+			return valid, nil
+		}
+		if validCount > 1 {
+			return nil, fmt.Errorf("parse review verdict: found multiple valid ReviewVerdict JSON objects (raw length %d)", len(raw))
+		}
+		if firstErr != nil {
+			return nil, fmt.Errorf("parse review verdict: %w (raw length %d)", firstErr, len(raw))
 		}
 	}
 
@@ -1549,11 +1679,61 @@ func decodeReviewVerdictObject(data []byte) (*ReviewVerdict, error) {
 	if s[0] != '{' {
 		return nil, fmt.Errorf("expected JSON object for ReviewVerdict, got %s", jsonValueKind(s))
 	}
-	var v ReviewVerdict
-	if err := json.Unmarshal([]byte(s), &v); err != nil {
+	var raw struct {
+		AllMet         *bool             `json:"all_met"`
+		Summary        *string           `json:"summary"`
+		Acceptance     []json.RawMessage `json:"acceptance_criteria"`
+		BlockingIssues []string          `json:"blocking_issues"`
+		Suggestions    []string          `json:"suggestions"`
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(s), &fields); err != nil {
 		return nil, err
 	}
-	return &v, nil
+	if err := json.Unmarshal([]byte(s), &raw); err != nil {
+		return nil, err
+	}
+	if _, ok := fields["all_met"]; !ok || raw.AllMet == nil {
+		return nil, fmt.Errorf("missing required field all_met")
+	}
+	if _, ok := fields["summary"]; !ok || raw.Summary == nil || strings.TrimSpace(*raw.Summary) == "" {
+		return nil, fmt.Errorf("missing required field summary")
+	}
+	if _, ok := fields["acceptance_criteria"]; !ok || raw.Acceptance == nil {
+		return nil, fmt.Errorf("missing required field acceptance_criteria")
+	}
+	v := &ReviewVerdict{
+		AllMet:         *raw.AllMet,
+		Summary:        strings.TrimSpace(*raw.Summary),
+		Acceptance:     []ACAssessment{},
+		BlockingIssues: raw.BlockingIssues,
+		Suggestions:    raw.Suggestions,
+	}
+	for i, item := range raw.Acceptance {
+		var ac struct {
+			Criterion *string `json:"criterion"`
+			Met       *bool   `json:"met"`
+			Reason    *string `json:"reason"`
+		}
+		if err := json.Unmarshal(item, &ac); err != nil {
+			return nil, fmt.Errorf("acceptance_criteria[%d]: %w", i, err)
+		}
+		if ac.Criterion == nil || strings.TrimSpace(*ac.Criterion) == "" {
+			return nil, fmt.Errorf("acceptance_criteria[%d]: missing required field criterion", i)
+		}
+		if ac.Met == nil {
+			return nil, fmt.Errorf("acceptance_criteria[%d]: missing required field met", i)
+		}
+		if ac.Reason == nil || strings.TrimSpace(*ac.Reason) == "" {
+			return nil, fmt.Errorf("acceptance_criteria[%d]: missing required field reason", i)
+		}
+		v.Acceptance = append(v.Acceptance, ACAssessment{
+			Criterion: strings.TrimSpace(*ac.Criterion),
+			Met:       *ac.Met,
+			Reason:    strings.TrimSpace(*ac.Reason),
+		})
+	}
+	return v, nil
 }
 
 func jsonValueKind(s string) string {
@@ -1578,18 +1758,20 @@ func jsonValueKind(s string) string {
 	return fmt.Sprintf("value starting with %q", s[0])
 }
 
-func extractFirstJSONObject(s string) (string, bool) {
+func extractJSONObjects(s string) []string {
+	var out []string
 	for i := 0; i < len(s); i++ {
 		if s[i] == '{' {
 			if end, ok := matchClosingJSON(s, i, '{', '}'); ok {
-				return s[i : end+1], true
+				out = append(out, s[i:end+1])
+				i = end
 			}
 		}
 		if s[i] == '[' {
-			return "", false
+			return nil
 		}
 	}
-	return "", false
+	return out
 }
 
 func matchClosingJSON(s string, start int, open, close byte) (int, bool) {

@@ -33,6 +33,7 @@ type StageResult struct {
 	StructuredOutput json.RawMessage
 	ExitCode         int
 	Output           string
+	ReviewOutput     *ReviewOutputDiagnostics
 }
 
 var ErrRateLimited = errors.New("agent: rate limited")
@@ -132,7 +133,7 @@ func runReviewStage(ctx context.Context, cfg PipelineConfig, agent codegen.Agent
 	if verdict, perr := parseReviewVerdictResult(first); perr == nil {
 		return reviewStageSuccess(first, verdict), nil
 	} else {
-		strictPrompt := prompt + strictReviewJSONRetryInstructions
+		strictPrompt := buildStrictReviewRetryPrompt(first.Output, perr)
 		second, err := runAgentStageOnce(ctx, cfg, agent, "review", workDir, strictPrompt, opts...)
 		if err != nil {
 			return second, err
@@ -140,7 +141,8 @@ func runReviewStage(ctx context.Context, cfg PipelineConfig, agent codegen.Agent
 		if verdict, retryErr := parseReviewVerdictResult(second); retryErr == nil {
 			return reviewStageSuccess(second, verdict), nil
 		} else {
-			raw := combineReviewRawOutputs(first.Output, second.Output)
+			raw, rawTruncated := combineReviewRawOutputs(first.Output, second.Output)
+			second.ReviewOutput = reviewOutputDiagnostics(first.Output, perr, second.Output, retryErr, raw, rawTruncated)
 			second.Output = raw
 			second.Result = strings.TrimSpace(raw)
 			return second, fmt.Errorf("%w: could not parse ReviewVerdict JSON object after strict retry: first attempt: %v; strict retry: %v; raw output length %d", ErrReviewVerdictInvalid, perr, retryErr, len(raw))
@@ -158,26 +160,77 @@ func reviewStageSuccess(res *StageResult, verdict *ReviewVerdict) *StageResult {
 	return res
 }
 
-func combineReviewRawOutputs(first, second string) string {
+func combineReviewRawOutputs(first, second string) (string, bool) {
+	first, firstTruncated := truncateReviewOutput(first, reviewRawAttemptLimit)
+	second, secondTruncated := truncateReviewOutput(second, reviewRawAttemptLimit)
 	first = strings.TrimSpace(first)
 	second = strings.TrimSpace(second)
+	truncated := firstTruncated || secondTruncated
+	var raw string
 	if first == "" {
-		return second
+		raw = second
+	} else if second == "" {
+		raw = first
+	} else {
+		raw = first + "\n\n--- strict review retry raw output ---\n\n" + second
 	}
-	if second == "" {
-		return first
-	}
-	return first + "\n\n--- strict review retry raw output ---\n\n" + second
+	raw, combinedTruncated := truncateReviewOutput(raw, reviewRawCombinedLimit)
+	return raw, truncated || combinedTruncated
 }
 
-const strictReviewJSONRetryInstructions = `
+func reviewOutputDiagnostics(first string, firstErr error, second string, secondErr error, combined string, combinedTruncated bool) *ReviewOutputDiagnostics {
+	firstRaw, firstTruncated := truncateReviewOutput(first, reviewRawAttemptLimit)
+	secondRaw, secondTruncated := truncateReviewOutput(second, reviewRawAttemptLimit)
+	return &ReviewOutputDiagnostics{
+		FailureKind:       PipelineFailureProviderOutput,
+		Status:            PipelineStatusManualReview,
+		CombinedRaw:       combined,
+		CombinedTruncated: combinedTruncated,
+		LastError:         secondErr.Error(),
+		RecoveryHint:      "Manual review required: provider returned unparsable ReviewVerdict output after strict JSON retry.",
+		Attempts: []ReviewOutputAttempt{
+			{Name: "initial", Raw: firstRaw, Truncated: firstTruncated, Error: firstErr.Error()},
+			{Name: "strict_retry", Raw: secondRaw, Truncated: secondTruncated, Error: secondErr.Error()},
+		},
+	}
+}
 
-The previous review response was not a valid ReviewVerdict JSON object.
+func truncateReviewOutput(s string, max int) (string, bool) {
+	s = strings.TrimSpace(s)
+	if max <= 0 {
+		return s, false
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s, false
+	}
+	marker := []rune(reviewRawTruncateMarker)
+	keep := max - len(marker)
+	if keep < 0 {
+		keep = max
+		marker = nil
+	}
+	return string(runes[:keep]) + string(marker), true
+}
+
+func buildStrictReviewRetryPrompt(raw string, parseErr error) string {
+	raw, _ = truncateReviewOutput(raw, 8000)
+	return fmt.Sprintf(`The previous review response was not a valid ReviewVerdict JSON object.
+
+Parse error:
+%s
+
+Previous response:
+%s
+
 Retry now with exactly one top-level JSON object and nothing else:
 - Do not return an array, string, number, boolean, or null.
 - Do not wrap the object in markdown fences or prose.
 - Use exactly these top-level fields: all_met, summary, acceptance_criteria, blocking_issues, suggestions.
-`
+- Include all required fields. Use an empty array only when the field is required and there are no items.
+- Set all_met to true ONLY if every acceptance criterion is fully met.
+`, parseErr, raw)
+}
 
 func runAgentStageOnce(ctx context.Context, cfg PipelineConfig, agent codegen.Agent, stage, workDir, prompt string, opts ...codegen.RunOption) (*StageResult, error) {
 	res, err := agent.Run(ctx, prompt, workDir, opts...)

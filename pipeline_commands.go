@@ -14,6 +14,7 @@ const (
 	PipelineCommandPause          PipelineCommand = "pause"
 	PipelineCommandCancel         PipelineCommand = "cancel"
 	PipelineCommandResume         PipelineCommand = "resume"
+	PipelineCommandRecover        PipelineCommand = "recover"
 )
 
 const (
@@ -136,11 +137,25 @@ func HandlePipelineCommand(state *PipelineState, input PipelineCommandInput) (Pi
 		recordPipelineEvent(state, PipelineEventCancelled, state.Error, now)
 		result.Cancel = true
 	case PipelineCommandResume:
-		state.Status = "running"
+		state.Status = PipelineStatusRunning
 		state.Error = ""
 		state.EndedAt = nil
 		recordPipelineEvent(state, PipelineEventStageChanged, "pipeline resume requested from Slack", now)
 		result.Resume = true
+	case PipelineCommandRecover:
+		state.Status = PipelineStatusRecovered
+		state.Error = firstNonEmptyIntake(strings.TrimSpace(input.Body), "manual recovery recorded")
+		nowCopy := now
+		state.EndedAt = &nowCopy
+		state.Recovery = &PipelineRecovery{
+			Status:      PipelineStatusRecovered,
+			Actor:       input.Actor.GitHubLogin,
+			Source:      "manual",
+			RecoveredAt: now,
+			Note:        strings.TrimSpace(input.Body),
+		}
+		state.MergeEligibility = EvaluatePipelineMergeEligibility(state, now)
+		recordPipelineEvent(state, PipelineEventRecovered, "manual recovery recorded", now)
 	}
 	state.Version++
 	state.UpdatedAt = now
@@ -164,6 +179,9 @@ func EvaluatePipelineMergeEligibility(state *PipelineState, now time.Time) *Pipe
 	if state.PRNumber == 0 {
 		eligible = false
 		reason = "PR has not been opened"
+	} else if state.FailureKind == PipelineFailureProviderOutput || state.Status == PipelineStatusManualReview {
+		eligible = false
+		reason = "manual review required for provider-output failure"
 	} else if state.Review == nil {
 		eligible = false
 		reason = "review has not completed"
@@ -198,7 +216,7 @@ func authorizePipelineCommand(command PipelineCommand, actor SlackActor) error {
 
 func allowedRolesForPipelineCommand(command PipelineCommand) []string {
 	switch command {
-	case PipelineCommandApprove, PipelineCommandRequestChanges:
+	case PipelineCommandApprove, PipelineCommandRequestChanges, PipelineCommandRecover:
 		return []string{IntakeRoleMaintainer, IntakeRoleProductOwner}
 	case PipelineCommandPause, PipelineCommandCancel, PipelineCommandResume:
 		return []string{IntakeRoleMaintainer, IntakeRoleProductOwner, IntakeRolePipelineRunner}
@@ -221,6 +239,10 @@ func validatePipelineCommandState(command PipelineCommand, status string) error 
 		if status != "completed" && status != "cancelled" {
 			return nil
 		}
+	case PipelineCommandRecover:
+		if status == PipelineStatusManualReview || status == PipelineStatusFailed {
+			return nil
+		}
 	case PipelineCommandApprove, PipelineCommandRequestChanges:
 		if status == "running" || status == "paused" || status == "completed" {
 			return nil
@@ -230,7 +252,7 @@ func validatePipelineCommandState(command PipelineCommand, status string) error 
 }
 
 func isTerminalPipelineStatus(status string) bool {
-	return status == "completed" || status == "cancelled"
+	return status == PipelineStatusCompleted || status == PipelineStatusCancelled || status == PipelineStatusRecovered
 }
 
 func pipelineCommandMessage(command PipelineCommand) string {
@@ -245,6 +267,8 @@ func pipelineCommandMessage(command PipelineCommand) string {
 		return "pipeline cancelled"
 	case PipelineCommandResume:
 		return "pipeline resume requested"
+	case PipelineCommandRecover:
+		return "manual recovery recorded"
 	default:
 		return string(command)
 	}
