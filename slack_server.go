@@ -19,6 +19,7 @@ type SlackHTTPServer struct {
 	Intake        SlackIntakeAdapter
 	Pipeline      SlackPipelineAdapter
 	IntakeService *IntakeService
+	TeamDesk      *SlackTeamDeskService
 	StartWorker   func(context.Context, string, bool) error
 	Now           func() time.Time
 }
@@ -26,6 +27,7 @@ type SlackHTTPServer struct {
 func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
 	HandoffGitHubClient
 	ScopedTicketGitHubClient
+	IssueDiscoveryGitHubReader
 }) (*SlackHTTPServer, error) {
 	if err := cfg.ValidateRuntime(); err != nil {
 		return nil, err
@@ -94,6 +96,22 @@ func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
 			Workspaces: workspaces,
 			Slack:      slackClient,
 		},
+		TeamDesk: &SlackTeamDeskService{
+			Discovery: IssueDiscoveryService{
+				GitHub:        gh,
+				Workspaces:    workspaces,
+				IntakeStore:   intakeStore,
+				PipelineStore: pipelineStore,
+				Labels:        []string{DefaultIntakeReadyLabel, ScopedTicketLabel, ReadyForDevLabel, "agent:blocked", "agent:running", "needs-review"},
+			},
+			Intake: &IntakeService{
+				Store:      intakeStore,
+				Workspaces: workspaces,
+				Slack:      slackClient,
+			},
+			Slack:        slackClient,
+			Presentation: cfg.Presentation,
+		},
 		StartWorker: func(ctx context.Context, id string, resume bool) error {
 			return StartWorker(context.Background(), id, resume, WorkerStarterConfig{WorkerBin: cfg.WorkerBin})
 		},
@@ -129,6 +147,19 @@ func (s *SlackHTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if payload.Type == "url_verification" {
 		writeJSON(w, http.StatusOK, map[string]string{"challenge": payload.Challenge})
 		return
+	}
+	if payload.Type == "event_callback" && s.TeamDesk != nil {
+		event, handled, err := parseSlackTeamDeskEvent(body)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, slackError(err))
+			return
+		}
+		if handled {
+			if _, err := s.TeamDesk.Handle(r.Context(), event); err != nil {
+				writeJSON(w, statusForCommandError(err), slackError(err))
+				return
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -205,17 +236,60 @@ func (s *SlackHTTPServer) handleCommand(w http.ResponseWriter, r *http.Request) 
 }
 
 func slackIntakeCommandText(intakeID string, resumed bool, threadURL string) string {
-	intakeID = strings.TrimSpace(intakeID)
-	if intakeID == "" {
-		return "intake accepted"
-	}
 	if resumed {
 		if threadURL != "" {
-			return fmt.Sprintf("intake already exists: %s\nContinue in the existing thread: %s", intakeID, threadURL)
+			return fmt.Sprintf("Scope Cat: I found the existing issue thread and resumed it: %s", threadURL)
 		}
-		return "intake already exists: " + intakeID + "\nContinue in the existing Slack thread."
+		return "Scope Cat: I found the existing issue thread and resumed it."
 	}
-	return "intake opened: " + intakeID
+	return "Scope Cat: I opened an issue thread and posted the first scoping note."
+}
+
+type slackEventEnvelope struct {
+	Type      string `json:"type"`
+	Challenge string `json:"challenge"`
+	Event     struct {
+		Type        string `json:"type"`
+		Subtype     string `json:"subtype"`
+		Channel     string `json:"channel"`
+		User        string `json:"user"`
+		Text        string `json:"text"`
+		TS          string `json:"ts"`
+		ThreadTS    string `json:"thread_ts"`
+		BotID       string `json:"bot_id"`
+		ChannelType string `json:"channel_type"`
+	} `json:"event"`
+	TeamID string `json:"team_id"`
+}
+
+func parseSlackTeamDeskEvent(body []byte) (SlackTeamDeskEvent, bool, error) {
+	var payload slackEventEnvelope
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return SlackTeamDeskEvent{}, false, err
+	}
+	if payload.Event.BotID != "" || payload.Event.Subtype == "bot_message" {
+		return SlackTeamDeskEvent{}, false, nil
+	}
+	if payload.Event.Type != "app_mention" && payload.Event.Type != "message" {
+		return SlackTeamDeskEvent{}, false, nil
+	}
+	text := strings.TrimSpace(payload.Event.Text)
+	if payload.Event.Type == "message" && !directedAtScopeCat(text) {
+		return SlackTeamDeskEvent{}, false, nil
+	}
+	return SlackTeamDeskEvent{
+		TeamID:    payload.TeamID,
+		ChannelID: payload.Event.Channel,
+		ThreadTS:  payload.Event.ThreadTS,
+		MessageTS: payload.Event.TS,
+		UserID:    payload.Event.User,
+		Text:      text,
+	}, true, nil
+}
+
+func directedAtScopeCat(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	return strings.Contains(lower, "scope cat") || strings.Contains(lower, "agent pipeline")
 }
 
 func (s *SlackHTTPServer) verifiedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {

@@ -126,6 +126,7 @@ func loadSlackPresentationConfig() (SlackPresentationConfig, error) {
 }
 
 func (c SlackPresentationConfig) Identity(role string) SlackPresentationIdentity {
+	role = normalizePresentationRole(role)
 	if c.Roles == nil {
 		return SlackPresentationIdentity{DisplayName: role}
 	}
@@ -134,6 +135,26 @@ func (c SlackPresentationConfig) Identity(role string) SlackPresentationIdentity
 		id.DisplayName = role
 	}
 	return id
+}
+
+func normalizePresentationRole(role string) string {
+	role = strings.TrimSpace(role)
+	switch role {
+	case "":
+		return IntakeRoleScopingAgent
+	case "pipeline_cat":
+		return IntakeRolePipelineRunner
+	case "review_cat":
+		return IntakeRoleReviewAgent
+	case "release_cat":
+		return IntakeRoleReleaseAgent
+	case "platform_cat":
+		return IntakeRolePlatformAgent
+	case "supervisor_cat":
+		return IntakeRoleSupervisor
+	default:
+		return role
+	}
 }
 
 func envString(key, fallback string) string {

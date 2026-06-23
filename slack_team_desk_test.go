@@ -1,0 +1,103 @@
+package pipeline
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSlackTeamDeskDiscoveryAndMultiIssueKickoff(t *testing.T) {
+	t.Parallel()
+
+	store := NewIntakeDiskStoreAt(t.TempDir())
+	slack := &fakeTeamDeskSlack{thread: SlackThreadRef{TeamID: "T123", ChannelID: "C999", ParentTS: "2.1", ThreadTS: "2.1", Permalink: "https://example.slack.com/archives/C999/p21"}}
+	gh := &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{
+		"teslashibe/verum": {
+			{Number: 5, Title: "First issue", URL: "https://github.com/teslashibe/verum/issues/5", Labels: []string{ReadyForDevLabel}},
+			{Number: 7, Title: "Second issue", URL: "https://github.com/teslashibe/verum/issues/7", Labels: []string{DefaultIntakeReadyLabel}},
+		},
+	}}
+	service := SlackTeamDeskService{
+		Discovery: IssueDiscoveryService{GitHub: gh, Workspaces: oneWorkspaceRegistry(), IntakeStore: store},
+		Intake:    &IntakeService{Store: store, Workspaces: oneWorkspaceRegistry(), Slack: slack},
+		Slack:     slack,
+	}
+	result, err := service.Handle(context.Background(), SlackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", Text: "<@U999> what issues can we work on?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Intent != "discover" || !strings.Contains(slack.teamReplies[0], "ready for dev") || strings.Contains(slack.teamReplies[0], "agent-pipe") {
+		t.Fatalf("discovery result=%#v replies=%#v", result, slack.teamReplies)
+	}
+
+	result, err = service.Handle(context.Background(), SlackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.2", Text: "start issue 5 and issue 7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Intent != "start" || len(result.Started) != 2 || slack.posts != 2 || len(slack.issueReplies) != 2 {
+		t.Fatalf("kickoff result=%#v posts=%d replies=%#v", result, slack.posts, slack.issueReplies)
+	}
+	result, err = service.Handle(context.Background(), SlackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.3", Text: "start issue 5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Resumed) != 1 || slack.posts != 2 {
+		t.Fatalf("resume result=%#v posts=%d", result, slack.posts)
+	}
+}
+
+func TestSlackHTTPServerAppMentionRoutesTeamDesk(t *testing.T) {
+	t.Parallel()
+
+	slack := &fakeTeamDeskSlack{}
+	server := &SlackHTTPServer{
+		SigningSecret: "secret",
+		Now:           func() time.Time { return time.Unix(1710000000, 0) },
+		TeamDesk: &SlackTeamDeskService{
+			Discovery: IssueDiscoveryService{GitHub: &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{"teslashibe/verum": {{Number: 5, Title: "Ready", Labels: []string{ReadyForDevLabel}}}}}, Workspaces: oneWorkspaceRegistry()},
+			Slack:     slack,
+		},
+	}
+	body := []byte(`{"type":"event_callback","team_id":"T123","event":{"type":"app_mention","channel":"C123","user":"U123","text":"<@BOT> what issues can we work on?","ts":"1710000000.000100"}}`)
+	req := httptest.NewRequest(http.MethodPost, "/slack/events", bytes.NewReader(body))
+	req.Header.Set("X-Slack-Request-Timestamp", "1710000000")
+	req.Header.Set("X-Slack-Signature", signSlackBody("secret", "1710000000", body))
+	rec := httptest.NewRecorder()
+
+	server.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || len(slack.teamReplies) != 1 || !strings.Contains(slack.teamReplies[0], "Scope Cat") {
+		t.Fatalf("response=%d body=%s replies=%#v", rec.Code, rec.Body.String(), slack.teamReplies)
+	}
+}
+
+type fakeTeamDeskSlack struct {
+	thread       SlackThreadRef
+	posts        int
+	issueReplies []string
+	teamReplies  []string
+}
+
+func (f *fakeTeamDeskSlack) PostParent(IntakeRequest, Workspace) (SlackThreadRef, error) {
+	f.posts++
+	if f.thread.ChannelID != "" {
+		return f.thread, nil
+	}
+	return SlackThreadRef{TeamID: "T123", ChannelID: "C999", ParentTS: "2.1", ThreadTS: "2.1"}, nil
+}
+
+func (f *fakeTeamDeskSlack) PostReply(_ SlackThreadRef, text string) error {
+	f.issueReplies = append(f.issueReplies, text)
+	return nil
+}
+
+func (f *fakeTeamDeskSlack) UpdateParent(SlackThreadRef, IntakeState) error { return nil }
+
+func (f *fakeTeamDeskSlack) PostTeamDeskReply(_ SlackThreadRef, text string, _ SlackPresentationIdentity) error {
+	f.teamReplies = append(f.teamReplies, text)
+	return nil
+}

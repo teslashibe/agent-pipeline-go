@@ -249,9 +249,15 @@ func (s IntakeService) OpenOrResumeSlackThread(req IntakeRequest) (*IntakeState,
 
 func intakeScopingStatusReply(state *IntakeState) string {
 	if state == nil {
-		return "Scope Cat opened the intake thread. Current state: scoping."
+		return "Scope Cat: I opened this issue thread. Next: clarify scope here so the team has one place to work from."
 	}
-	return fmt.Sprintf("Scope Cat opened this intake. Current state: %s.\n\nNext: use this thread to clarify scope. The production MVP has created the tracked intake record; automatic Codex scoping is the next pipeline step to enable.", state.Status)
+	title := firstNonEmptyIntake(state.SourceTitle, fmt.Sprintf("%s#%d", state.SourceRepo, state.SourceIssue))
+	switch state.Status {
+	case IntakeStatusApprovedForDev, IntakeStatusHandedOff:
+		return fmt.Sprintf("Scope Cat: I opened this issue thread for %s#%d, %q.\n\nNext: Pipeline Cat can start or resume implementation here. I will keep later review, release, platform, and recovery updates in this thread.", state.SourceRepo, state.SourceIssue, title)
+	default:
+		return fmt.Sprintf("Scope Cat: I opened this issue thread for %s#%d, %q.\n\nFirst useful question: what outcome should be true when this issue is done? If the scope is already clear, I can move it toward the next pipeline step from here.", state.SourceRepo, state.SourceIssue, title)
+	}
 }
 
 func hasLabel(labels []string, want string) bool {

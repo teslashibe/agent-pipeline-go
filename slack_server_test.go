@@ -254,7 +254,7 @@ func TestSlackIntakeCommandText(t *testing.T) {
 		{
 			name:     "opened",
 			intakeID: "intake-teslashibe-smore-614",
-			want:     []string{"intake opened: intake-teslashibe-smore-614"},
+			want:     []string{"Scope Cat", "opened an issue thread"},
 		},
 		{
 			name:      "resumed with thread",
@@ -262,8 +262,8 @@ func TestSlackIntakeCommandText(t *testing.T) {
 			resumed:   true,
 			threadURL: "https://example.slack.com/archives/C123/p1710000000000100",
 			want: []string{
-				"intake already exists: intake-teslashibe-smore-614",
-				"Continue in the existing thread: https://example.slack.com/archives/C123/p1710000000000100",
+				"Scope Cat",
+				"resumed it: https://example.slack.com/archives/C123/p1710000000000100",
 			},
 		},
 		{
@@ -271,8 +271,8 @@ func TestSlackIntakeCommandText(t *testing.T) {
 			intakeID: "intake-teslashibe-smore-614",
 			resumed:  true,
 			want: []string{
-				"intake already exists: intake-teslashibe-smore-614",
-				"Continue in the existing Slack thread.",
+				"Scope Cat",
+				"resumed it",
 			},
 		},
 	}

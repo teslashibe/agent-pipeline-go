@@ -11,7 +11,9 @@ GitHub issue/PR IDs, pipeline IDs, action IDs, and actor mappings.
 ## Persona And Thread Model
 
 Agent Pipeline keeps conversations trackable by creating or reusing one Slack
-thread per intake issue or pipeline run.
+thread per GitHub issue. Scope Cat creates or resumes that issue thread at the
+top of funnel; Pipeline Cat, Review Cat, Release Cat, Platform Cat, and
+Supervisor Cat post later updates into that same thread.
 
 Persisted state records:
 
@@ -41,9 +43,10 @@ Recommended initial personas:
 |---|---|---|
 | `supervisor` | Supervisor Cat | Queue ownership, gate checks, recovery, escalation. |
 | `scoping_agent` | Scope Cat | Slack scoping dialogue and scoped-ticket drafting. |
-| `pipeline_runner` | Build Cat | Pipeline start, status updates, pause/resume/cancel. |
+| `pipeline_runner` | Pipeline Cat | Pipeline start, status updates, pause/resume/cancel. |
 | `review_agent` | Review Cat | Review verdicts and fix-loop summaries. |
 | `release_agent` | Release Cat | Tag/release handoff and deployment status. |
+| `platform_agent` | Platform Cat | Runtime, deploy, and infrastructure status. |
 | `ui_review_agent` | UI Cat | Dashboard and Slack-facing UI review. |
 | `live_harness_agent` | Harness Cat | Slack-to-done E2E harness validation. |
 | `backend_test_agent` | Backend Cat | Service/state-machine/backend validation. |
@@ -57,6 +60,46 @@ messages still remain trackable by thread and by the text/audit context.
 Use separate Slack apps/bot users only if product requirements demand separate
 Slack member identities. That is operationally heavier because each bot needs
 its own token, installation, app configuration, and rotation path.
+
+## Team Desk Flow
+
+For v1, users mention the single Slack bot user and Scope Cat answers in copy:
+
+```text
+@Agent Pipeline what issues can we work on?
+```
+
+Scope Cat replies in the mention thread with candidate GitHub issues grouped by
+readiness:
+
+- ready to scope
+- ready for dev
+- in progress
+- blocked
+- needs review
+
+Each candidate includes the issue number, title, workspace/repo, readiness, and
+suggested next action. The primary Slack copy avoids raw intake IDs, pipeline
+IDs, and state-machine terms. Those diagnostics remain available in persisted
+state, logs, and the dashboard.
+
+Users can kick off one or more issues conversationally:
+
+```text
+start #5
+start issue 5
+start smore#614
+start issue 5 and issue 7
+```
+
+Scope Cat creates or resumes exactly one visible parent thread per selected
+GitHub issue. Repeated starts resume the existing issue thread and do not create
+a second parent message. The original team-desk conversation receives a concise
+summary with links to the issue threads when Slack permalinks are available.
+
+Bare issue numbers are only accepted when they resolve unambiguously. If the
+same number could refer to more than one workspace, ask the user to use
+`workspace#number` or `owner/repo#number`.
 
 ## Prerequisites
 
@@ -113,6 +156,12 @@ Enable these Slack app features:
 - Interactivity and Shortcuts.
 - Slash command, for example `/agent-pipeline`.
 
+Subscribe the bot to these Events API bot events:
+
+- `app_mention`
+- `message.channels` for directed channel messages if the team wants
+  non-mention text such as `Scope Cat, what can we work on?`
+
 For the slash command, use:
 
 ```text
@@ -124,6 +173,9 @@ Example:
 ```text
 teslashibe/verum#123 broken checkout state
 ```
+
+The slash command remains a power-user/admin shortcut. It follows the same
+one-thread-per-GitHub-issue invariant as the team-desk mention flow.
 
 ## Kubernetes Configuration
 
@@ -183,20 +235,32 @@ Run this before production use:
 
 1. Create a test GitHub issue in a non-production repo or safe test issue.
 2. Add the configured intake-ready label or use the slash command.
-3. Verify Slack creates or updates one thread for the issue.
-4. Run through scoping dialogue.
-5. Finalize a scoped ticket.
-6. Approve scope as a mapped maintainer/product owner.
-7. Verify `agent:ready-for-dev` handoff starts the pipeline.
-8. Verify pipeline state records the Slack thread and GitHub issue.
-9. Verify the PR opens against the expected branch.
-10. Verify Slack approval/request-changes buttons affect the same pipeline ID.
-11. Verify audit comments are written to GitHub.
-12. Verify dashboard shows the run and recovered/manual-review states correctly.
+3. Mention `@Agent Pipeline what issues can we work on?` and verify Scope Cat
+   groups candidates by readiness without exposing internal IDs.
+4. Reply `start issue N` for one new issue and verify Slack creates one visible
+   issue thread with a Scope Cat first message.
+5. Reply `start issue N` again and verify Slack resumes the same issue thread
+   without creating a duplicate parent message.
+6. Start one existing and one new issue in a single message, for example
+   `start issue N and issue M`, and verify the team-desk thread summarizes both
+   outcomes with issue-thread links when available.
+7. Run through scoping dialogue.
+8. Finalize a scoped ticket.
+9. Approve scope as a mapped maintainer/product owner.
+10. Verify `agent:ready-for-dev` handoff starts the pipeline.
+11. Verify pipeline state records the same Slack thread and GitHub issue.
+12. Verify the PR opens against the expected branch.
+13. Verify Slack approval/request-changes buttons affect the same issue thread.
+14. Verify review/fix/review loop updates include iteration context without
+   duplicate replay noise.
+15. Verify release/deploy/runtime updates come from the expected persona copy
+   and stay in the same issue thread.
+16. Verify audit comments are written to GitHub.
+17. Verify dashboard shows the run and recovered/manual-review states correctly.
 
 The expected result is one issue-linked Slack thread with all agent/persona
-updates in thread, one pipeline ID, one PR, and a clear audit trail across Slack
-state, GitHub comments, and persisted JSON state.
+updates in thread, one pipeline run, one PR, and a clear audit trail across
+Slack state, GitHub comments, and persisted JSON state.
 
 ## Production Enablement
 
