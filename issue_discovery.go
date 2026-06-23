@@ -54,6 +54,8 @@ func (s IssueDiscoveryService) Discover(ctx context.Context) ([]IssueCandidate, 
 		return out, fmt.Errorf("issue discovery: workspace registry is required")
 	}
 	seen := map[string]bool{}
+	var repoErrors []string
+	reposQueried := 0
 	for i := range s.Workspaces.Workspaces {
 		w := s.Workspaces.Workspaces[i]
 		for _, repo := range workspaceCandidateRepos(&w) {
@@ -62,14 +64,19 @@ func (s IssueDiscoveryService) Discover(ctx context.Context) ([]IssueCandidate, 
 				continue
 			}
 			seen[key] = true
+			reposQueried++
 			candidates, err := s.discoverRepo(ctx, w, repo)
 			if err != nil {
-				return out, err
+				repoErrors = append(repoErrors, fmt.Sprintf("%s: %v", key, err))
+				continue
 			}
 			out = append(out, candidates...)
 		}
 	}
 	out = mergeLocalIssueCandidates(out, s.localCandidates())
+	if len(out) == 0 && reposQueried > 0 && len(repoErrors) == reposQueried {
+		return out, fmt.Errorf("issue discovery: all repository queries failed: %s", strings.Join(repoErrors, "; "))
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		ri, rj := readinessRank(out[i].Readiness), readinessRank(out[j].Readiness)
 		if ri != rj {

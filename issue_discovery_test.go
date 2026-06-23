@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -74,6 +75,57 @@ func TestIssueDiscoveryQueriesReadinessLabelsIndependently(t *testing.T) {
 	}
 }
 
+func TestIssueDiscoverySkipsFailedRepoWhenOthersHaveCandidates(t *testing.T) {
+	t.Parallel()
+
+	gh := &fakeIssueDiscoveryGitHub{
+		issuesByLabel: map[string]map[string][]DashboardIssue{
+			"teslashibe/smore": {
+				DefaultIntakeReadyLabel: {{Number: 614, Title: "Ready to scope", Labels: []string{DefaultIntakeReadyLabel}}},
+			},
+		},
+		errs: map[string]error{
+			"teslashibe/shared-packages": errors.New("repository not found"),
+		},
+	}
+	candidates, err := (IssueDiscoveryService{
+		GitHub: gh,
+		Workspaces: &WorkspaceRegistry{Workspaces: []Workspace{{
+			ID:               "smore",
+			PrimaryRepo:      "teslashibe/smore",
+			DependencyRepos:  []string{"teslashibe/shared-packages"},
+			DefaultAgentRole: IntakeRoleScopingAgent,
+		}}},
+		Labels: []string{DefaultIntakeReadyLabel},
+	}).Discover(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0].Repo != "teslashibe/smore" || candidates[0].Number != 614 {
+		t.Fatalf("candidates = %#v", candidates)
+	}
+}
+
+func TestIssueDiscoveryFailsWhenAllReposFailAndNoLocalCandidates(t *testing.T) {
+	t.Parallel()
+
+	gh := &fakeIssueDiscoveryGitHub{errs: map[string]error{
+		"teslashibe/smore": errors.New("repository not found"),
+	}}
+	_, err := (IssueDiscoveryService{
+		GitHub: gh,
+		Workspaces: &WorkspaceRegistry{Workspaces: []Workspace{{
+			ID:               "smore",
+			PrimaryRepo:      "teslashibe/smore",
+			DefaultAgentRole: IntakeRoleScopingAgent,
+		}}},
+		Labels: []string{DefaultIntakeReadyLabel},
+	}).Discover(context.Background())
+	if err == nil {
+		t.Fatal("expected error")
+	}
+}
+
 func TestIssueDiscoveryLocalStateOverridesGitHubReadiness(t *testing.T) {
 	t.Parallel()
 
@@ -98,11 +150,15 @@ func TestIssueDiscoveryLocalStateOverridesGitHubReadiness(t *testing.T) {
 type fakeIssueDiscoveryGitHub struct {
 	issues        map[string][]DashboardIssue
 	issuesByLabel map[string]map[string][]DashboardIssue
+	errs          map[string]error
 	calls         int
 }
 
 func (f *fakeIssueDiscoveryGitHub) ListQueuedIssues(_ context.Context, repo string, opts IssueListOptions) ([]DashboardIssue, error) {
 	f.calls++
+	if err := f.errs[repo]; err != nil {
+		return nil, err
+	}
 	if f.issuesByLabel != nil && len(opts.Labels) > 0 {
 		return append([]DashboardIssue(nil), f.issuesByLabel[repo][opts.Labels[0]]...), nil
 	}
