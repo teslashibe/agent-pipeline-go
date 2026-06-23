@@ -15,17 +15,17 @@ import (
 )
 
 type SlackHTTPServer struct {
-	SigningSecret string
-	ReplayWindow  time.Duration
-	Intake        SlackIntakeAdapter
-	Pipeline      SlackPipelineAdapter
-	IntakeService *IntakeService
-	TeamDesk      *SlackTeamDeskService
-	Dedupe        *SlackEventDedupe
+	SigningSecret    string
+	ReplayWindow     time.Duration
+	Intake           SlackIntakeAdapter
+	Pipeline         SlackPipelineAdapter
+	IntakeService    *IntakeService
+	TeamDesk         *SlackTeamDeskService
+	Dedupe           *SlackEventDedupe
 	DiscoveryThreads *SlackDiscoveryThreadRegistry
-	Logger        *slog.Logger
-	StartWorker   func(context.Context, string, bool) error
-	Now           func() time.Time
+	Logger           *slog.Logger
+	StartWorker      func(context.Context, string, bool) error
+	Now              func() time.Time
 }
 
 func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
@@ -331,12 +331,6 @@ func (s *SlackHTTPServer) routeSlackTeamDeskEvent(body []byte) (slackEventRoute,
 		Text:      strings.TrimSpace(payload.Event.Text),
 	}
 	route.Event = event
-	fallback := slackEventFallbackDedupeKey(payload)
-	if s.dedupe().Seen(route.EventID, fallback) {
-		route.DedupeResult = "duplicate"
-		route.Reason = "deduped"
-		return route, nil
-	}
 	route.DedupeResult = "new"
 	if payload.Event.BotID != "" || payload.Event.Subtype == "bot_message" {
 		route.Reason = "bot_message"
@@ -349,12 +343,20 @@ func (s *SlackHTTPServer) routeSlackTeamDeskEvent(body []byte) (slackEventRoute,
 	text := strings.TrimSpace(payload.Event.Text)
 	intent := classifyTeamDeskIntent(stripSlackMentions(text))
 	route.Intent = intent
-	if payload.Event.Type == "message" && !directedAtScopeCat(text) && !s.isAgentPipelineThread(event) {
+	directed := directedAtScopeCat(text) || containsSlackUserMention(text)
+	inAgentThread := s.isAgentPipelineThread(event)
+	if payload.Event.Type == "message" && !directed && !inAgentThread {
 		route.Reason = "ignored_chatter"
 		return route, nil
 	}
-	if payload.Event.Type == "message" && !directedAtScopeCat(text) && intent != "start" && intent != "diagnostics" {
+	if payload.Event.Type == "message" && !directed && intent != "start" && intent != "diagnostics" {
 		route.Reason = "ignored_thread_reply"
+		return route, nil
+	}
+	fallback := slackEventFallbackDedupeKey(payload)
+	if s.dedupe().Seen(route.EventID, fallback) {
+		route.DedupeResult = "duplicate"
+		route.Reason = "deduped"
 		return route, nil
 	}
 	route.Handled = true
@@ -461,6 +463,10 @@ func (s *SlackHTTPServer) logSlackTeamDeskResult(ctx context.Context, route slac
 func directedAtScopeCat(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
 	return strings.Contains(lower, "scope cat") || strings.Contains(lower, "agent pipeline")
+}
+
+func containsSlackUserMention(text string) bool {
+	return strings.Contains(text, "<@")
 }
 
 func (s *SlackHTTPServer) verifiedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {

@@ -32,8 +32,16 @@ func slackLogAttrs(attrs ...slog.Attr) []any {
 }
 
 func redactSlackLogAttr(attr slog.Attr) slog.Attr {
-	if attr.Value.Kind() == slog.KindString {
+	attr.Value = attr.Value.Resolve()
+	switch attr.Value.Kind() {
+	case slog.KindString:
 		attr.Value = slog.StringValue(redactSlackSecrets(attr.Value.String()))
+	case slog.KindGroup:
+		children := attr.Value.Group()
+		for i := range children {
+			children[i] = redactSlackLogAttr(children[i])
+		}
+		attr.Value = slog.GroupValue(children...)
 	}
 	return attr
 }
