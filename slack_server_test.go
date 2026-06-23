@@ -241,6 +241,54 @@ func TestSlackHTTPServerCommandSmokeOpensIntake(t *testing.T) {
 	}
 }
 
+func TestSlackIntakeCommandText(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		intakeID  string
+		resumed   bool
+		threadURL string
+		want      []string
+	}{
+		{
+			name:     "opened",
+			intakeID: "intake-teslashibe-smore-614",
+			want:     []string{"intake opened: intake-teslashibe-smore-614"},
+		},
+		{
+			name:      "resumed with thread",
+			intakeID:  "intake-teslashibe-smore-614",
+			resumed:   true,
+			threadURL: "https://example.slack.com/archives/C123/p1710000000000100",
+			want: []string{
+				"intake already exists: intake-teslashibe-smore-614",
+				"Continue in the existing thread: https://example.slack.com/archives/C123/p1710000000000100",
+			},
+		},
+		{
+			name:     "resumed without thread",
+			intakeID: "intake-teslashibe-smore-614",
+			resumed:  true,
+			want: []string{
+				"intake already exists: intake-teslashibe-smore-614",
+				"Continue in the existing Slack thread.",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := slackIntakeCommandText(tt.intakeID, tt.resumed, tt.threadURL)
+			for _, want := range tt.want {
+				if !strings.Contains(got, want) {
+					t.Fatalf("slackIntakeCommandText() = %q, want %q", got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestSlackPipelineRecoverFixtureParses(t *testing.T) {
 	t.Parallel()
 

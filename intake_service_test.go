@@ -82,11 +82,8 @@ func TestIntakeServiceOpenOrResumeSlackThread(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenOrResumeSlackThread resume new action: %v", err)
 	}
-	if !resumed || slack.posts != 1 || len(slack.replies) != 2 {
+	if !resumed || slack.posts != 1 || len(slack.replies) != 1 {
 		t.Fatalf("resume new action: resumed=%v posts=%d replies=%d", resumed, slack.posts, len(slack.replies))
-	}
-	if got := slack.replies[1]; got == "" || !containsAll(got, []string{"Scope Cat resumed", "Current state: scoping"}) {
-		t.Fatalf("resume reply = %q", got)
 	}
 }
 

@@ -190,22 +190,30 @@ func (s *SlackHTTPServer) handleCommand(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, statusForCommandError(err), slackError(err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	threadURL := strings.TrimSpace(state.Slack.Permalink)
+	response := map[string]any{
 		"ok":        true,
 		"intake_id": state.ID,
 		"state":     state.Status,
 		"duplicate": resumed,
-		"text":      slackIntakeCommandText(state.ID, resumed),
-	})
+		"text":      slackIntakeCommandText(state.ID, resumed, threadURL),
+	}
+	if threadURL != "" {
+		response["thread_url"] = threadURL
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
-func slackIntakeCommandText(intakeID string, resumed bool) string {
+func slackIntakeCommandText(intakeID string, resumed bool, threadURL string) string {
 	intakeID = strings.TrimSpace(intakeID)
 	if intakeID == "" {
 		return "intake accepted"
 	}
 	if resumed {
-		return "intake resumed: " + intakeID
+		if threadURL != "" {
+			return fmt.Sprintf("intake already exists: %s\nContinue in the existing thread: %s", intakeID, threadURL)
+		}
+		return "intake already exists: " + intakeID + "\nContinue in the existing Slack thread."
 	}
 	return "intake opened: " + intakeID
 }
