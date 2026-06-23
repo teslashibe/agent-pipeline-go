@@ -75,11 +75,59 @@ func TestSlackHTTPServerAppMentionRoutesTeamDesk(t *testing.T) {
 	}
 }
 
+func TestSlackTeamDeskStartsReadyForDevWorkflowWhenScoped(t *testing.T) {
+	t.Parallel()
+
+	store := NewIntakeDiskStoreAt(t.TempDir())
+	state := handoffStateFixture(t, IntakeStatusApprovedForDev)
+	if err := store.WriteState(state); err != nil {
+		t.Fatal(err)
+	}
+	slack := &fakeTeamDeskSlack{thread: state.Slack}
+	starter := &fakePipelineStarter{ids: []string{"pipe-shared"}}
+	gh := &fakeHandoffGitHub{issues: map[string]*Issue{
+		"teslashibe/verum#123": {Number: 123, Labels: []string{ReadyForDevLabel}},
+	}}
+	service := SlackTeamDeskService{
+		Discovery: IssueDiscoveryService{Workspaces: oneWorkspaceRegistry(), IntakeStore: store},
+		Intake:    &IntakeService{Store: store, Workspaces: oneWorkspaceRegistry(), Slack: slack},
+		Handoff: &HandoffService{
+			GitHub:       gh,
+			Slack:        slack,
+			Store:        store,
+			Starter:      starter,
+			Presentation: SlackPresentationConfig{Roles: map[string]SlackPresentationIdentity{IntakeRolePipelineRunner: {DisplayName: "Pipeline Cat"}}},
+			Now:          func() time.Time { return time.Date(2026, 6, 22, 13, 0, 0, 0, time.UTC) },
+		},
+		HandoffInput: handoffInputFixture(false),
+		Identity: NewSlackIdentityMapper([]SlackUserMapping{{
+			SlackUserID: "U123",
+			GitHubLogin: "runner",
+			Roles:       []string{IntakeRolePipelineRunner},
+		}}),
+		Slack: slack,
+	}
+	result, err := service.Handle(context.Background(), SlackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", UserID: "U123", Text: "start issue 123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Launched) != 1 || len(starter.configs) != 1 {
+		t.Fatalf("result=%#v starter=%#v", result, starter.configs)
+	}
+	if starter.configs[0].Slack.ThreadTS != state.Slack.ThreadTS {
+		t.Fatalf("pipeline Slack thread = %#v, want %#v", starter.configs[0].Slack, state.Slack)
+	}
+	if slack.pipelineIdentity.DisplayName != "Pipeline Cat" || !strings.Contains(slack.issueReplies[0], "implementation is underway") || strings.Contains(slack.issueReplies[0], "pipe-shared") {
+		t.Fatalf("identity=%#v issueReplies=%#v", slack.pipelineIdentity, slack.issueReplies)
+	}
+}
+
 type fakeTeamDeskSlack struct {
-	thread       SlackThreadRef
-	posts        int
-	issueReplies []string
-	teamReplies  []string
+	thread           SlackThreadRef
+	posts            int
+	issueReplies     []string
+	teamReplies      []string
+	pipelineIdentity SlackPresentationIdentity
 }
 
 func (f *fakeTeamDeskSlack) PostParent(IntakeRequest, Workspace) (SlackThreadRef, error) {
@@ -99,5 +147,11 @@ func (f *fakeTeamDeskSlack) UpdateParent(SlackThreadRef, IntakeState) error { re
 
 func (f *fakeTeamDeskSlack) PostTeamDeskReply(_ SlackThreadRef, text string, _ SlackPresentationIdentity) error {
 	f.teamReplies = append(f.teamReplies, text)
+	return nil
+}
+
+func (f *fakeTeamDeskSlack) PostPersonaPipelineReply(_ SlackThreadRef, text string, identity SlackPresentationIdentity) error {
+	f.pipelineIdentity = identity
+	f.issueReplies = append(f.issueReplies, text)
 	return nil
 }

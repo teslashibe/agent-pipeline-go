@@ -50,6 +50,7 @@ func main() {
 	if err := disk.EnsureDir(); err != nil {
 		log.Fatalf("ensure state dir: %v", err)
 	}
+	configureSlackEventSink(disk)
 	if strings.TrimSpace(*orchestrationID) != "" {
 		if err := runOrchestrationWorker(ctx, *orchestrationID, disk); err != nil {
 			log.Fatalf("run orchestration %s: %v", *orchestrationID, err)
@@ -80,6 +81,22 @@ func main() {
 	default:
 		os.Exit(1)
 	}
+}
+
+func configureSlackEventSink(disk *pipeline.DiskStore) {
+	cfg, err := pipeline.LoadSlackServerConfigFromEnv()
+	if err != nil || strings.TrimSpace(cfg.BotToken) == "" {
+		return
+	}
+	pipeline.SetPipelineEventSink(pipeline.SlackPipelineEventSink{
+		Client: pipeline.SlackWebClient{
+			BotToken:     cfg.BotToken,
+			PublicURL:    cfg.PublicURL,
+			Presentation: cfg.Presentation,
+		},
+		Store:        disk,
+		Presentation: cfg.Presentation,
+	})
 }
 
 func runOrchestrationWorker(ctx context.Context, intakeID string, disk *pipeline.DiskStore) error {

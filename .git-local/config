@@ -1,0 +1,11 @@
+[core]
+	repositoryformatversion = 0
+	filemode = true
+	bare = false
+	logallrefupdates = true
+	worktree = /private/tmp/agent-pipeline-77/worktrees/agent-pipeline-go-agent-codex-77-1782174470
+	ignorecase = true
+	precomposeunicode = true
+[remote "origin"]
+	url = https://github.com/teslashibe/agent-pipeline-go.git
+	fetch = +refs/heads/*:refs/remotes/origin/*

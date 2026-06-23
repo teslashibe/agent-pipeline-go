@@ -13,6 +13,9 @@ type SlackTeamDeskClient interface {
 type SlackTeamDeskService struct {
 	Discovery    IssueDiscoveryService
 	Intake       *IntakeService
+	Handoff      *HandoffService
+	HandoffInput HandoffInput
+	Identity     *SlackIdentityMapper
 	Slack        SlackTeamDeskClient
 	Presentation SlackPresentationConfig
 }
@@ -27,10 +30,11 @@ type SlackTeamDeskEvent struct {
 }
 
 type SlackTeamDeskResult struct {
-	Intent  string
-	Message string
-	Started []IssueCandidate
-	Resumed []IssueCandidate
+	Intent   string
+	Message  string
+	Started  []IssueCandidate
+	Resumed  []IssueCandidate
+	Launched []IssueCandidate
 }
 
 func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEvent) (SlackTeamDeskResult, error) {
@@ -45,6 +49,9 @@ func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEve
 	var msg string
 	var result SlackTeamDeskResult
 	switch intent {
+	case "diagnostics":
+		msg = s.renderDiagnostics(text)
+		result.Intent = intent
 	case "discover":
 		candidates, err := s.Discovery.Discover(ctx)
 		if err != nil {
@@ -59,12 +66,12 @@ func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEve
 			result.Intent = "unknown"
 			break
 		}
-		started, resumed, err := s.startSelections(ctx, selections)
+		started, resumed, launched, err := s.startSelections(ctx, event, selections)
 		if err != nil {
 			return result, err
 		}
-		msg = renderIssueStartSummary(started, resumed)
-		result = SlackTeamDeskResult{Intent: intent, Message: msg, Started: started, Resumed: resumed}
+		msg = renderIssueStartSummary(started, resumed, launched)
+		result = SlackTeamDeskResult{Intent: intent, Message: msg, Started: started, Resumed: resumed, Launched: launched}
 	default:
 		msg = "Scope Cat: I can show ready issues or start a named issue. Try `what issues can we work on?` or `start issue 5`."
 		result.Intent = "unknown"
@@ -80,15 +87,15 @@ func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEve
 	return result, nil
 }
 
-func (s SlackTeamDeskService) startSelections(ctx context.Context, selections []SlackIssueSelection) ([]IssueCandidate, []IssueCandidate, error) {
+func (s SlackTeamDeskService) startSelections(ctx context.Context, event SlackTeamDeskEvent, selections []SlackIssueSelection) ([]IssueCandidate, []IssueCandidate, []IssueCandidate, error) {
 	if s.Intake == nil {
-		return nil, nil, fmt.Errorf("team desk: intake service is required")
+		return nil, nil, nil, fmt.Errorf("team desk: intake service is required")
 	}
-	var started, resumed []IssueCandidate
+	var started, resumed, launched []IssueCandidate
 	for _, sel := range selections {
 		candidate, err := s.Discovery.FetchCandidate(ctx, sel)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		req := IntakeRequest{
 			Event:          IntakeRequestEvent,
@@ -107,19 +114,50 @@ func (s SlackTeamDeskService) startSelections(ctx context.Context, selections []
 		}
 		state, wasResumed, err := s.Intake.OpenOrResumeSlackThread(req)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		candidate.URL = firstNonEmptyIntake(candidate.URL, state.SourceIssueURL)
 		if state.Slack.Permalink != "" {
 			candidate.URL = state.Slack.Permalink
 		}
-		if wasResumed {
+		didLaunch, err := s.maybeStartReadyWorkflow(ctx, event, state, candidate)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if didLaunch {
+			launched = append(launched, candidate)
+		} else if wasResumed {
 			resumed = append(resumed, candidate)
 		} else {
 			started = append(started, candidate)
 		}
 	}
-	return started, resumed, nil
+	return started, resumed, launched, nil
+}
+
+func (s SlackTeamDeskService) maybeStartReadyWorkflow(ctx context.Context, event SlackTeamDeskEvent, state *IntakeState, candidate IssueCandidate) (bool, error) {
+	if s.Handoff == nil || state == nil || state.Status != IntakeStatusApprovedForDev {
+		return false, nil
+	}
+	if len(state.ScopePackets) == 0 || state.ScopedTicket == nil {
+		return false, nil
+	}
+	if s.Identity == nil {
+		return false, fmt.Errorf("team desk: identity mapper is required to start implementation")
+	}
+	actor, ok := s.Identity.Resolve(event.UserID)
+	if !ok {
+		return false, fmt.Errorf("team desk: Slack user %q is not mapped to a GitHub identity", event.UserID)
+	}
+	input := s.HandoffInput
+	input.ActionID = fmt.Sprintf("team_desk_handoff:%s:%d", candidate.Repo, candidate.Number)
+	input.Actor = actor
+	input.Body = fmt.Sprintf("start %s#%d from Slack team desk", candidate.Repo, candidate.Number)
+	_, err := s.Handoff.Start(ctx, state, input)
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func classifyTeamDeskIntent(text string) string {
@@ -130,12 +168,54 @@ func classifyTeamDeskIntent(text string) string {
 	if strings.Contains(lower, "what issues") || strings.Contains(lower, "work on") || strings.Contains(lower, "ready candidates") || strings.Contains(lower, "show issues") {
 		return "discover"
 	}
+	if strings.Contains(lower, "diagnostic") || strings.Contains(lower, "internal id") || strings.Contains(lower, "pipeline id") || strings.Contains(lower, "intake id") {
+		return "diagnostics"
+	}
 	if strings.Contains(lower, "start") || strings.Contains(lower, "get issue") || strings.Contains(lower, "kick off") || strings.Contains(lower, "going") {
 		if len(ParseSlackIssueSelections(lower)) > 0 {
 			return "start"
 		}
 	}
 	return "unknown"
+}
+
+func (s SlackTeamDeskService) renderDiagnostics(text string) string {
+	selections := ParseSlackIssueSelections(text)
+	if len(selections) == 0 {
+		return "Scope Cat: diagnostics are available when you name an issue, like `diagnostics issue 5`."
+	}
+	var b strings.Builder
+	b.WriteString("Scope Cat: diagnostics for the requested issue")
+	if len(selections) != 1 {
+		b.WriteString("s")
+	}
+	b.WriteString(".")
+	for _, sel := range selections {
+		candidate, err := s.Discovery.FetchCandidate(context.Background(), sel)
+		if err != nil {
+			fmt.Fprintf(&b, "\n- #%d: %s", sel.Number, err.Error())
+			continue
+		}
+		fmt.Fprintf(&b, "\n- %s#%d", candidate.Repo, candidate.Number)
+		if s.Discovery.IntakeStore != nil {
+			if st, ok := s.Discovery.IntakeStore.FindBySource(candidate.Repo, candidate.Number); ok {
+				fmt.Fprintf(&b, ": intake_id=%s", st.ID)
+				for _, record := range st.Handoffs {
+					if record.PipelineID != "" {
+						fmt.Fprintf(&b, " pipeline_id=%s", record.PipelineID)
+					}
+				}
+			}
+		}
+		if s.Discovery.PipelineStore != nil {
+			for _, st := range s.Discovery.PipelineStore.ListStates() {
+				if st != nil && st.Repo == candidate.Repo && st.Issue == candidate.Number {
+					fmt.Fprintf(&b, " pipeline_id=%s", st.ID)
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func renderIssueDiscoverySlack(candidates []IssueCandidate) string {
@@ -163,9 +243,18 @@ func renderIssueDiscoverySlack(candidates []IssueCandidate) string {
 	return strings.TrimSpace(b.String())
 }
 
-func renderIssueStartSummary(started, resumed []IssueCandidate) string {
+func renderIssueStartSummary(started, resumed, launched []IssueCandidate) string {
 	var b strings.Builder
 	b.WriteString("Scope Cat: done. ")
+	if len(launched) > 0 {
+		b.WriteString("Started ")
+		b.WriteString(fmt.Sprintf("%d", len(launched)))
+		b.WriteString(" implementation workflow")
+		if len(launched) != 1 {
+			b.WriteString("s")
+		}
+		b.WriteString(". ")
+	}
 	if len(started) > 0 {
 		b.WriteString("Opened ")
 		b.WriteString(fmt.Sprintf("%d", len(started)))
@@ -184,7 +273,7 @@ func renderIssueStartSummary(started, resumed []IssueCandidate) string {
 		}
 		b.WriteString(". ")
 	}
-	all := append(append([]IssueCandidate{}, started...), resumed...)
+	all := append(append(append([]IssueCandidate{}, launched...), started...), resumed...)
 	if len(all) > 0 {
 		b.WriteString("Issue threads: ")
 		parts := make([]string, 0, len(all))

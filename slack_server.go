@@ -65,11 +65,12 @@ func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
 	})
 	scoped := &ScopedTicketService{GitHub: gh, Store: intakeStore}
 	handoff := &HandoffService{
-		GitHub:     gh,
-		Slack:      slackClient,
-		Store:      intakeStore,
-		Workspaces: workspaces,
-		Starter:    starter,
+		GitHub:       gh,
+		Slack:        slackClient,
+		Store:        intakeStore,
+		Workspaces:   workspaces,
+		Starter:      starter,
+		Presentation: cfg.Presentation,
 	}
 	input := HandoffInput{
 		RepoDir:                   cfg.RepoDir,
@@ -109,6 +110,9 @@ func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
 				Workspaces: workspaces,
 				Slack:      slackClient,
 			},
+			Handoff:      handoff,
+			HandoffInput: input,
+			Identity:     identity,
 			Slack:        slackClient,
 			Presentation: cfg.Presentation,
 		},

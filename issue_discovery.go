@@ -143,12 +143,26 @@ func (s IssueDiscoveryService) discoverRepo(ctx context.Context, w Workspace, re
 	if len(labels) == 0 {
 		labels = []string{DefaultIntakeReadyLabel, ScopedTicketLabel, ReadyForDevLabel, "agent:blocked", "agent:running", "needs-review", "needs review"}
 	}
-	issues, err := s.GitHub.ListQueuedIssues(ctx, repo, IssueListOptions{Labels: labels, Limit: limit})
-	if err != nil {
-		return nil, err
+	byIssue := map[int]DashboardIssue{}
+	for _, label := range labels {
+		issues, err := s.GitHub.ListQueuedIssues(ctx, repo, IssueListOptions{Labels: []string{label}, Limit: limit})
+		if err != nil {
+			return nil, err
+		}
+		for _, issue := range issues {
+			if issue.Number <= 0 {
+				continue
+			}
+			existing, ok := byIssue[issue.Number]
+			if !ok {
+				byIssue[issue.Number] = issue
+				continue
+			}
+			byIssue[issue.Number] = mergeDashboardIssue(existing, issue)
+		}
 	}
-	out := make([]IssueCandidate, 0, len(issues))
-	for _, issue := range issues {
+	out := make([]IssueCandidate, 0, len(byIssue))
+	for _, issue := range byIssue {
 		out = append(out, s.candidateFromIssue(w.ID, repo, issue))
 	}
 	return out, nil
@@ -284,10 +298,6 @@ func mergeLocalIssueCandidates(base, local []IssueCandidate) []IssueCandidate {
 }
 
 func preferIssueCandidate(a, b IssueCandidate) IssueCandidate {
-	if readinessRank(b.Readiness) > readinessRank(a.Readiness) {
-		b.Readiness = a.Readiness
-		b.SuggestedAction = suggestedActionForReadiness(b.Readiness)
-	}
 	if strings.TrimSpace(b.Title) == "" {
 		b.Title = a.Title
 	}
@@ -298,6 +308,44 @@ func preferIssueCandidate(a, b IssueCandidate) IssueCandidate {
 		b.Workspace = a.Workspace
 	}
 	return b
+}
+
+func mergeDashboardIssue(a, b DashboardIssue) DashboardIssue {
+	if strings.TrimSpace(b.Title) == "" {
+		b.Title = a.Title
+	}
+	if strings.TrimSpace(b.URL) == "" {
+		b.URL = a.URL
+	}
+	if strings.TrimSpace(b.State) == "" {
+		b.State = a.State
+	}
+	if strings.TrimSpace(b.Status) == "" {
+		b.Status = a.Status
+	}
+	if strings.TrimSpace(b.Author) == "" {
+		b.Author = a.Author
+	}
+	if b.UpdatedAt.IsZero() {
+		b.UpdatedAt = a.UpdatedAt
+	}
+	b.Labels = mergeIssueLabels(a.Labels, b.Labels)
+	return b
+}
+
+func mergeIssueLabels(a, b []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, label := range append(append([]string{}, a...), b...) {
+		key := strings.ToLower(strings.TrimSpace(label))
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, strings.TrimSpace(label))
+	}
+	sort.Strings(out)
+	return out
 }
 
 func issueCandidateKey(c IssueCandidate) string {

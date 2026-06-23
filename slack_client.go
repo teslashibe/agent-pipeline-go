@@ -180,8 +180,27 @@ func renderIntakeStateText(state IntakeState, presentation SlackPresentationConf
 	return fmt.Sprintf("%s#%d is %s.\nMaintainer role: %s",
 		state.SourceRepo,
 		state.SourceIssue,
-		state.Status,
+		intakeStatusSlackLabel(state.Status),
 		maintainer)
+}
+
+func intakeStatusSlackLabel(status string) string {
+	switch status {
+	case IntakeStatusReported, IntakeStatusEnriched, IntakeStatusScoping:
+		return "being scoped"
+	case IntakeStatusScopedTicket:
+		return "ready for approval"
+	case IntakeStatusApprovedForDev:
+		return "ready for implementation"
+	case IntakeStatusHandedOff:
+		return "in implementation"
+	case IntakeStatusPaused:
+		return "paused"
+	case IntakeStatusBlocked:
+		return "blocked"
+	default:
+		return "in progress"
+	}
 }
 
 func RenderIntakeParentSlackPayload(req IntakeRequest, workspace Workspace, presentation SlackPresentationConfig) SlackMessagePayload {

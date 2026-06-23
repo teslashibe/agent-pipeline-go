@@ -98,6 +98,7 @@ func emitConfiguredPipelineEvent(event PipelineEvent) {
 func RenderPipelineSlackMessage(event PipelineEvent, state *PipelineState) string {
 	subject := fmt.Sprintf("%s #%d", event.Repo, event.Issue)
 	stage := firstNonEmptyIntake(event.Stage, "work")
+	stageName := pipelineStageName(stage)
 	iteration := ""
 	if state != nil && state.Iteration > 0 {
 		iteration = fmt.Sprintf(" Pass %d.", state.Iteration)
@@ -105,7 +106,7 @@ func RenderPipelineSlackMessage(event PipelineEvent, state *PipelineState) strin
 	switch event.Type {
 	case PipelineEventStarted, PipelineEventStageChanged:
 		return fmt.Sprintf("%s: %s moved to %s.%s Completed: %s. Next: %s. User action: %s.",
-			pipelinePersonaName(event, state), subject, stage, iteration, completedForStage(stage), nextForStage(stage), userActionForStage(stage, state))
+			pipelinePersonaName(event, state), subject, stageName, iteration, completedForStage(stage), nextForStage(stage), userActionForStage(stage, state))
 	case PipelineEventPROpened:
 		return fmt.Sprintf("Review Cat: %s has a PR ready for review: #%d %s. Completed: implementation branch opened. Next: review and checks. User action: review when ready.", subject, event.PRNumber, event.PRURL)
 	case PipelineEventChecksCompleted:
@@ -130,7 +131,7 @@ func RenderPipelineSlackMessage(event PipelineEvent, state *PipelineState) strin
 	case PipelineEventChangesRequested:
 		return fmt.Sprintf("Review Cat: changes were requested for %s. Completed: review decision. Next: Pipeline Cat will move through a fix pass. User action: none right now.", subject)
 	case PipelineEventPaused:
-		return fmt.Sprintf("Supervisor Cat: %s is paused at %s. Completed: pause request. Next: wait for resume or recovery. User action: resume when ready.", subject, stage)
+		return fmt.Sprintf("Supervisor Cat: %s is paused at %s. Completed: pause request. Next: wait for resume or recovery. User action: resume when ready.", subject, stageName)
 	case PipelineEventManualReview:
 		return fmt.Sprintf("Supervisor Cat: manual review is needed for %s. Completed: safety check. Next: review the blocker. User action: %s.", subject, firstNonEmptyIntake(event.Message, "inspect the run"))
 	case PipelineEventRecovered:
@@ -160,14 +161,14 @@ func RenderPipelineSlackMessage(event PipelineEvent, state *PipelineState) strin
 	case PipelineEventCancelled:
 		return fmt.Sprintf("Supervisor Cat: %s was cancelled. Completed: cancellation. Next: no further pipeline work. User action: none right now.", subject)
 	case PipelineEventFailed:
-		return fmt.Sprintf("Supervisor Cat: %s is blocked at %s. Completed: failure capture. Next: recovery triage. User action: %s.", subject, stage, firstNonEmptyIntake(event.Message, "review the blocker"))
+		return fmt.Sprintf("Supervisor Cat: %s is blocked at %s. Completed: failure capture. Next: recovery triage. User action: %s.", subject, stageName, firstNonEmptyIntake(event.Message, "review the blocker"))
 	case PipelineEventCompleted:
 		return fmt.Sprintf("Pipeline Cat: %s is complete. Completed: pipeline run. Next: release or archive as appropriate. User action: none right now. PR: %s", subject, event.PRURL)
 	}
 	if event.Message != "" {
 		return fmt.Sprintf("%s: %s. Completed: %s. Next: %s. User action: %s.", pipelinePersonaName(event, state), event.Message, completedForStage(stage), nextForStage(stage), userActionForStage(stage, state))
 	}
-	return fmt.Sprintf("%s: %s is %s at %s. Completed: %s. Next: %s. User action: %s.", pipelinePersonaName(event, state), subject, event.Status, stage, completedForStage(stage), nextForStage(stage), userActionForStage(stage, state))
+	return fmt.Sprintf("%s: %s is %s at %s. Completed: %s. Next: %s. User action: %s.", pipelinePersonaName(event, state), subject, pipelineStatusSlackLabel(event.Status), stageName, completedForStage(stage), nextForStage(stage), userActionForStage(stage, state))
 }
 
 func renderMergeEligibility(eligibility *PipelineMergeEligibility) string {
@@ -192,6 +193,7 @@ type SlackPersonaPipelineClient interface {
 type SlackPipelineEventSink struct {
 	Client       SlackPipelineClient
 	State        *PipelineState
+	Store        *DiskStore
 	Presentation SlackPresentationConfig
 }
 
@@ -199,30 +201,43 @@ func (s SlackPipelineEventSink) EmitPipelineEvent(event PipelineEvent) error {
 	if s.Client == nil {
 		return nil
 	}
+	state := s.State
+	if state == nil && s.Store != nil && strings.TrimSpace(event.PipelineID) != "" {
+		if st, ok := s.Store.ReadState(event.PipelineID); ok {
+			state = st
+		}
+	}
 	thread := event.SlackThread
-	if thread.ThreadTS == "" && s.State != nil {
-		thread = s.State.Slack
+	if thread.ThreadTS == "" && state != nil {
+		thread = state.Slack
 	}
 	if thread.ChannelID == "" || firstNonEmptyIntake(thread.ThreadTS, thread.ParentTS) == "" {
 		return nil
 	}
-	signature := pipelineSlackTransitionSignature(event, s.State)
-	if s.State != nil {
-		if s.State.SlackTransitions == nil {
-			s.State.SlackTransitions = map[string]string{}
+	signature := pipelineSlackTransitionSignature(event, state)
+	if state != nil {
+		if state.SlackTransitions == nil {
+			state.SlackTransitions = map[string]string{}
 		}
 		key := string(event.Type)
-		if s.State.SlackTransitions[key] == signature {
+		if state.SlackTransitions[key] == signature {
 			return nil
 		}
-		s.State.SlackTransitions[key] = signature
+		state.SlackTransitions[key] = signature
 	}
-	text := RenderPipelineSlackMessage(event, s.State)
-	identity := s.Presentation.Identity(pipelinePersonaRole(event, s.State))
+	text := RenderPipelineSlackMessage(event, state)
+	identity := s.Presentation.Identity(pipelinePersonaRole(event, state))
 	if client, ok := s.Client.(SlackPersonaPipelineClient); ok {
-		return client.PostPersonaPipelineReply(thread, text, identity)
+		if err := client.PostPersonaPipelineReply(thread, text, identity); err != nil {
+			return err
+		}
+	} else if err := s.Client.PostPipelineReply(thread, text); err != nil {
+		return err
 	}
-	return s.Client.PostPipelineReply(thread, text)
+	if s.Store != nil && state != nil {
+		return s.Store.WriteState(state, 0)
+	}
+	return nil
 }
 
 func pipelineSlackTransitionSignature(event PipelineEvent, state *PipelineState) string {
@@ -234,7 +249,7 @@ func pipelineSlackTransitionSignature(event PipelineEvent, state *PipelineState)
 			verdict = fmt.Sprintf("%t:%s", state.Review.AllMet, state.Review.Summary)
 		}
 	}
-	return fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s|%s", event.Type, event.Status, event.Stage, iteration, event.PRNumber, event.PRURL, verdict, event.Message)
+	return fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s|%s|%s", event.Type, event.Status, event.Stage, iteration, event.PRNumber, event.PRURL, verdict, event.Message, requiredActionSignature(event, state))
 }
 
 func pipelinePersonaRole(event PipelineEvent, state *PipelineState) string {
@@ -279,6 +294,59 @@ func pipelinePersonaName(event PipelineEvent, state *PipelineState) string {
 	}
 }
 
+func pipelineStageName(stage string) string {
+	switch strings.ToLower(strings.TrimSpace(stage)) {
+	case "plan":
+		return "planning"
+	case "code":
+		return "implementation"
+	case "review":
+		return "review"
+	case "fix":
+		return "fix pass"
+	case "manual_review":
+		return "manual review"
+	case "pr":
+		return "pull request"
+	case "release_candidate":
+		return "release candidate"
+	case "tag_release":
+		return "release tagging"
+	case "deploy_pipeline_started":
+		return "deployment"
+	case "deploy_verified":
+		return "deployment verification"
+	case "done":
+		return "done"
+	default:
+		if strings.TrimSpace(stage) == "" {
+			return "work"
+		}
+		return strings.ReplaceAll(strings.TrimSpace(stage), "_", " ")
+	}
+}
+
+func pipelineStatusSlackLabel(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case PipelineStatusRunning:
+		return "running"
+	case PipelineStatusCompleted:
+		return "complete"
+	case PipelineStatusFailed:
+		return "blocked"
+	case PipelineStatusPaused:
+		return "paused"
+	case PipelineStatusCancelled:
+		return "cancelled"
+	case PipelineStatusManualReview:
+		return "waiting on manual review"
+	case PipelineStatusRecovered:
+		return "recovered"
+	default:
+		return firstNonEmptyIntake(strings.ReplaceAll(strings.TrimSpace(status), "_", " "), "in progress")
+	}
+}
+
 func completedForStage(stage string) string {
 	switch strings.ToLower(stage) {
 	case "plan":
@@ -296,6 +364,10 @@ func completedForStage(stage string) string {
 	default:
 		return "previous step"
 	}
+}
+
+func requiredActionSignature(event PipelineEvent, state *PipelineState) string {
+	return userActionForStage(event.Stage, state)
 }
 
 func nextForStage(stage string) string {
