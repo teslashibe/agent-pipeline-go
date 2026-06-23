@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"regexp"
 	"strings"
 )
@@ -54,10 +55,28 @@ func redactSlackSecrets(value string) string {
 	if value == "" {
 		return value
 	}
+	for _, secret := range configuredSlackLogSecrets() {
+		value = strings.ReplaceAll(value, secret, "[REDACTED]")
+	}
 	for _, pattern := range slackSecretPatterns {
 		value = pattern.ReplaceAllString(value, "[REDACTED]")
 	}
 	return value
+}
+
+func configuredSlackLogSecrets() []string {
+	var out []string
+	for _, env := range os.Environ() {
+		key, secret, ok := strings.Cut(env, "=")
+		if !ok || len(secret) < 8 {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		if strings.Contains(upper, "TOKEN") || strings.Contains(upper, "SECRET") || strings.Contains(upper, "PASSWORD") || strings.Contains(upper, "PRIVATE_KEY") {
+			out = append(out, secret)
+		}
+	}
+	return out
 }
 
 func slackLogInfo(ctx context.Context, logger *slog.Logger, msg string, attrs ...slog.Attr) {

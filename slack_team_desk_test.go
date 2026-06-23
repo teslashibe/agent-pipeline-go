@@ -75,6 +75,125 @@ func TestSlackHTTPServerAppMentionRoutesTeamDesk(t *testing.T) {
 	}
 }
 
+func TestSlackHTTPServerDedupesMentionAndMessageDelivery(t *testing.T) {
+	t.Parallel()
+
+	slack := &fakeTeamDeskSlack{}
+	server := &SlackHTTPServer{
+		SigningSecret: "secret",
+		Now:           func() time.Time { return time.Unix(1710000000, 0) },
+		Dedupe:        NewSlackEventDedupe(100, time.Minute),
+		TeamDesk: &SlackTeamDeskService{
+			Discovery: IssueDiscoveryService{GitHub: &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{"teslashibe/verum": {{Number: 5, Title: "Ready", Labels: []string{ReadyForDevLabel}}}}}, Workspaces: oneWorkspaceRegistry()},
+			Slack:     slack,
+		},
+	}
+	message := []byte(`{"type":"event_callback","event_id":"Ev-message","team_id":"T123","event":{"type":"message","channel":"C123","user":"U123","text":"<@BOT> what issues can we work on?","ts":"1710000000.000100"}}`)
+	mention := []byte(`{"type":"event_callback","event_id":"Ev-mention","team_id":"T123","event":{"type":"app_mention","channel":"C123","user":"U123","text":"<@BOT> what issues can we work on?","ts":"1710000000.000100"}}`)
+
+	for _, body := range [][]byte{message, mention} {
+		req := httptest.NewRequest(http.MethodPost, "/slack/events", bytes.NewReader(body))
+		req.Header.Set("X-Slack-Request-Timestamp", "1710000000")
+		req.Header.Set("X-Slack-Signature", signSlackBody("secret", "1710000000", body))
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("response=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+	if len(slack.teamReplies) != 1 {
+		t.Fatalf("team replies = %#v, want one deduped response", slack.teamReplies)
+	}
+}
+
+func TestSlackHTTPServerDiscoveryThreadSelectionWithoutMention(t *testing.T) {
+	t.Parallel()
+
+	store := NewIntakeDiskStoreAt(t.TempDir())
+	slack := &fakeTeamDeskSlack{}
+	server := &SlackHTTPServer{
+		SigningSecret:    "secret",
+		Now:              func() time.Time { return time.Unix(1710000000, 0) },
+		Dedupe:           NewSlackEventDedupe(100, time.Minute),
+		DiscoveryThreads: NewSlackDiscoveryThreadRegistry(time.Hour),
+		TeamDesk: &SlackTeamDeskService{
+			Discovery: IssueDiscoveryService{GitHub: &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{"teslashibe/verum": {{Number: 5, Title: "Ready", Labels: []string{DefaultIntakeReadyLabel}}}}}, Workspaces: oneWorkspaceRegistry(), IntakeStore: store},
+			Intake:    &IntakeService{Store: store, Workspaces: oneWorkspaceRegistry(), Slack: slack},
+			Slack:     slack,
+		},
+	}
+	discover := []byte(`{"type":"event_callback","event_id":"Ev-discover","team_id":"T123","event":{"type":"app_mention","channel":"C123","user":"U123","text":"<@BOT> what issues can we work on?","ts":"1710000000.000100"}}`)
+	start := []byte(`{"type":"event_callback","event_id":"Ev-start","team_id":"T123","event":{"type":"message","channel":"C123","user":"U123","text":"start issue 5","ts":"1710000001.000100","thread_ts":"1710000000.000100"}}`)
+
+	for _, body := range [][]byte{discover, start} {
+		req := httptest.NewRequest(http.MethodPost, "/slack/events", bytes.NewReader(body))
+		req.Header.Set("X-Slack-Request-Timestamp", "1710000000")
+		req.Header.Set("X-Slack-Signature", signSlackBody("secret", "1710000000", body))
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("response=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+	if slack.posts != 1 || len(slack.teamReplies) != 2 || !strings.Contains(slack.teamReplies[1], "Opened 1 issue thread") {
+		t.Fatalf("posts=%d replies=%#v", slack.posts, slack.teamReplies)
+	}
+}
+
+func TestSlackHTTPServerIgnoresRandomChannelMessage(t *testing.T) {
+	t.Parallel()
+
+	slack := &fakeTeamDeskSlack{}
+	server := &SlackHTTPServer{
+		SigningSecret: "secret",
+		Now:           func() time.Time { return time.Unix(1710000000, 0) },
+		TeamDesk: &SlackTeamDeskService{
+			Discovery: IssueDiscoveryService{GitHub: &fakeIssueDiscoveryGitHub{}, Workspaces: oneWorkspaceRegistry()},
+			Slack:     slack,
+		},
+	}
+	body := []byte(`{"type":"event_callback","event_id":"Ev-chatter","team_id":"T123","event":{"type":"message","channel":"C123","user":"U123","text":"random channel chatter","ts":"1710000000.000100"}}`)
+	req := httptest.NewRequest(http.MethodPost, "/slack/events", bytes.NewReader(body))
+	req.Header.Set("X-Slack-Request-Timestamp", "1710000000")
+	req.Header.Set("X-Slack-Signature", signSlackBody("secret", "1710000000", body))
+	rec := httptest.NewRecorder()
+
+	server.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || len(slack.teamReplies) != 0 {
+		t.Fatalf("response=%d body=%s replies=%#v", rec.Code, rec.Body.String(), slack.teamReplies)
+	}
+}
+
+func TestSlackTeamDeskAmbiguousSelectionIsVisible(t *testing.T) {
+	t.Parallel()
+
+	slack := &fakeTeamDeskSlack{}
+	store := NewIntakeDiskStoreAt(t.TempDir())
+	workspaces := &WorkspaceRegistry{Workspaces: []Workspace{
+		{ID: "verum", PrimaryRepo: "teslashibe/verum", DefaultAgentRole: IntakeRoleScopingAgent},
+		{ID: "smore", PrimaryRepo: "teslashibe/smore", DefaultAgentRole: IntakeRoleScopingAgent},
+	}}
+	service := SlackTeamDeskService{
+		Discovery: IssueDiscoveryService{
+			GitHub: &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{
+				"teslashibe/verum": {{Number: 5, Title: "Verum", Labels: []string{DefaultIntakeReadyLabel}}},
+				"teslashibe/smore": {{Number: 5, Title: "Smore", Labels: []string{DefaultIntakeReadyLabel}}},
+			}},
+			Workspaces: workspaces,
+		},
+		Intake: &IntakeService{Store: store, Workspaces: workspaces, Slack: slack},
+		Slack: slack,
+	}
+	result, err := service.Handle(context.Background(), SlackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", Text: "start issue 5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Intent != "start" || len(slack.teamReplies) != 1 || !strings.Contains(slack.teamReplies[0], "more than one matching issue") {
+		t.Fatalf("result=%#v replies=%#v", result, slack.teamReplies)
+	}
+}
+
 func TestSlackTeamDeskStartsReadyForDevWorkflowWhenScoped(t *testing.T) {
 	t.Parallel()
 
