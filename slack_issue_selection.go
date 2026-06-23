@@ -18,6 +18,7 @@ var (
 	slackOwnerRepoIssueRef = regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)\b`)
 	slackNamedIssueRef     = regexp.MustCompile(`(?i)\b([A-Za-z][A-Za-z0-9_.-]*)#([0-9]+)\b`)
 	slackBareIssueRef      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_/#-])(?:issue\s+|#)([0-9]+)\b`)
+	slackStartBareIssueRef = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_/#-])start\s+(?:issue\s+|#)?([0-9]+)\b`)
 )
 
 func ParseSlackIssueSelections(text string) []SlackIssueSelection {
@@ -37,6 +38,10 @@ func ParseSlackIssueSelections(text string) []SlackIssueSelection {
 	}
 	withoutNamed := slackNamedIssueRef.ReplaceAllString(withoutRepos, " ")
 	for _, m := range slackBareIssueRef.FindAllStringSubmatch(withoutNamed, -1) {
+		n, _ := strconv.Atoi(m[1])
+		addSlackIssueSelection(found, SlackIssueSelection{Number: n})
+	}
+	for _, m := range slackStartBareIssueRef.FindAllStringSubmatch(withoutNamed, -1) {
 		n, _ := strconv.Atoi(m[1])
 		addSlackIssueSelection(found, SlackIssueSelection{Number: n})
 	}

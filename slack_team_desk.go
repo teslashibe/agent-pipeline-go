@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 )
 
@@ -18,6 +19,7 @@ type SlackTeamDeskService struct {
 	Identity     *SlackIdentityMapper
 	Slack        SlackTeamDeskClient
 	Presentation SlackPresentationConfig
+	Logger       *slog.Logger
 }
 
 type SlackTeamDeskEvent struct {
@@ -35,6 +37,7 @@ type SlackTeamDeskResult struct {
 	Started  []IssueCandidate
 	Resumed  []IssueCandidate
 	Launched []IssueCandidate
+	Errors   []string
 }
 
 func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEvent) (SlackTeamDeskResult, error) {
@@ -68,6 +71,11 @@ func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEve
 		}
 		started, resumed, launched, err := s.startSelections(ctx, event, selections)
 		if err != nil {
+			if isVisibleSlackSelectionError(err) {
+				msg = visibleSlackSelectionError(err)
+				result = SlackTeamDeskResult{Intent: intent, Message: msg, Errors: []string{err.Error()}}
+				break
+			}
 			return result, err
 		}
 		msg = renderIssueStartSummary(started, resumed, launched)
@@ -124,6 +132,11 @@ func (s SlackTeamDeskService) startSelections(ctx context.Context, event SlackTe
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		if !didLaunch && wasResumed && state.Status != IntakeStatusApprovedForDev && s.Intake.Slack != nil {
+			if err := s.Intake.Slack.PostReply(state.Slack, intakeScopingStatusReply(state)); err != nil {
+				return nil, nil, nil, err
+			}
+		}
 		if didLaunch {
 			launched = append(launched, candidate)
 		} else if wasResumed {
@@ -153,10 +166,17 @@ func (s SlackTeamDeskService) maybeStartReadyWorkflow(ctx context.Context, event
 	input.ActionID = fmt.Sprintf("team_desk_handoff:%s:%d", candidate.Repo, candidate.Number)
 	input.Actor = actor
 	input.Body = fmt.Sprintf("start %s#%d from Slack team desk", candidate.Repo, candidate.Number)
-	_, err := s.Handoff.Start(ctx, state, input)
+	result, err := s.Handoff.Start(ctx, state, input)
 	if err != nil {
 		return false, err
 	}
+	slackLogInfo(ctx, s.Logger, "slack team desk handoff started",
+		slog.String("intent", "start"),
+		slog.String("handoff_result", result.Command.Status),
+		slog.String("pipeline_id", strings.Join(result.PipelineIDs, ",")),
+		slog.String("repo", candidate.Repo),
+		slog.Int("issue", candidate.Number),
+	)
 	return true, nil
 }
 
@@ -221,6 +241,7 @@ func (s SlackTeamDeskService) renderDiagnostics(text string) string {
 func renderIssueDiscoverySlack(candidates []IssueCandidate) string {
 	var b strings.Builder
 	b.WriteString("Scope Cat: Here are the best candidates I found.\n")
+	b.WriteString("Reply in this thread with `start issue 614`, `start 614`, `start #614`, or `start smore#614`.\n")
 	for _, readiness := range IssueReadinessOrder {
 		items := candidatesForReadiness(candidates, readiness, 5)
 		b.WriteString("\n")
@@ -241,6 +262,34 @@ func renderIssueDiscoverySlack(candidates []IssueCandidate) string {
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func isVisibleSlackSelectionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "issue selection:") ||
+		strings.Contains(msg, "was not found") ||
+		strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "unmapped slack user") ||
+		strings.Contains(msg, "not allowed") ||
+		strings.Contains(msg, "auth:")
+}
+
+func visibleSlackSelectionError(err error) string {
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "ambiguous"):
+		return "Scope Cat: I found more than one matching issue. Please clarify with `start workspace#number` or `start owner/repo#number`."
+	case strings.Contains(lower, "not found"), strings.Contains(lower, "was not found"):
+		return "Scope Cat: I could not find that issue. Please check the number or use `start owner/repo#number`."
+	case strings.Contains(lower, "unmapped slack user"), strings.Contains(lower, "not allowed"), strings.Contains(lower, "auth:"):
+		return "Scope Cat: I found the issue, but your Slack user is not authorized to start the pipeline. Ask an operator to update the Slack identity mapping."
+	default:
+		return "Scope Cat: I could not start that issue: " + msg
+	}
 }
 
 func renderIssueStartSummary(started, resumed, launched []IssueCandidate) string {

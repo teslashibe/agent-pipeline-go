@@ -2,9 +2,11 @@ package pipeline
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ type SlackWebClient struct {
 	PublicURL    string
 	Presentation SlackPresentationConfig
 	HTTPClient   *http.Client
+	Logger       *slog.Logger
 }
 
 type SlackMessagePayload struct {
@@ -137,21 +140,40 @@ func (c SlackWebClient) call(method string, payload map[string]any) (slackAPIRes
 	req.Header.Set("Content-Type", "application/json")
 	res, err := client.Do(req)
 	if err != nil {
+		c.logSlackAPIFailure(method, payload, err)
 		return slackAPIResponse{}, err
 	}
 	defer res.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return slackAPIResponse{}, fmt.Errorf("slack api %s: status %d", method, res.StatusCode)
+		err := fmt.Errorf("slack api %s: status %d", method, res.StatusCode)
+		c.logSlackAPIFailure(method, payload, err)
+		return slackAPIResponse{}, err
 	}
 	var parsed slackAPIResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return slackAPIResponse{}, fmt.Errorf("slack api %s: parse response: %w", method, err)
+		err = fmt.Errorf("slack api %s: parse response: %w", method, err)
+		c.logSlackAPIFailure(method, payload, err)
+		return slackAPIResponse{}, err
 	}
 	if !parsed.OK {
-		return slackAPIResponse{}, fmt.Errorf("slack api %s: %s", method, firstNonEmptyIntake(parsed.Error, "not ok"))
+		err := fmt.Errorf("slack api %s: %s", method, firstNonEmptyIntake(parsed.Error, "not ok"))
+		c.logSlackAPIFailure(method, payload, err)
+		return slackAPIResponse{}, err
 	}
 	return parsed, nil
+}
+
+func (c SlackWebClient) logSlackAPIFailure(method string, payload map[string]any, err error) {
+	channel, _ := payload["channel"].(string)
+	threadTS, _ := payload["thread_ts"].(string)
+	ts, _ := payload["ts"].(string)
+	slackLogError(context.Background(), c.Logger, "slack api call failed",
+		slog.String("method", method),
+		slog.String("channel", channel),
+		slog.String("thread_ts", firstNonEmptyIntake(threadTS, ts)),
+		slog.String("slack_api_error", err.Error()),
+	)
 }
 
 func (c SlackWebClient) permalink(thread SlackThreadRef) string {
