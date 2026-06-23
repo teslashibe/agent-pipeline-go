@@ -121,7 +121,7 @@ func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
 			Presentation: cfg.Presentation,
 		},
 		Dedupe:           NewSlackEventDedupe(2048, 10*time.Minute),
-		DiscoveryThreads: NewSlackDiscoveryThreadRegistry(24 * time.Hour),
+		DiscoveryThreads: NewSlackDiscoveryThreadRegistryAt(intakeStore.Dir(), 24*time.Hour),
 		StartWorker: func(ctx context.Context, id string, resume bool) error {
 			return StartWorker(context.Background(), id, resume, WorkerStarterConfig{WorkerBin: cfg.WorkerBin})
 		},

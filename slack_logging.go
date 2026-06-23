@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"regexp"
 	"strings"
@@ -36,6 +37,8 @@ func redactSlackLogAttr(attr slog.Attr) slog.Attr {
 	switch attr.Value.Kind() {
 	case slog.KindString:
 		attr.Value = slog.StringValue(redactSlackSecrets(attr.Value.String()))
+	case slog.KindAny:
+		attr.Value = slog.StringValue(redactSlackSecrets(fmt.Sprint(attr.Value.Any())))
 	case slog.KindGroup:
 		children := attr.Value.Group()
 		for i := range children {
