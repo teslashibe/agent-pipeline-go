@@ -117,14 +117,20 @@ same number could refer to more than one workspace, ask the user to use
 1. Create a new Slack app in the target workspace.
 2. Add a bot user. Suggested app name: `Agent Pipeline`.
 3. Configure bot token scopes:
+   - `app_mentions:read` so `@Agent Pipeline ...` reaches `/slack/events`
+   - `channels:history` so thread replies in public intake channels can be
+     delivered as `message.channels` events
    - `chat:write`
    - `chat:write.public` if the bot must post before being invited
    - `chat:write.customize` so role personas can render with configured
      `username` and `icon_url` values, such as Scope Cat or Release Cat
    - `commands`
    - `channels:read` for public-channel metadata if needed
+   - `groups:history` only if private channels are used
    - `groups:read` only if private channels are used
-4. Install the app to the workspace.
+4. Install the app to the workspace. If any scope or event subscription changes
+   later, reinstall the app before testing again; Slack will keep using the old
+   token grant until reinstall completes.
 5. Copy the bot token into Kubernetes Secrets as `AGENT_SLACK_BOT_TOKEN`.
 6. Copy the signing secret into Kubernetes Secrets as
    `AGENT_SLACK_SIGNING_SECRET`.
@@ -159,8 +165,9 @@ Enable these Slack app features:
 Subscribe the bot to these Events API bot events:
 
 - `app_mention`
-- `message.channels` for directed channel messages if the team wants
-  non-mention text such as `Scope Cat, what can we work on?`
+- `message.channels` for thread replies such as `start issue 614` after a
+  candidate-list mention
+- `message.groups` only if private channels are used
 
 For the slash command, use:
 
@@ -233,30 +240,35 @@ Before enabling production intake channels:
 
 Run this before production use:
 
-1. Create a test GitHub issue in a non-production repo or safe test issue.
-2. Add the configured intake-ready label or use the slash command.
-3. Mention `@Agent Pipeline what issues can we work on?` and verify Scope Cat
+1. Use a real Slack message in a safe test channel. Do not send synthetic
+   `app_mention` or `message.channels` payloads with fake timestamps to a real
+   production channel; Slack may be unable to attach those replies to a real
+   thread and can create confusing top-level messages.
+2. Create a test GitHub issue in a non-production repo or safe test issue.
+3. Add the configured intake-ready label or use the slash command.
+4. Mention `@Agent Pipeline what issues can we work on?` and verify Scope Cat
    groups candidates by readiness without exposing internal IDs.
-4. Reply `start issue N` for one new issue and verify Slack creates one visible
+5. Reply `start issue N` in that same Slack thread, without mentioning the app,
+   and verify Slack creates one visible
    issue thread with a Scope Cat first message.
-5. Reply `start issue N` again and verify Slack resumes the same issue thread
+6. Reply `start issue N` again and verify Slack resumes the same issue thread
    without creating a duplicate parent message.
-6. Start one existing and one new issue in a single message, for example
+7. Start one existing and one new issue in a single message, for example
    `start issue N and issue M`, and verify the team-desk thread summarizes both
    outcomes with issue-thread links when available.
-7. Run through scoping dialogue.
-8. Finalize a scoped ticket.
-9. Approve scope as a mapped maintainer/product owner.
-10. Verify `agent:ready-for-dev` handoff starts the pipeline.
-11. Verify pipeline state records the same Slack thread and GitHub issue.
-12. Verify the PR opens against the expected branch.
-13. Verify Slack approval/request-changes buttons affect the same issue thread.
-14. Verify review/fix/review loop updates include iteration context without
+8. Run through scoping dialogue.
+9. Finalize a scoped ticket.
+10. Approve scope as a mapped maintainer/product owner.
+11. Verify `agent:ready-for-dev` handoff starts the pipeline.
+12. Verify pipeline state records the same Slack thread and GitHub issue.
+13. Verify the PR opens against the expected branch.
+14. Verify Slack approval/request-changes buttons affect the same issue thread.
+15. Verify review/fix/review loop updates include iteration context without
    duplicate replay noise.
-15. Verify release/deploy/runtime updates come from the expected persona copy
+16. Verify release/deploy/runtime updates come from the expected persona copy
    and stay in the same issue thread.
-16. Verify audit comments are written to GitHub.
-17. Verify dashboard shows the run and recovered/manual-review states correctly.
+17. Verify audit comments are written to GitHub.
+18. Verify dashboard shows the run and recovered/manual-review states correctly.
 
 The expected result is one issue-linked Slack thread with all agent/persona
 updates in thread, one pipeline run, one PR, and a clear audit trail across

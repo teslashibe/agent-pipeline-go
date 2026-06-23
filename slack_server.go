@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -14,14 +15,17 @@ import (
 )
 
 type SlackHTTPServer struct {
-	SigningSecret string
-	ReplayWindow  time.Duration
-	Intake        SlackIntakeAdapter
-	Pipeline      SlackPipelineAdapter
-	IntakeService *IntakeService
-	TeamDesk      *SlackTeamDeskService
-	StartWorker   func(context.Context, string, bool) error
-	Now           func() time.Time
+	SigningSecret    string
+	ReplayWindow     time.Duration
+	Intake           SlackIntakeAdapter
+	Pipeline         SlackPipelineAdapter
+	IntakeService    *IntakeService
+	TeamDesk         *SlackTeamDeskService
+	Dedupe           *SlackEventDedupe
+	DiscoveryThreads *SlackDiscoveryThreadRegistry
+	Logger           *slog.Logger
+	StartWorker      func(context.Context, string, bool) error
+	Now              func() time.Time
 }
 
 func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
@@ -116,6 +120,8 @@ func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
 			Slack:        slackClient,
 			Presentation: cfg.Presentation,
 		},
+		Dedupe:           NewSlackEventDedupe(2048, 10*time.Minute),
+		DiscoveryThreads: NewSlackDiscoveryThreadRegistryAt(intakeStore.Dir(), 24*time.Hour),
 		StartWorker: func(ctx context.Context, id string, resume bool) error {
 			return StartWorker(context.Background(), id, resume, WorkerStarterConfig{WorkerBin: cfg.WorkerBin})
 		},
@@ -153,16 +159,37 @@ func (s *SlackHTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if payload.Type == "event_callback" && s.TeamDesk != nil {
-		event, handled, err := parseSlackTeamDeskEvent(body)
+		route, err := s.routeSlackTeamDeskEvent(body)
 		if err != nil {
+			slackLogError(r.Context(), s.Logger, "slack event route failed", slog.String("error", err.Error()))
 			writeJSON(w, http.StatusBadRequest, slackError(err))
 			return
 		}
-		if handled {
-			if _, err := s.TeamDesk.Handle(r.Context(), event); err != nil {
+		s.logSlackEventRoute(r.Context(), route)
+		if route.Handled {
+			result, err := s.TeamDesk.Handle(r.Context(), route.Event)
+			if result.Intent == "discover" && s.DiscoveryThreads != nil {
+				s.DiscoveryThreads.Remember(SlackThreadRef{
+					TeamID:    route.Event.TeamID,
+					ChannelID: route.Event.ChannelID,
+					ParentTS:  firstNonEmptyIntake(route.Event.ThreadTS, route.Event.MessageTS),
+					ThreadTS:  firstNonEmptyIntake(route.Event.ThreadTS, route.Event.MessageTS),
+				})
+			}
+			if err != nil {
+				slackLogError(r.Context(), s.Logger, "slack event handling failed",
+					slog.String("event_id", route.EventID),
+					slog.String("event_type", route.EventType),
+					slog.String("channel", route.Event.ChannelID),
+					slog.String("ts", route.Event.MessageTS),
+					slog.String("thread_ts", route.Event.ThreadTS),
+					slog.String("intent", route.Intent),
+					slog.String("error", err.Error()),
+				)
 				writeJSON(w, statusForCommandError(err), slackError(err))
 				return
 			}
+			s.logSlackTeamDeskResult(r.Context(), route, result)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -252,6 +279,8 @@ func slackIntakeCommandText(intakeID string, resumed bool, threadURL string) str
 type slackEventEnvelope struct {
 	Type      string `json:"type"`
 	Challenge string `json:"challenge"`
+	EventID   string `json:"event_id"`
+	EventTime int64  `json:"event_time"`
 	Event     struct {
 		Type        string `json:"type"`
 		Subtype     string `json:"subtype"`
@@ -266,34 +295,178 @@ type slackEventEnvelope struct {
 	TeamID string `json:"team_id"`
 }
 
+type slackEventRoute struct {
+	EventID      string
+	EventType    string
+	DedupeResult string
+	Intent       string
+	Reason       string
+	Handled      bool
+	Event        SlackTeamDeskEvent
+}
+
 func parseSlackTeamDeskEvent(body []byte) (SlackTeamDeskEvent, bool, error) {
-	var payload slackEventEnvelope
-	if err := json.Unmarshal(body, &payload); err != nil {
+	route, err := (&SlackHTTPServer{}).routeSlackTeamDeskEvent(body)
+	if err != nil {
 		return SlackTeamDeskEvent{}, false, err
 	}
-	if payload.Event.BotID != "" || payload.Event.Subtype == "bot_message" {
-		return SlackTeamDeskEvent{}, false, nil
+	return route.Event, route.Handled, nil
+}
+
+func (s *SlackHTTPServer) routeSlackTeamDeskEvent(body []byte) (slackEventRoute, error) {
+	var payload slackEventEnvelope
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return slackEventRoute{}, err
 	}
-	if payload.Event.Type != "app_mention" && payload.Event.Type != "message" {
-		return SlackTeamDeskEvent{}, false, nil
+	route := slackEventRoute{
+		EventID:   strings.TrimSpace(payload.EventID),
+		EventType: strings.TrimSpace(payload.Event.Type),
 	}
-	text := strings.TrimSpace(payload.Event.Text)
-	if payload.Event.Type == "message" && !directedAtScopeCat(text) {
-		return SlackTeamDeskEvent{}, false, nil
-	}
-	return SlackTeamDeskEvent{
+	event := SlackTeamDeskEvent{
 		TeamID:    payload.TeamID,
 		ChannelID: payload.Event.Channel,
 		ThreadTS:  payload.Event.ThreadTS,
 		MessageTS: payload.Event.TS,
 		UserID:    payload.Event.User,
-		Text:      text,
-	}, true, nil
+		Text:      strings.TrimSpace(payload.Event.Text),
+	}
+	route.Event = event
+	route.DedupeResult = "new"
+	if payload.Event.BotID != "" || payload.Event.Subtype == "bot_message" {
+		route.Reason = "bot_message"
+		return route, nil
+	}
+	if payload.Event.Type != "app_mention" && payload.Event.Type != "message" {
+		route.Reason = "unsupported_event_type"
+		return route, nil
+	}
+	text := strings.TrimSpace(payload.Event.Text)
+	intent := classifyTeamDeskIntent(stripSlackMentions(text))
+	route.Intent = intent
+	directed := directedAtScopeCat(text) || containsSlackUserMention(text)
+	inAgentThread := s.isAgentPipelineThread(event)
+	if payload.Event.Type == "message" && !directed && !inAgentThread {
+		route.Reason = "ignored_chatter"
+		return route, nil
+	}
+	if payload.Event.Type == "message" && !directed && intent != "start" && intent != "diagnostics" {
+		route.Reason = "ignored_thread_reply"
+		return route, nil
+	}
+	fallback := slackEventFallbackDedupeKey(payload)
+	if s.dedupe().Seen(route.EventID, fallback) {
+		route.DedupeResult = "duplicate"
+		route.Reason = "deduped"
+		return route, nil
+	}
+	route.Handled = true
+	route.Reason = "handled"
+	return route, nil
+}
+
+func (s *SlackHTTPServer) dedupe() *SlackEventDedupe {
+	if s.Dedupe == nil {
+		s.Dedupe = NewSlackEventDedupe(2048, 10*time.Minute)
+	}
+	return s.Dedupe
+}
+
+func slackEventFallbackDedupeKey(payload slackEventEnvelope) string {
+	text := strings.ToLower(strings.Join(strings.Fields(stripSlackMentions(payload.Event.Text)), " "))
+	thread := firstNonEmptyIntake(payload.Event.ThreadTS, payload.Event.TS)
+	return strings.Join([]string{
+		strings.TrimSpace(payload.TeamID),
+		strings.TrimSpace(payload.Event.Channel),
+		strings.TrimSpace(payload.Event.TS),
+		strings.TrimSpace(thread),
+		strings.TrimSpace(payload.Event.User),
+		text,
+	}, "|")
+}
+
+func (s *SlackHTTPServer) isAgentPipelineThread(event SlackTeamDeskEvent) bool {
+	threadTS := firstNonEmptyIntake(event.ThreadTS, event.MessageTS)
+	if s.DiscoveryThreads != nil && s.DiscoveryThreads.Contains(event.TeamID, event.ChannelID, threadTS) {
+		return true
+	}
+	if s.TeamDesk == nil || s.TeamDesk.Intake == nil || s.TeamDesk.Intake.Store == nil {
+		return false
+	}
+	for _, state := range s.TeamDesk.Intake.Store.ListStates() {
+		if state == nil {
+			continue
+		}
+		if slackThreadMatches(state.Slack, event.TeamID, event.ChannelID, threadTS) {
+			return true
+		}
+	}
+	return false
+}
+
+func slackThreadMatches(thread SlackThreadRef, teamID, channelID, threadTS string) bool {
+	if strings.TrimSpace(thread.ChannelID) == "" || strings.TrimSpace(channelID) == "" {
+		return false
+	}
+	if thread.ChannelID != channelID {
+		return false
+	}
+	if thread.TeamID != "" && teamID != "" && thread.TeamID != teamID {
+		return false
+	}
+	want := firstNonEmptyIntake(thread.ThreadTS, thread.ParentTS)
+	return want != "" && want == threadTS
+}
+
+func (s *SlackHTTPServer) logSlackEventRoute(ctx context.Context, route slackEventRoute) {
+	slackLogInfo(ctx, s.Logger, "slack event routed",
+		slog.String("event_id", route.EventID),
+		slog.String("event_type", route.EventType),
+		slog.String("channel", route.Event.ChannelID),
+		slog.String("ts", route.Event.MessageTS),
+		slog.String("thread_ts", route.Event.ThreadTS),
+		slog.String("dedupe_result", route.DedupeResult),
+		slog.String("intent", route.Intent),
+		slog.String("route_result", route.Reason),
+	)
+}
+
+func (s *SlackHTTPServer) logSlackTeamDeskResult(ctx context.Context, route slackEventRoute, result SlackTeamDeskResult) {
+	var selections []string
+	for _, c := range append(append(append([]IssueCandidate{}, result.Launched...), result.Started...), result.Resumed...) {
+		selections = append(selections, fmt.Sprintf("%s#%d", c.Repo, c.Number))
+	}
+	var pipelineIDs []string
+	if s.TeamDesk != nil && s.TeamDesk.Intake != nil && s.TeamDesk.Intake.Store != nil {
+		for _, c := range result.Launched {
+			if st, ok := s.TeamDesk.Intake.Store.FindBySource(c.Repo, c.Number); ok {
+				for _, record := range st.Handoffs {
+					if record.PipelineID != "" {
+						pipelineIDs = append(pipelineIDs, record.PipelineID)
+					}
+				}
+			}
+		}
+	}
+	slackLogInfo(ctx, s.Logger, "slack team desk handled",
+		slog.String("event_id", route.EventID),
+		slog.String("event_type", route.EventType),
+		slog.String("channel", route.Event.ChannelID),
+		slog.String("ts", route.Event.MessageTS),
+		slog.String("thread_ts", route.Event.ThreadTS),
+		slog.String("intent", result.Intent),
+		slog.String("issue_selection", strings.Join(selections, ",")),
+		slog.String("handoff_result", fmt.Sprintf("started=%d resumed=%d launched=%d errors=%d", len(result.Started), len(result.Resumed), len(result.Launched), len(result.Errors))),
+		slog.String("pipeline_id", strings.Join(pipelineIDs, ",")),
+	)
 }
 
 func directedAtScopeCat(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
 	return strings.Contains(lower, "scope cat") || strings.Contains(lower, "agent pipeline")
+}
+
+func containsSlackUserMention(text string) bool {
+	return strings.Contains(text, "<@")
 }
 
 func (s *SlackHTTPServer) verifiedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {

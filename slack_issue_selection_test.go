@@ -19,3 +19,32 @@ func TestParseSlackIssueSelections(t *testing.T) {
 		t.Fatalf("repo selection = %#v", got[3])
 	}
 }
+
+func TestParseSlackIssueSelectionsFinalMVPGrammar(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		text      string
+		repo      string
+		workspace string
+		number    int
+	}{
+		{text: "start issue 614", number: 614},
+		{text: "start 614", number: 614},
+		{text: "start #614", number: 614},
+		{text: "start smore#614", workspace: "smore", number: 614},
+		{text: "start teslashibe/smore#614", repo: "teslashibe/smore", number: 614},
+	}
+	for _, tt := range tests {
+		got := ParseSlackIssueSelections(tt.text)
+		if len(got) != 1 {
+			t.Fatalf("%q selections = %#v, want one", tt.text, got)
+		}
+		if got[0].Repo != tt.repo || got[0].Workspace != tt.workspace || got[0].Number != tt.number {
+			t.Fatalf("%q selection = %#v", tt.text, got[0])
+		}
+	}
+	if got := ParseSlackIssueSelections("random channel chatter about 614"); len(got) != 0 {
+		t.Fatalf("random chatter selections = %#v, want none", got)
+	}
+}
