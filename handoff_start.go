@@ -28,12 +28,13 @@ func (f PipelineStarterFunc) StartPipeline(ctx context.Context, cfg PipelineConf
 }
 
 type HandoffService struct {
-	GitHub     HandoffGitHubClient
-	Slack      SlackIntakeClient
-	Store      *IntakeDiskStore
-	Workspaces *WorkspaceRegistry
-	Starter    PipelineStarter
-	Now        func() time.Time
+	GitHub       HandoffGitHubClient
+	Slack        SlackIntakeClient
+	Store        *IntakeDiskStore
+	Workspaces   *WorkspaceRegistry
+	Starter      PipelineStarter
+	Presentation SlackPresentationConfig
+	Now          func() time.Time
 }
 
 type HandoffInput struct {
@@ -281,7 +282,12 @@ func (s HandoffService) recordExternalState(ctx context.Context, state *IntakeSt
 		}
 	}
 	if s.Slack != nil {
-		if err := s.Slack.PostReply(state.Slack, handoffSummary(records, false)); err != nil {
+		text := handoffSlackSummary(records, false)
+		if client, ok := s.Slack.(SlackPersonaPipelineClient); ok {
+			if err := client.PostPersonaPipelineReply(state.Slack, text, s.Presentation.Identity(IntakeRolePipelineRunner)); err != nil {
+				return err
+			}
+		} else if err := s.Slack.PostReply(state.Slack, text); err != nil {
 			return err
 		}
 		if err := s.Slack.UpdateParent(state.Slack, *state); err != nil {
@@ -345,6 +351,29 @@ func handoffSummary(records []HandoffRecord, dryRun bool) string {
 			fmt.Fprintf(&b, ": %s", record.PipelineID)
 		} else if !dryRun {
 			b.WriteString(": pending dependencies")
+		}
+	}
+	return b.String()
+}
+
+func handoffSlackSummary(records []HandoffRecord, dryRun bool) string {
+	var b strings.Builder
+	if dryRun {
+		b.WriteString("Pipeline Cat: I checked the implementation handoff. Completed: readiness validation. Next: start implementation when approved. User action: none right now.")
+	} else {
+		b.WriteString("Pipeline Cat: implementation is underway in this issue thread. Completed: handoff from Scope Cat. Next: work through the planned repo order. User action: none right now.")
+	}
+	for _, record := range records {
+		fmt.Fprintf(&b, "\n- %s#%d", record.Repo, record.Issue)
+		if record.Scope.MergeOrder > 0 {
+			fmt.Fprintf(&b, " [order %d]", record.Scope.MergeOrder)
+		}
+		if record.PipelineID == "" && !dryRun {
+			b.WriteString(": waiting on dependencies")
+		} else if dryRun {
+			b.WriteString(": ready to start")
+		} else {
+			b.WriteString(": started")
 		}
 	}
 	return b.String()

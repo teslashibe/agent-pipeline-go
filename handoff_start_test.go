@@ -20,11 +20,12 @@ func TestHandoffServiceStartApprovedScopedTicket(t *testing.T) {
 	starter := &fakePipelineStarter{ids: []string{"pipe-shared", "pipe-verum"}}
 	slack := &fakeHandoffSlack{}
 	service := HandoffService{
-		GitHub:  gh,
-		Slack:   slack,
-		Store:   store,
-		Starter: starter,
-		Now:     func() time.Time { return time.Date(2026, 6, 22, 13, 0, 0, 0, time.UTC) },
+		GitHub:       gh,
+		Slack:        slack,
+		Store:        store,
+		Starter:      starter,
+		Presentation: SlackPresentationConfig{Roles: map[string]SlackPresentationIdentity{IntakeRolePipelineRunner: {DisplayName: "Pipeline Cat"}}},
+		Now:          func() time.Time { return time.Date(2026, 6, 22, 13, 0, 0, 0, time.UTC) },
 	}
 
 	result, err := service.Start(context.Background(), state, handoffInputFixture(false))
@@ -42,6 +43,9 @@ func TestHandoffServiceStartApprovedScopedTicket(t *testing.T) {
 	}
 	if starter.configs[0].Provider != ProviderCodex || starter.configs[0].IssueNumber != 456 || starter.configs[0].RepoDir != "/tmp/repo" {
 		t.Fatalf("starter config[0] = %#v", starter.configs[0])
+	}
+	if starter.configs[0].Slack.ThreadTS != state.Slack.ThreadTS || starter.configs[0].Slack.ChannelID != state.Slack.ChannelID {
+		t.Fatalf("starter config Slack = %#v, want issue thread %#v", starter.configs[0].Slack, state.Slack)
 	}
 	if len(state.Handoffs) != 3 || state.Handoffs[0].PipelineID != "pipe-shared" || state.Handoffs[1].PipelineID != "" || state.Handoffs[2].NodeID != OrchestrationVerificationNodeID {
 		t.Fatalf("handoffs = %#v", state.Handoffs)
@@ -61,8 +65,8 @@ func TestHandoffServiceStartApprovedScopedTicket(t *testing.T) {
 	if !fakeCommentsContain(gh.comments, "pipe-shared") {
 		t.Fatalf("comments = %#v", gh.comments)
 	}
-	if len(slack.replies) != 1 || !strings.Contains(slack.replies[0], "pipe-shared") || slack.updated == 0 {
-		t.Fatalf("slack replies = %#v updated=%d", slack.replies, slack.updated)
+	if len(slack.replies) != 1 || !strings.Contains(slack.replies[0], "Pipeline Cat") || strings.Contains(slack.replies[0], "pipe-shared") || slack.updated == 0 || slack.identity.DisplayName != "Pipeline Cat" {
+		t.Fatalf("slack replies = %#v updated=%d identity=%#v", slack.replies, slack.updated, slack.identity)
 	}
 	got, ok := store.ReadState(state.ID)
 	if !ok || got.Status != IntakeStatusHandedOff || len(got.Handoffs) != 3 || got.Orchestration == nil {
@@ -316,8 +320,9 @@ func fakeCommentsContain(comments []fakeIssueComment, text string) bool {
 }
 
 type fakeHandoffSlack struct {
-	replies []string
-	updated int
+	replies  []string
+	updated  int
+	identity SlackPresentationIdentity
 }
 
 func (f *fakeHandoffSlack) PostParent(IntakeRequest, Workspace) (SlackThreadRef, error) {
@@ -331,5 +336,11 @@ func (f *fakeHandoffSlack) PostReply(_ SlackThreadRef, text string) error {
 
 func (f *fakeHandoffSlack) UpdateParent(_ SlackThreadRef, _ IntakeState) error {
 	f.updated++
+	return nil
+}
+
+func (f *fakeHandoffSlack) PostPersonaPipelineReply(_ SlackThreadRef, text string, identity SlackPresentationIdentity) error {
+	f.identity = identity
+	f.replies = append(f.replies, text)
 	return nil
 }

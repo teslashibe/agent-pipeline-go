@@ -162,29 +162,29 @@ func TestRenderPipelineSlackMessage(t *testing.T) {
 	state := pipelineCommandTestState("completed", "done")
 	state.MergeEligibility = &PipelineMergeEligibility{Eligible: true}
 	msg := RenderPipelineSlackMessage(PipelineEvent{Type: PipelineEventReviewVerdict, Repo: state.Repo, Issue: state.Issue}, state)
-	if !strings.Contains(msg, "Review verdict") || !strings.Contains(msg, "accepted") || !strings.Contains(msg, "all criteria met") {
+	if !strings.Contains(msg, "Review Cat") || !strings.Contains(msg, "accepted") || !strings.Contains(msg, "all criteria met") || !strings.Contains(msg, "User action") {
 		t.Fatalf("review message = %q", msg)
 	}
 	msg = RenderPipelineSlackMessage(PipelineEvent{Type: PipelineEventPROpened, Repo: state.Repo, Issue: state.Issue, PRNumber: state.PRNumber, PRURL: state.PRURL}, state)
-	if !strings.Contains(msg, "PR opened") || !strings.Contains(msg, state.PRURL) {
+	if !strings.Contains(msg, "Review Cat") || !strings.Contains(msg, "PR ready") || !strings.Contains(msg, state.PRURL) {
 		t.Fatalf("PR message = %q", msg)
 	}
 	msg = RenderPipelineSlackMessage(PipelineEvent{Type: PipelineEventChecksCompleted, Repo: state.Repo, Issue: state.Issue}, state)
-	if !strings.Contains(msg, "Checks passed") || !strings.Contains(msg, "eligible") {
+	if !strings.Contains(msg, "Review Cat") || !strings.Contains(msg, "checks passed") || !strings.Contains(msg, "eligible") {
 		t.Fatalf("checks message = %q", msg)
 	}
 	state.Checks = &PipelineCheckSummary{Status: "failed", Failed: true, BlockingReason: "go test failed"}
 	msg = RenderPipelineSlackMessage(PipelineEvent{Type: PipelineEventChecksCompleted, Repo: state.Repo, Issue: state.Issue}, state)
-	if !strings.Contains(msg, "Checks failed") || !strings.Contains(msg, "go test failed") {
+	if !strings.Contains(msg, "Review Cat") || !strings.Contains(msg, "checks need attention") || !strings.Contains(msg, "go test failed") {
 		t.Fatalf("failed checks message = %q", msg)
 	}
 	state.Release = &ReleaseState{Tag: "v1.2.4", CommitSHA: "abc123", Deployment: &ReleaseDeployment{ID: "deploy-42"}}
 	msg = RenderPipelineSlackMessage(PipelineEvent{Type: PipelineEventReleaseTagged, Repo: state.Repo, Issue: state.Issue}, state)
-	if !strings.Contains(msg, "Release tag pushed") || !strings.Contains(msg, "v1.2.4") {
+	if !strings.Contains(msg, "Release Cat") || !strings.Contains(msg, "release tag pushed") || !strings.Contains(msg, "v1.2.4") {
 		t.Fatalf("release tag message = %q", msg)
 	}
 	msg = RenderPipelineSlackMessage(PipelineEvent{Type: PipelineEventDeployVerified, Repo: state.Repo, Issue: state.Issue}, state)
-	if !strings.Contains(msg, "Deploy verified") || !strings.Contains(msg, "deploy-42") {
+	if !strings.Contains(msg, "Platform Cat") || !strings.Contains(msg, "deploy verified") || !strings.Contains(msg, "deploy-42") {
 		t.Fatalf("deploy message = %q", msg)
 	}
 }
@@ -199,7 +199,7 @@ func TestSlackPipelineEventSinkPostsToThread(t *testing.T) {
 	if err := (SlackPipelineEventSink{Client: client, State: state}).EmitPipelineEvent(event); err != nil {
 		t.Fatalf("EmitPipelineEvent: %v", err)
 	}
-	if len(client.replies) != 1 || client.thread.ChannelID != "C123" || !strings.Contains(client.replies[0], "PR opened") {
+	if len(client.replies) != 1 || client.thread.ChannelID != "C123" || !strings.Contains(client.replies[0], "PR ready") {
 		t.Fatalf("client = %#v replies=%#v", client.thread, client.replies)
 	}
 }
@@ -212,8 +212,102 @@ func TestConfiguredPipelineEventSinkReceivesRecordedEvents(t *testing.T) {
 	defer SetPipelineEventSink(nil)
 
 	recordPipelineEvent(state, PipelineEventReviewVerdict, "reviewed", time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC))
-	if len(client.replies) != 1 || !strings.Contains(client.replies[0], "Review verdict") {
+	if len(client.replies) != 1 || !strings.Contains(client.replies[0], "Review Cat") {
 		t.Fatalf("configured sink replies = %#v", client.replies)
+	}
+}
+
+func TestSlackPipelineEventSinkSuppressesReplayAndUsesPersona(t *testing.T) {
+	t.Parallel()
+
+	client := &fakeSlackPipelineClient{}
+	state := pipelineCommandTestState("running", "review")
+	state.Slack = SlackThreadRef{TeamID: "T123", ChannelID: "C123", ThreadTS: "1710000000.000100"}
+	presentation := SlackPresentationConfig{Roles: map[string]SlackPresentationIdentity{
+		IntakeRoleReviewAgent: {DisplayName: "Review Cat"},
+	}}
+	event := PipelineEvent{Type: PipelineEventReviewVerdict, Repo: state.Repo, Issue: state.Issue, Stage: "review", Status: "running", SlackThread: state.Slack}
+	sink := SlackPipelineEventSink{Client: client, State: state, Presentation: presentation}
+	if err := sink.EmitPipelineEvent(event); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.EmitPipelineEvent(event); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.replies) != 1 {
+		t.Fatalf("replies = %#v", client.replies)
+	}
+	if client.identity.DisplayName != "Review Cat" {
+		t.Fatalf("identity = %#v", client.identity)
+	}
+}
+
+func TestSlackPipelineEventSinkPersistsReplaySuppression(t *testing.T) {
+	t.Parallel()
+
+	store := NewDiskStoreAt(t.TempDir())
+	if err := store.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	state := pipelineCommandTestState("running", "review")
+	state.Slack = SlackThreadRef{TeamID: "T123", ChannelID: "C123", ThreadTS: "1710000000.000100"}
+	if err := store.WriteState(state, 0); err != nil {
+		t.Fatal(err)
+	}
+	event := PipelineEvent{Type: PipelineEventReviewVerdict, PipelineID: state.ID, Repo: state.Repo, Issue: state.Issue, Stage: "review", Status: "running", SlackThread: state.Slack}
+	client := &fakeSlackPipelineClient{}
+	sink := SlackPipelineEventSink{Client: client, Store: store, Presentation: SlackPresentationConfig{Roles: map[string]SlackPresentationIdentity{IntakeRoleReviewAgent: {DisplayName: "Review Cat"}}}}
+	if err := sink.EmitPipelineEvent(event); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, ok := store.ReadState(state.ID)
+	if !ok || reloaded.SlackTransitions[string(PipelineEventReviewVerdict)] == "" {
+		t.Fatalf("persisted state = %#v ok=%v", reloaded, ok)
+	}
+	if err := sink.EmitPipelineEvent(event); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.replies) != 1 {
+		t.Fatalf("replies = %#v", client.replies)
+	}
+}
+
+func TestSlackPipelineEventSinkLaterPersonasReuseIssueThread(t *testing.T) {
+	t.Parallel()
+
+	thread := SlackThreadRef{TeamID: "T123", ChannelID: "C123", ThreadTS: "1710000000.000100"}
+	state := pipelineCommandTestState("running", "code")
+	state.Slack = thread
+	state.Release = &ReleaseState{Tag: "v1.2.4", CommitSHA: "abc123", Deployment: &ReleaseDeployment{ID: "deploy-42"}}
+	client := &fakeSlackPipelineClient{}
+	presentation := SlackPresentationConfig{Roles: map[string]SlackPresentationIdentity{
+		IntakeRolePipelineRunner: {DisplayName: "Pipeline Cat"},
+		IntakeRoleReviewAgent:    {DisplayName: "Review Cat"},
+		IntakeRoleReleaseAgent:   {DisplayName: "Release Cat"},
+		IntakeRolePlatformAgent:  {DisplayName: "Platform Cat"},
+		IntakeRoleSupervisor:     {DisplayName: "Supervisor Cat"},
+	}}
+	sink := SlackPipelineEventSink{Client: client, State: state, Presentation: presentation}
+	events := []PipelineEvent{
+		{Type: PipelineEventStageChanged, Repo: state.Repo, Issue: state.Issue, Stage: "code", Status: "running", SlackThread: thread},
+		{Type: PipelineEventReviewVerdict, Repo: state.Repo, Issue: state.Issue, Stage: "review", Status: "running", SlackThread: thread},
+		{Type: PipelineEventReleaseTagged, Repo: state.Repo, Issue: state.Issue, Stage: "tag_release", Status: "running", SlackThread: thread},
+		{Type: PipelineEventDeployVerified, Repo: state.Repo, Issue: state.Issue, Stage: "deploy_verified", Status: "running", SlackThread: thread},
+		{Type: PipelineEventFailed, Repo: state.Repo, Issue: state.Issue, Stage: "manual_review", Status: PipelineStatusFailed, Message: "needs maintainer", SlackThread: thread},
+	}
+	for _, event := range events {
+		if err := sink.EmitPipelineEvent(event); err != nil {
+			t.Fatal(err)
+		}
+		if client.thread.ChannelID != thread.ChannelID || client.thread.ThreadTS != thread.ThreadTS {
+			t.Fatalf("thread = %#v, want %#v", client.thread, thread)
+		}
+	}
+	got := strings.Join(client.replies, "\n")
+	for _, want := range []string{"Pipeline Cat", "Review Cat", "Release Cat", "Platform Cat", "Supervisor Cat"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("replies missing %s: %#v", want, client.replies)
+		}
 	}
 }
 
@@ -231,8 +325,9 @@ func readSlackPipelineFixturePayloads(t *testing.T) []map[string]any {
 }
 
 type fakeSlackPipelineClient struct {
-	thread  SlackThreadRef
-	replies []string
+	thread   SlackThreadRef
+	replies  []string
+	identity SlackPresentationIdentity
 }
 
 func (f *fakeSlackPipelineClient) PostPipelineReply(thread SlackThreadRef, text string) error {
@@ -243,6 +338,13 @@ func (f *fakeSlackPipelineClient) PostPipelineReply(thread SlackThreadRef, text 
 
 func (f *fakeSlackPipelineClient) UpdatePipelineParent(thread SlackThreadRef, text string) error {
 	f.thread = thread
+	f.replies = append(f.replies, text)
+	return nil
+}
+
+func (f *fakeSlackPipelineClient) PostPersonaPipelineReply(thread SlackThreadRef, text string, identity SlackPresentationIdentity) error {
+	f.thread = thread
+	f.identity = identity
 	f.replies = append(f.replies, text)
 	return nil
 }

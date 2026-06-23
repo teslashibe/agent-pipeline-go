@@ -73,7 +73,7 @@ func (c SlackWebClient) PostParent(req IntakeRequest, workspace Workspace) (Slac
 }
 
 func (c SlackWebClient) PostReply(thread SlackThreadRef, text string) error {
-	payload := RenderSlackReplyPayload(thread, text, "slack_reply", c.Presentation.Identity(IntakeRolePipelineRunner))
+	payload := RenderSlackReplyPayload(thread, text, "slack_reply", c.Presentation.Identity(IntakeRoleScopingAgent))
 	_, err := c.call(payload.Method, payload.Map())
 	return err
 }
@@ -85,7 +85,21 @@ func (c SlackWebClient) UpdateParent(thread SlackThreadRef, state IntakeState) e
 }
 
 func (c SlackWebClient) PostPipelineReply(thread SlackThreadRef, text string) error {
-	return c.PostReply(thread, text)
+	payload := RenderSlackReplyPayload(thread, text, "pipeline_reply", c.Presentation.Identity(IntakeRolePipelineRunner))
+	_, err := c.call(payload.Method, payload.Map())
+	return err
+}
+
+func (c SlackWebClient) PostPersonaPipelineReply(thread SlackThreadRef, text string, identity SlackPresentationIdentity) error {
+	payload := RenderSlackReplyPayload(thread, text, "pipeline_reply", identity)
+	_, err := c.call(payload.Method, payload.Map())
+	return err
+}
+
+func (c SlackWebClient) PostTeamDeskReply(thread SlackThreadRef, text string, identity SlackPresentationIdentity) error {
+	payload := RenderSlackReplyPayload(thread, text, "team_desk_reply", identity)
+	_, err := c.call(payload.Method, payload.Map())
+	return err
 }
 
 func (c SlackWebClient) UpdatePipelineParent(thread SlackThreadRef, text string) error {
@@ -151,8 +165,8 @@ func (c SlackWebClient) permalink(thread SlackThreadRef) string {
 
 func renderIntakeParentText(req IntakeRequest, workspace Workspace, presentation SlackPresentationConfig) string {
 	agent := presentation.Identity(IntakeRoleScopingAgent).DisplayName
-	return fmt.Sprintf("%s intake: %s#%d %s\nWorkspace: %s\nPrimary repo: %s\n%s is ready to scope this issue.",
-		firstNonEmptyIntake(workspace.DisplayName, workspace.ID),
+	return fmt.Sprintf("%s:\n%s#%d %s\nWorkspace: %s\nPrimary repo: %s\n%s opened this issue thread so scoping, implementation, review, release, and recovery stay together.",
+		agent,
 		req.Source.Repo,
 		req.Source.IssueNumber,
 		req.Source.Title,
@@ -163,12 +177,30 @@ func renderIntakeParentText(req IntakeRequest, workspace Workspace, presentation
 
 func renderIntakeStateText(state IntakeState, presentation SlackPresentationConfig) string {
 	maintainer := presentation.Identity(IntakeRoleMaintainer).DisplayName
-	return fmt.Sprintf("Intake %s for %s#%d is %s.\nMaintainer role: %s",
-		state.ID,
+	return fmt.Sprintf("%s#%d is %s.\nMaintainer role: %s",
 		state.SourceRepo,
 		state.SourceIssue,
-		state.Status,
+		intakeStatusSlackLabel(state.Status),
 		maintainer)
+}
+
+func intakeStatusSlackLabel(status string) string {
+	switch status {
+	case IntakeStatusReported, IntakeStatusEnriched, IntakeStatusScoping:
+		return "being scoped"
+	case IntakeStatusScopedTicket:
+		return "ready for approval"
+	case IntakeStatusApprovedForDev:
+		return "ready for implementation"
+	case IntakeStatusHandedOff:
+		return "in implementation"
+	case IntakeStatusPaused:
+		return "paused"
+	case IntakeStatusBlocked:
+		return "blocked"
+	default:
+		return "in progress"
+	}
 }
 
 func RenderIntakeParentSlackPayload(req IntakeRequest, workspace Workspace, presentation SlackPresentationConfig) SlackMessagePayload {

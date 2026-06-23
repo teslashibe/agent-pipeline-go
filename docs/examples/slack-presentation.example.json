@@ -9,7 +9,7 @@
       "icon_url": "https://example.com/agent-icons/scope.png"
     },
     "pipeline_runner": {
-      "display_name": "Build Cat",
+      "display_name": "Pipeline Cat",
       "icon_url": "https://example.com/agent-icons/build.png"
     },
     "review_agent": {
@@ -19,6 +19,10 @@
     "release_agent": {
       "display_name": "Release Cat",
       "icon_url": "https://example.com/agent-icons/release.png"
+    },
+    "platform_agent": {
+      "display_name": "Platform Cat",
+      "icon_url": "https://example.com/agent-icons/platform.png"
     },
     "ui_review_agent": {
       "display_name": "UI Cat",

@@ -58,7 +58,7 @@ func TestIntakeServiceOpenOrResumeSlackThread(t *testing.T) {
 	if slack.posts != 1 || len(slack.replies) != 1 {
 		t.Fatalf("Slack posts = %d replies = %d, want 1 and 1", slack.posts, len(slack.replies))
 	}
-	if got := slack.replies[0]; got == "" || !containsAll(got, []string{"Scope Cat opened", "Current state: scoping", "automatic Codex scoping"}) {
+	if got := slack.replies[0]; got == "" || !containsAll(got, []string{"Scope Cat", "opened this issue thread", "First useful question"}) {
 		t.Fatalf("first reply = %q", got)
 	}
 	if state.Status != IntakeStatusScoping || state.Slack.ChannelID != "C123" || state.AppKey != "verum" {

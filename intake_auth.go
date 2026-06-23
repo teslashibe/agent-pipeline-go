@@ -11,6 +11,10 @@ const (
 	IntakeRoleProductOwner   = "product_owner"
 	IntakeRolePipelineRunner = "pipeline_runner"
 	IntakeRoleAuditor        = "auditor"
+	IntakeRoleReviewAgent    = "review_agent"
+	IntakeRoleReleaseAgent   = "release_agent"
+	IntakeRolePlatformAgent  = "platform_agent"
+	IntakeRoleSupervisor     = "supervisor"
 )
 
 type SlackActor struct {

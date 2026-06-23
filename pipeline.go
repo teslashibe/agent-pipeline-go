@@ -115,6 +115,7 @@ type PipelineState struct {
 	Events           []PipelineEvent                  `json:"events,omitempty"`
 	AuditEvents      []AuditEvent                     `json:"audit_events,omitempty"`
 	ProcessedActions map[string]PipelineCommandResult `json:"processed_actions,omitempty"`
+	SlackTransitions map[string]string                `json:"slack_transitions,omitempty"`
 
 	// WorkerPID is the OS PID of the detached worker subprocess running this
 	// pipeline. Persisted so a restarted MCP server can cancel the pipeline.
