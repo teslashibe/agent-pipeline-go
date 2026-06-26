@@ -1,0 +1,146 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	pipeline "github.com/teslashibe/agent-pipeline-go"
+)
+
+type fakeStackService struct {
+	submitReq    pipeline.IssueStackSubmitRequest
+	statusID     string
+	cancelID     string
+	cancelReason string
+	reconcileID  string
+	err          error
+}
+
+func (f *fakeStackService) Submit(_ context.Context, req pipeline.IssueStackSubmitRequest) (pipeline.IssueStackSubmitResult, error) {
+	f.submitReq = req
+	if f.err != nil {
+		return pipeline.IssueStackSubmitResult{}, f.err
+	}
+	state := &pipeline.IssueStack{StackID: "stack-1", Status: pipeline.IssueStackStatusPending, Provider: req.Provider}
+	return pipeline.IssueStackSubmitResult{OK: true, StackID: "stack-1", Status: state.Status, Provider: req.Provider, State: state}, nil
+}
+
+func (f *fakeStackService) Status(_ context.Context, id string) (pipeline.IssueStackStatusResult, error) {
+	f.statusID = id
+	if f.err != nil {
+		return pipeline.IssueStackStatusResult{}, f.err
+	}
+	return pipeline.IssueStackStatusResult{OK: true, State: &pipeline.IssueStack{StackID: id, Status: pipeline.IssueStackStatusPending}}, nil
+}
+
+func (f *fakeStackService) Cancel(_ context.Context, id, reason string) (pipeline.IssueStackCancelResult, error) {
+	f.cancelID = id
+	f.cancelReason = reason
+	if f.err != nil {
+		return pipeline.IssueStackCancelResult{}, f.err
+	}
+	state := &pipeline.IssueStack{StackID: id, Status: pipeline.IssueStackStatusCancelled}
+	return pipeline.IssueStackCancelResult{OK: true, StackID: id, Status: state.Status, State: state}, nil
+}
+
+func (f *fakeStackService) Reconcile(_ context.Context, id string) (pipeline.IssueStackReconcileResult, error) {
+	f.reconcileID = id
+	if f.err != nil {
+		return pipeline.IssueStackReconcileResult{}, f.err
+	}
+	return pipeline.IssueStackReconcileResult{OK: true, StackID: id, Status: pipeline.IssueStackStatusPending, Implemented: false, Message: "active reconcile is not yet implemented"}, nil
+}
+
+func TestRunSubmitParsesRepeatedFlagsAndWritesJSON(t *testing.T) {
+	fake := &fakeStackService{}
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"submit",
+		"--repo", "teslashibe/agent-pipeline-go",
+		"--base-branch", "main",
+		"--feature-branch", "feature/stack",
+		"--issue", "teslashibe/agent-pipeline-go#88",
+		"--issue", "teslashibe/agent-pipeline-go#89",
+		"--depends", "teslashibe/agent-pipeline-go#89:teslashibe/agent-pipeline-go#88",
+		"--provider", "gemini",
+		"--state-dir", "/tmp/stacks",
+	}, &stdout, &stderr, func(stateDir string) stackService {
+		if stateDir != "/tmp/stacks" {
+			t.Fatalf("stateDir = %q", stateDir)
+		}
+		return fake
+	})
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	if fake.submitReq.Provider != pipeline.ProviderGemini || len(fake.submitReq.Issues) != 2 || len(fake.submitReq.Depends) != 1 {
+		t.Fatalf("submit req = %#v", fake.submitReq)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("decode stdout: %v\n%s", err, stdout.String())
+	}
+	if got["ok"] != true || got["stack_id"] != "stack-1" || got["provider"] != "gemini" {
+		t.Fatalf("stdout shape = %#v", got)
+	}
+}
+
+func TestRunStatusCancelReconcile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want func(*fakeStackService) bool
+	}{
+		{name: "status positional", args: []string{"status", "stack-1"}, want: func(f *fakeStackService) bool { return f.statusID == "stack-1" }},
+		{name: "cancel flag", args: []string{"cancel", "--stack-id", "stack-2", "--reason", "done"}, want: func(f *fakeStackService) bool { return f.cancelID == "stack-2" && f.cancelReason == "done" }},
+		{name: "reconcile flag", args: []string{"reconcile", "--stack-id", "stack-3"}, want: func(f *fakeStackService) bool { return f.reconcileID == "stack-3" }},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeStackService{}
+			var stdout, stderr bytes.Buffer
+			code := run(context.Background(), tc.args, &stdout, &stderr, func(string) stackService { return fake })
+			if code != 0 {
+				t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+			}
+			if !tc.want(fake) {
+				t.Fatalf("fake = %#v", fake)
+			}
+			if !strings.Contains(stdout.String(), `"ok": true`) {
+				t.Fatalf("stdout = %s", stdout.String())
+			}
+		})
+	}
+}
+
+func TestRunWritesStructuredErrors(t *testing.T) {
+	fake := &fakeStackService{err: pipeline.NewIssueStackError(pipeline.IssueStackErrorNotFound, "missing", nil)}
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"status", "missing"}, &stdout, &stderr, func(string) stackService { return fake })
+	if code != 1 {
+		t.Fatalf("exit = %d", code)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout = %s", stdout.String())
+	}
+	var got cliError
+	if err := json.Unmarshal(stderr.Bytes(), &got); err != nil {
+		t.Fatalf("decode stderr: %v\n%s", err, stderr.String())
+	}
+	if got.OK || got.Code != pipeline.IssueStackErrorNotFound || got.Error != "missing" {
+		t.Fatalf("error shape = %#v", got)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), nil, &stdout, &stderr, func(string) stackService { return fake })
+	if code != 2 {
+		t.Fatalf("validation exit = %d", code)
+	}
+	if !strings.Contains(stderr.String(), string(pipeline.IssueStackErrorValidationFailed)) {
+		t.Fatalf("validation stderr = %s", stderr.String())
+	}
+}

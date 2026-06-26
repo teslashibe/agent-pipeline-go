@@ -65,7 +65,9 @@ func (s *IssueStackDiskStore) WriteState(state *IssueStack) error {
 	if state.CreatedAt.IsZero() {
 		state.CreatedAt = now
 	}
-	state.UpdatedAt = now
+	if state.UpdatedAt.IsZero() {
+		state.UpdatedAt = now
+	}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return fmt.Errorf("issue stack disk: marshal: %w", err)
