@@ -291,6 +291,7 @@ func NextRunnable(stack *IssueStack, now time.Time) []IssueStackNode {
 		nodes[node.ID] = node
 	}
 	var runnable []IssueStackNode
+	changed := false
 	for _, node := range stack.Nodes {
 		if node.Status != IssueStackNodePending {
 			continue
@@ -299,13 +300,13 @@ func NextRunnable(stack *IssueStack, now time.Time) []IssueStackNode {
 		for _, depID := range node.Dependencies {
 			dep, ok := nodes[depID]
 			if !ok {
-				stack.appendAudit(IssueStackAuditDependencyBlocked, node.ID, depID, node.Status, "dependency is missing", now)
+				changed = stack.appendDependencyBlockedAudit(node.ID, depID, node.Status, "dependency is missing", now) || changed
 				blocked = true
 				continue
 			}
 			reason := issueStackDependencyBlockReason(dep, stack.FeatureBranch)
 			if reason != "" {
-				stack.appendAudit(IssueStackAuditDependencyBlocked, node.ID, depID, node.Status, reason, now)
+				changed = stack.appendDependencyBlockedAudit(node.ID, depID, node.Status, reason, now) || changed
 				blocked = true
 			}
 		}
@@ -318,6 +319,9 @@ func NextRunnable(stack *IssueStack, now time.Time) []IssueStackNode {
 		return runnable[i].ID < runnable[j].ID
 	})
 	if len(runnable) > 0 {
+		changed = true
+	}
+	if changed {
 		stack.UpdatedAt = now
 	}
 	return runnable
@@ -604,6 +608,27 @@ func (s *IssueStack) appendAudit(action, nodeID, dependencyID, resultingState, b
 		ResultingState: strings.TrimSpace(resultingState),
 		Body:           strings.TrimSpace(body),
 	})
+}
+
+func (s *IssueStack) appendDependencyBlockedAudit(nodeID, dependencyID, resultingState, body string, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	dependencyID = strings.TrimSpace(dependencyID)
+	resultingState = strings.TrimSpace(resultingState)
+	body = strings.TrimSpace(body)
+	for _, event := range s.AuditEvents {
+		if event.Action == IssueStackAuditDependencyBlocked &&
+			event.NodeID == nodeID &&
+			event.DependencyID == dependencyID &&
+			event.ResultingState == resultingState &&
+			event.Body == body {
+			return false
+		}
+	}
+	s.appendAudit(IssueStackAuditDependencyBlocked, nodeID, dependencyID, resultingState, body, now)
+	return true
 }
 
 func isTerminalIssueStackNodeStatus(status string) bool {

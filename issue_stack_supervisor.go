@@ -109,6 +109,7 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		return s.result(stack, report, "feature branch verification failed"), nil
 	}
 
+	s.recordDependencyBlockedAudit(stack, now)
 	s.refreshNodes(ctx, stack, &report, now)
 	s.propagateBlockedDependents(stack, &report, now)
 	s.recoverRuns(ctx, stack, &report, now)
@@ -135,6 +136,34 @@ func (s IssueStackSupervisor) ensureFeatureBranch(ctx context.Context, stack *Is
 	}
 	s.auditOnce(stack, IssueStackAuditBranchVerified, "", key, "feature branch verified from base branch", now)
 	return nil
+}
+
+func (s IssueStackSupervisor) recordDependencyBlockedAudit(stack *IssueStack, now time.Time) {
+	nodes := make(map[string]IssueStackNode, len(stack.Nodes))
+	for _, node := range stack.Nodes {
+		nodes[node.ID] = node
+	}
+	for _, node := range stack.Nodes {
+		if node.Status != IssueStackNodePending {
+			continue
+		}
+		for _, depID := range node.Dependencies {
+			dep, ok := nodes[depID]
+			reason := "dependency is missing"
+			if ok {
+				reason = issueStackDependencyBlockReason(dep, stack.FeatureBranch)
+			}
+			if reason == "" {
+				continue
+			}
+			key := auditKey(IssueStackAuditDependencyBlocked, node.ID, depID)
+			if s.hasAudit(stack, IssueStackAuditDependencyBlocked, node.ID, key) {
+				continue
+			}
+			stack.appendAudit(IssueStackAuditDependencyBlocked, node.ID, depID, node.Status, key+" "+reason, now)
+			stack.UpdatedAt = now
+		}
+	}
 }
 
 func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) {

@@ -292,7 +292,7 @@ func attachIssueStackPipelineConfigs(stack *IssueStack, provider Provider) {
 			Provider:    provider,
 			Repo:        node.Repo,
 			IssueNumber: node.IssueNumber,
-			BaseBranch:  stack.BaseBranch,
+			BaseBranch:  stack.FeatureBranch,
 			PipelineID:  pipelineID,
 		}
 		node.PipelineConfig = &cfg
