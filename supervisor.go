@@ -145,6 +145,35 @@ type PRGateInput struct {
 	ChangedFiles            []string
 }
 
+type IssueStackPREvidence struct {
+	Repo                    string
+	Number                  int
+	BaseBranch              string
+	ExpectedBaseBranch      string
+	StatusCheckRollup       *IssueStackPRStatusCheckRollup
+	MergeStateStatus        string
+	LocalVerificationStatus string
+	LinkedIssue             int
+	ReviewPresent           bool
+	ReviewAllMet            bool
+	Approved                bool
+	ChangedFiles            []string
+}
+
+type IssueStackPRStatusCheckRollup struct {
+	State      string
+	Status     string
+	Conclusion string
+	Contexts   []IssueStackPRStatusCheck
+	Nodes      []IssueStackPRStatusCheck
+}
+
+type IssueStackPRStatusCheck struct {
+	State      string
+	Status     string
+	Conclusion string
+}
+
 type PRGateResult struct {
 	Repo            string            `json:"repo,omitempty"`
 	Number          int               `json:"number,omitempty"`
@@ -431,6 +460,79 @@ func EvaluatePRMergeGate(in PRGateInput, cfg SupervisorConfig) PRGateResult {
 		pass("generated_junk")
 	}
 	return result
+}
+
+func parseIssueStackPREvidence(in IssueStackPREvidence) PRGateInput {
+	return PRGateInput{
+		Repo:                    strings.TrimSpace(in.Repo),
+		Number:                  in.Number,
+		BaseBranch:              strings.TrimSpace(in.BaseBranch),
+		ExpectedBaseBranch:      strings.TrimSpace(in.ExpectedBaseBranch),
+		CIStatus:                issueStackStatusCheckRollupStatus(in.StatusCheckRollup),
+		LocalVerificationStatus: strings.TrimSpace(in.LocalVerificationStatus),
+		LinkedIssue:             in.LinkedIssue,
+		ReviewPresent:           in.ReviewPresent,
+		ReviewAllMet:            in.ReviewAllMet,
+		BranchFresh:             issueStackMergeStateIsFresh(in.MergeStateStatus),
+		Approved:                in.Approved,
+		ChangedFiles:            append([]string(nil), in.ChangedFiles...),
+	}
+}
+
+func issueStackStatusCheckRollupStatus(rollup *IssueStackPRStatusCheckRollup) string {
+	if rollup == nil {
+		return "missing"
+	}
+	values := []string{rollup.State, rollup.Status, rollup.Conclusion}
+	for _, check := range rollup.Contexts {
+		values = append(values, check.State, check.Status, check.Conclusion)
+	}
+	for _, check := range rollup.Nodes {
+		values = append(values, check.State, check.Status, check.Conclusion)
+	}
+	seen := false
+	for _, value := range values {
+		switch normalizedPRCheckState(value) {
+		case "":
+			continue
+		case "passed":
+			seen = true
+		case "failed":
+			return "failed"
+		case "pending":
+			return "pending"
+		default:
+			return "unknown"
+		}
+	}
+	if !seen {
+		return "missing"
+	}
+	return "passed"
+}
+
+func normalizedPRCheckState(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "":
+		return ""
+	case "success", "successful", "passed", "pass":
+		return "passed"
+	case "failure", "failed", "fail", "error", "errored", "cancelled", "canceled", "timed_out", "action_required", "startup_failure", "skipped", "neutral":
+		return "failed"
+	case "pending", "queued", "in_progress", "waiting", "requested", "expected":
+		return "pending"
+	default:
+		return "unknown"
+	}
+}
+
+func issueStackMergeStateIsFresh(value string) bool {
+	switch strings.ToUpper(strings.TrimSpace(value)) {
+	case "CLEAN", "HAS_HOOKS":
+		return true
+	default:
+		return false
+	}
 }
 
 func PlanHardeningTickets(failures []FailureClassification, cfg SupervisorConfig) []HardeningTicketPlan {
