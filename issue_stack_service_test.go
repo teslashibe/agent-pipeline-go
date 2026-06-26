@@ -34,6 +34,17 @@ func TestIssueStackServiceSubmitStatusCancel(t *testing.T) {
 	if submitted.State.Nodes[0].PipelineConfig == nil || submitted.State.Nodes[0].PipelineConfig.Provider != ProviderCodex {
 		t.Fatalf("pipeline config = %#v", submitted.State.Nodes[0].PipelineConfig)
 	}
+	for _, node := range submitted.State.Nodes {
+		if node.PipelineConfig == nil {
+			t.Fatalf("node %s pipeline config is nil", node.ID)
+		}
+		if node.PipelineConfig.BaseBranch != submitted.State.FeatureBranch {
+			t.Fatalf("node %s pipeline config base branch = %q, want feature branch %q", node.ID, node.PipelineConfig.BaseBranch, submitted.State.FeatureBranch)
+		}
+		if node.PipelineConfig.BaseBranch == submitted.State.BaseBranch {
+			t.Fatalf("node %s pipeline config targets stack base branch %q", node.ID, submitted.State.BaseBranch)
+		}
+	}
 
 	status, err := service.Status(context.Background(), submitted.StackID)
 	if err != nil {
@@ -163,5 +174,47 @@ func TestIssueStackServiceJSONShape(t *testing.T) {
 	}
 	if shaped.State.Nodes[0].PipelineID == "" || shaped.State.Nodes[0].PipelineConfig == nil {
 		t.Fatalf("node shape = %#v", shaped.State.Nodes[0])
+	}
+}
+
+func TestIssueStackServiceReconcileRecordsDependencyBlockedAuditIdempotently(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	store := NewIssueStackDiskStoreAt(t.TempDir())
+	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
+	submitted, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		Repo:          "teslashibe/agent-pipeline-go",
+		BaseBranch:    "main",
+		FeatureBranch: "feature/reconcile",
+		Issues:        []string{"teslashibe/agent-pipeline-go#88", "teslashibe/agent-pipeline-go#89"},
+		Depends:       []string{"teslashibe/agent-pipeline-go#89:teslashibe/agent-pipeline-go#88"},
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if err := SetIssueStackNodeStatus(submitted.State, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status:   IssueStackNodeCompleted,
+		PRNumber: 20,
+		Merged:   boolPtr(false),
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+	if err := store.WriteState(submitted.State); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+
+	first, err := service.Reconcile(context.Background(), submitted.StackID)
+	if err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	firstCount := countIssueStackAudit(first.State, IssueStackAuditDependencyBlocked)
+	if firstCount != 1 {
+		t.Fatalf("dependency-blocked audit count after first reconcile = %d, want 1; events=%#v", firstCount, first.State.AuditEvents)
+	}
+	second, err := service.Reconcile(context.Background(), submitted.StackID)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if got := countIssueStackAudit(second.State, IssueStackAuditDependencyBlocked); got != firstCount {
+		t.Fatalf("dependency-blocked audit count after second reconcile = %d, want %d; events=%#v", got, firstCount, second.State.AuditEvents)
 	}
 }

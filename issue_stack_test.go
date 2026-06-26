@@ -314,6 +314,37 @@ func TestIssueStackAuditEvents(t *testing.T) {
 	}
 }
 
+func TestIssueStackDependencyBlockedAuditIsIdempotent(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack, err := NewIssueStack(issueStackInputFixture(), now)
+	if err != nil {
+		t.Fatalf("NewIssueStack: %v", err)
+	}
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status:       IssueStackNodeCompleted,
+		PRNumber:     20,
+		Merged:       boolPtr(true),
+		MergedBranch: "main",
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+
+	if got := issueStackNodeIDs(NextRunnable(stack, now.Add(2*time.Minute))); len(got) != 0 {
+		t.Fatalf("runnable after wrong branch merge = %#v, want none", got)
+	}
+	if got := countIssueStackAudit(stack, IssueStackAuditDependencyBlocked); got != 1 {
+		t.Fatalf("dependency-blocked audit count = %d, want 1; events=%#v", got, stack.AuditEvents)
+	}
+	if got := issueStackNodeIDs(NextRunnable(stack, now.Add(3*time.Minute))); len(got) != 0 {
+		t.Fatalf("runnable after repeated check = %#v, want none", got)
+	}
+	if got := countIssueStackAudit(stack, IssueStackAuditDependencyBlocked); got != 1 {
+		t.Fatalf("dependency-blocked audit count after repeated check = %d, want 1; events=%#v", got, stack.AuditEvents)
+	}
+}
+
 func issueStackInputFixture() IssueStackCreateInput {
 	return IssueStackCreateInput{
 		StackID:       "stack-88",
@@ -342,6 +373,16 @@ func issueStackHasAudit(stack *IssueStack, action string) bool {
 		}
 	}
 	return false
+}
+
+func countIssueStackAudit(stack *IssueStack, action string) int {
+	count := 0
+	for _, event := range stack.AuditEvents {
+		if event.Action == action {
+			count++
+		}
+	}
+	return count
 }
 
 func issueStackNodeByID(stack *IssueStack, id string) *IssueStackNode {
