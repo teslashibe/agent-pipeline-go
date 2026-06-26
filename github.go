@@ -196,6 +196,37 @@ type PullRequest struct {
 	IsDraft bool   `json:"isDraft"`
 }
 
+// EnsureBranchFromBase verifies a remote branch exists, creating it from base
+// when it is missing.
+func (g *GHClient) EnsureBranchFromBase(ctx context.Context, repo, baseBranch, featureBranch string) error {
+	if strings.TrimSpace(repo) == "" || strings.TrimSpace(baseBranch) == "" || strings.TrimSpace(featureBranch) == "" {
+		return errors.New("gh: repo, base branch, and feature branch are required")
+	}
+	if _, err := g.run(ctx, "api", fmt.Sprintf("repos/%s/git/ref/heads/%s", repo, featureBranch)); err == nil {
+		return nil
+	}
+	out, err := g.run(ctx, "api", fmt.Sprintf("repos/%s/git/ref/heads/%s", repo, baseBranch))
+	if err != nil {
+		return fmt.Errorf("gh: fetch base branch %s: %w", baseBranch, err)
+	}
+	var raw struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return fmt.Errorf("gh: parse base branch ref: %w", err)
+	}
+	if strings.TrimSpace(raw.Object.SHA) == "" {
+		return fmt.Errorf("gh: base branch %s returned no sha", baseBranch)
+	}
+	_, err = g.run(ctx, "api", fmt.Sprintf("repos/%s/git/refs", repo), "-f", "ref=refs/heads/"+featureBranch, "-f", "sha="+raw.Object.SHA)
+	if err != nil {
+		return fmt.Errorf("gh: create feature branch %s: %w", featureBranch, err)
+	}
+	return nil
+}
+
 // BranchCompare is the subset of GitHub compare state used for branch handoff.
 type BranchCompare struct {
 	AheadBy      int    `json:"ahead_by"`
@@ -302,6 +333,33 @@ func (g *GHClient) ReadyPR(ctx context.Context, repo string, number int) error {
 	return err
 }
 
+func (g *GHClient) GetPullRequestEvidence(ctx context.Context, repo string, number int) (*IssueStackPREvidence, error) {
+	if strings.TrimSpace(repo) == "" || number <= 0 {
+		return nil, errors.New("gh: repo and PR number are required")
+	}
+	out, err := g.run(ctx, "pr", "view", fmt.Sprintf("%d", number), "-R", repo,
+		"--json", "number,url,state,mergedAt,headRefName,baseRefName,reviewDecision,mergeStateStatus,commits,files,closingIssuesReferences,statusCheckRollup")
+	if err != nil {
+		return nil, err
+	}
+	return parseIssueStackPREvidence(out)
+}
+
+func (g *GHClient) MergePullRequest(ctx context.Context, repo string, number int, baseBranch string) (*IssueStackMergeEvidence, error) {
+	if strings.TrimSpace(repo) == "" || number <= 0 {
+		return nil, errors.New("gh: repo and PR number are required")
+	}
+	out, err := g.run(ctx, "pr", "merge", fmt.Sprintf("%d", number), "-R", repo, "--merge")
+	if err != nil {
+		return nil, fmt.Errorf("gh: merge PR #%d into %s: %w: %s", number, baseBranch, err, out)
+	}
+	evidence := &IssueStackMergeEvidence{Merged: true, PRNumber: number, Message: strings.TrimSpace(out)}
+	if pr, err := g.GetPullRequestEvidence(ctx, repo, number); err == nil && pr != nil {
+		evidence.SHA = pr.MergeSHA
+	}
+	return evidence, nil
+}
+
 // LatestTag returns the newest release tag known to GitHub. An empty result is
 // valid and lets the release service start semver at v0.0.1.
 func (g *GHClient) LatestTag(ctx context.Context, repo string) (string, error) {
@@ -397,6 +455,73 @@ func parseBranchCompare(out string) (*BranchCompare, error) {
 		HeadSHA:      raw.Head.SHA,
 		MergeBaseSHA: raw.MergeBase.SHA,
 	}, nil
+}
+
+func parseIssueStackPREvidence(out string) (*IssueStackPREvidence, error) {
+	var raw struct {
+		Number         int        `json:"number"`
+		URL            string     `json:"url"`
+		State          string     `json:"state"`
+		MergedAt       *time.Time `json:"mergedAt"`
+		HeadRefName    string     `json:"headRefName"`
+		BaseRefName    string     `json:"baseRefName"`
+		ReviewDecision string     `json:"reviewDecision"`
+		MergeState     string     `json:"mergeStateStatus"`
+		Commits        []struct {
+			OID string `json:"oid"`
+		} `json:"commits"`
+		Files []struct {
+			Path string `json:"path"`
+		} `json:"files"`
+		ClosingIssues []struct {
+			Number int `json:"number"`
+		} `json:"closingIssuesReferences"`
+		StatusCheckRollup []struct {
+			Conclusion string `json:"conclusion"`
+			Status     string `json:"status"`
+		} `json:"statusCheckRollup"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return nil, fmt.Errorf("gh: parse PR evidence: %w", err)
+	}
+	ev := &IssueStackPREvidence{
+		Number: raw.Number, URL: raw.URL, BaseBranch: raw.BaseRefName, HeadBranch: raw.HeadRefName,
+		State: raw.State, Merged: raw.MergedAt != nil || strings.EqualFold(raw.State, "merged"),
+		ReviewPresent: strings.TrimSpace(raw.ReviewDecision) != "",
+		ReviewAllMet:  strings.EqualFold(raw.ReviewDecision, "APPROVED"),
+		Approved:      strings.EqualFold(raw.ReviewDecision, "APPROVED"),
+		BranchFresh:   !strings.EqualFold(raw.MergeState, "BEHIND") && !strings.EqualFold(raw.MergeState, "DIRTY") && !strings.EqualFold(raw.MergeState, "UNKNOWN"),
+	}
+	if len(raw.Commits) > 0 {
+		ev.MergeSHA = raw.Commits[len(raw.Commits)-1].OID
+	}
+	if len(raw.ClosingIssues) > 0 {
+		ev.LinkedIssue = raw.ClosingIssues[0].Number
+	}
+	for _, file := range raw.Files {
+		if strings.TrimSpace(file.Path) != "" {
+			ev.ChangedFiles = append(ev.ChangedFiles, file.Path)
+		}
+	}
+	if len(raw.StatusCheckRollup) == 0 {
+		ev.CIStatus = "passed"
+	}
+	for _, check := range raw.StatusCheckRollup {
+		conclusion := strings.ToLower(strings.TrimSpace(firstNonEmptyIntake(check.Conclusion, check.Status)))
+		switch conclusion {
+		case "", "success", "passed", "completed", "neutral", "skipped":
+			if ev.CIStatus == "" {
+				ev.CIStatus = "passed"
+			}
+		default:
+			ev.CIStatus = conclusion
+			return ev, nil
+		}
+	}
+	if ev.CIStatus == "" {
+		ev.CIStatus = "passed"
+	}
+	return ev, nil
 }
 
 // CommentPR posts a comment on a PR.

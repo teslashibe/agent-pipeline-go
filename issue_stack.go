@@ -34,6 +34,14 @@ const (
 	IssueStackAuditNodeStatusChange    = "node_status_change"
 	IssueStackAuditDependencyBlocked   = "dependency_blocked"
 	IssueStackAuditDependencySatisfied = "dependency_satisfied"
+	IssueStackAuditBranchVerified      = "branch_verified"
+	IssueStackAuditStart               = "start"
+	IssueStackAuditResume              = "resume"
+	IssueStackAuditStaleRecovery       = "stale_recovery"
+	IssueStackAuditBlock               = "block"
+	IssueStackAuditMergeGate           = "merge_gate"
+	IssueStackAuditMerge               = "merge"
+	IssueStackAuditSkipped             = "skipped"
 )
 
 // IssueStackState is the persisted issue-stack state. It aliases IssueStack so
@@ -43,20 +51,26 @@ type IssueStackState = IssueStack
 // IssueStack is the durable core model for a dependency-aware set of GitHub
 // issues that must integrate into one feature branch before main.
 type IssueStack struct {
-	StackID        string                 `json:"stack_id"`
-	Repo           string                 `json:"repo"`
-	BaseBranch     string                 `json:"base_branch"`
-	FeatureBranch  string                 `json:"feature_branch"`
-	Provider       Provider               `json:"provider,omitempty"`
-	Status         string                 `json:"status"`
-	Version        int                    `json:"version,omitempty"`
-	Nodes          []IssueStackNode       `json:"nodes"`
-	Edges          []IssueStackEdge       `json:"edges,omitempty"`
-	AuditEvents    []IssueStackAuditEvent `json:"audit_events,omitempty"`
-	CreatedAt      time.Time              `json:"created_at"`
-	UpdatedAt      time.Time              `json:"updated_at"`
-	CompletedAt    *time.Time             `json:"completed_at,omitempty"`
-	BlockingReason string                 `json:"blocking_reason,omitempty"`
+	StackID        string                     `json:"stack_id"`
+	Repo           string                     `json:"repo"`
+	BaseBranch     string                     `json:"base_branch"`
+	FeatureBranch  string                     `json:"feature_branch"`
+	Provider       Provider                   `json:"provider,omitempty"`
+	Status         string                     `json:"status"`
+	Version        int                        `json:"version,omitempty"`
+	Nodes          []IssueStackNode           `json:"nodes"`
+	Edges          []IssueStackEdge           `json:"edges,omitempty"`
+	AuditEvents    []IssueStackAuditEvent     `json:"audit_events,omitempty"`
+	Supervisor     IssueStackSupervisorPolicy `json:"supervisor,omitempty"`
+	CreatedAt      time.Time                  `json:"created_at"`
+	UpdatedAt      time.Time                  `json:"updated_at"`
+	CompletedAt    *time.Time                 `json:"completed_at,omitempty"`
+	BlockingReason string                     `json:"blocking_reason,omitempty"`
+}
+
+type IssueStackSupervisorPolicy struct {
+	AllowSupervisorAutoApproval bool                `json:"allow_supervisor_auto_approval,omitempty"`
+	QARuntimePolicy             QARuntimeGatePolicy `json:"qa_runtime_policy,omitempty"`
 }
 
 type IssueStackNode struct {
