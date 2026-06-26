@@ -54,6 +54,21 @@ type IssueStackCancelResult struct {
 	State   *IssueStack `json:"state"`
 }
 
+type IssueStackAcceptResidualRequest struct {
+	StackID   string `json:"stack_id"`
+	FindingID string `json:"finding_id"`
+	Actor     string `json:"actor,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+type IssueStackAcceptResidualResult struct {
+	OK        bool        `json:"ok"`
+	StackID   string      `json:"stack_id"`
+	FindingID string      `json:"finding_id"`
+	Status    string      `json:"status"`
+	State     *IssueStack `json:"state"`
+}
+
 type IssueStackReconcileResult struct {
 	OK          bool              `json:"ok"`
 	StackID     string            `json:"stack_id"`
@@ -135,6 +150,25 @@ func (s IssueStackService) Cancel(ctx context.Context, stackID, reason string) (
 		return IssueStackCancelResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack service: write state failed", err)
 	}
 	return IssueStackCancelResult{OK: true, StackID: stack.StackID, Status: stack.Status, State: stack}, nil
+}
+
+func (s IssueStackService) AcceptResidualRisk(ctx context.Context, req IssueStackAcceptResidualRequest) (IssueStackAcceptResidualResult, error) {
+	ctx, cancel := s.boundedContext(ctx)
+	defer cancel()
+	stack, err := s.read(ctx, req.StackID)
+	if err != nil {
+		return IssueStackAcceptResidualResult{}, err
+	}
+	if err := AcceptIssueStackResidualRisk(stack, req.FindingID, req.Actor, req.Reason, s.now()); err != nil {
+		return IssueStackAcceptResidualResult{}, NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
+	}
+	if err := ctx.Err(); err != nil {
+		return IssueStackAcceptResidualResult{}, err
+	}
+	if err := s.Store.WriteState(stack); err != nil {
+		return IssueStackAcceptResidualResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack service: write state failed", err)
+	}
+	return IssueStackAcceptResidualResult{OK: true, StackID: stack.StackID, FindingID: strings.TrimSpace(req.FindingID), Status: stack.Status, State: stack}, nil
 }
 
 func (s IssueStackService) Reconcile(ctx context.Context, stackID string) (IssueStackReconcileResult, error) {

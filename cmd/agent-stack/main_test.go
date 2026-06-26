@@ -15,6 +15,7 @@ type fakeStackService struct {
 	statusID     string
 	cancelID     string
 	cancelReason string
+	acceptReq    pipeline.IssueStackAcceptResidualRequest
 	reconcileID  string
 	err          error
 }
@@ -44,6 +45,15 @@ func (f *fakeStackService) Cancel(_ context.Context, id, reason string) (pipelin
 	}
 	state := &pipeline.IssueStack{StackID: id, Status: pipeline.IssueStackStatusCancelled}
 	return pipeline.IssueStackCancelResult{OK: true, StackID: id, Status: state.Status, State: state}, nil
+}
+
+func (f *fakeStackService) AcceptResidualRisk(_ context.Context, req pipeline.IssueStackAcceptResidualRequest) (pipeline.IssueStackAcceptResidualResult, error) {
+	f.acceptReq = req
+	if f.err != nil {
+		return pipeline.IssueStackAcceptResidualResult{}, f.err
+	}
+	state := &pipeline.IssueStack{StackID: req.StackID, Status: pipeline.IssueStackStatusBlocked}
+	return pipeline.IssueStackAcceptResidualResult{OK: true, StackID: req.StackID, FindingID: req.FindingID, Status: state.Status, State: state}, nil
 }
 
 func (f *fakeStackService) Reconcile(_ context.Context, id string) (pipeline.IssueStackReconcileResult, error) {
@@ -96,6 +106,9 @@ func TestRunStatusCancelReconcile(t *testing.T) {
 	}{
 		{name: "status positional", args: []string{"status", "stack-1"}, want: func(f *fakeStackService) bool { return f.statusID == "stack-1" }},
 		{name: "cancel flag", args: []string{"cancel", "--stack-id", "stack-2", "--reason", "done"}, want: func(f *fakeStackService) bool { return f.cancelID == "stack-2" && f.cancelReason == "done" }},
+		{name: "accept residual", args: []string{"accept-residual", "--stack-id", "stack-2", "--finding-id", "risk-1", "--actor", "maintainer", "--reason", "accepted"}, want: func(f *fakeStackService) bool {
+			return f.acceptReq.StackID == "stack-2" && f.acceptReq.FindingID == "risk-1" && f.acceptReq.Actor == "maintainer" && f.acceptReq.Reason == "accepted"
+		}},
 		{name: "reconcile flag", args: []string{"reconcile", "--stack-id", "stack-3"}, want: func(f *fakeStackService) bool { return f.reconcileID == "stack-3" }},
 	} {
 		tc := tc

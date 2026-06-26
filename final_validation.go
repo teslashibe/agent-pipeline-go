@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"sort"
 	"strings"
 	"time"
@@ -26,12 +27,18 @@ type IssueStackFinalGitHub interface {
 	ReadyPR(ctx context.Context, repo string, number int) error
 }
 
+type IssueStackFinalBranchPreparer interface {
+	PrepareFinalBranch(ctx context.Context, stack *IssueStack, repoDir string) error
+}
+
 type IssueStackFinalValidationService struct {
-	QARunner     IssueStackFinalQARunner
-	Reviewer     IssueStackFinalReviewer
-	GitHub       IssueStackFinalGitHub
-	RepoDir      string
-	StageTimeout time.Duration
+	QARunner       IssueStackFinalQARunner
+	Reviewer       IssueStackFinalReviewer
+	GitHub         IssueStackFinalGitHub
+	BranchPreparer IssueStackFinalBranchPreparer
+	Store          IssueStackStore
+	RepoDir        string
+	StageTimeout   time.Duration
 }
 
 func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
@@ -55,7 +62,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	if fv.Phase == IssueStackFinalPhaseBlocked && finalValidationHasBlockingHumanFindings(fv) {
 		return nil
 	}
-	if fv.FinalPR != nil && fv.FinalPR.Number > 0 {
+	if fv.FinalPR != nil && fv.FinalPR.Number > 0 && fv.FinalPR.Ready {
 		fv.Phase = IssueStackFinalPhaseProductionReady
 		stack.Status = IssueStackStatusCompleted
 		stack.BlockingReason = ""
@@ -70,6 +77,9 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	fv.UpdatedAt = now
 	stack.appendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, fmt.Sprintf("started final validation iteration %d for %s", fv.Iteration, stack.FeatureBranch), now)
 
+	if err := s.prepareFinalBranch(ctx, stack); err != nil {
+		return err
+	}
 	qaReports, err := s.runQALanes(ctx, stack, now)
 	if err != nil {
 		return err
@@ -138,7 +148,6 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	if err != nil {
 		return err
 	}
-	fv.FinalPR = pr
 	fv.Phase = IssueStackFinalPhaseProductionReady
 	completed := now
 	fv.CompletedAt = &completed
@@ -148,6 +157,17 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	stack.UpdatedAt = now
 	stack.appendAudit(IssueStackAuditFinalPR, "", "", fv.Phase, fmt.Sprintf("final PR ready: #%d %s", pr.Number, pr.URL), now)
 	return nil
+}
+
+func (s IssueStackFinalValidationService) prepareFinalBranch(ctx context.Context, stack *IssueStack) error {
+	if s.BranchPreparer == nil && s.QARunner != nil && s.Reviewer != nil {
+		return nil
+	}
+	preparer := s.BranchPreparer
+	if preparer == nil {
+		preparer = GitIssueStackFinalBranchPreparer{Timeout: s.StageTimeout}
+	}
+	return preparer.PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(s.RepoDir, "."))
 }
 
 func applyAcceptedIssueStackResidualRisks(fv *IssueStackFinalValidation, now time.Time) {
@@ -235,6 +255,20 @@ func (s IssueStackFinalValidationService) createFollowUpIssues(ctx context.Conte
 
 func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack *IssueStack, fv *IssueStackFinalValidation, now time.Time) (*IssueStackFinalPullRequest, error) {
 	if fv.FinalPR != nil && fv.FinalPR.Number > 0 {
+		if !fv.FinalPR.Ready {
+			gh := s.GitHub
+			if gh == nil {
+				gh = issueStackFinalGHClient{GH: NewGH("")}
+			}
+			if err := gh.ReadyPR(ctx, stack.Repo, fv.FinalPR.Number); err != nil {
+				return fv.FinalPR, err
+			}
+			fv.FinalPR.Ready = true
+			fv.FinalPR.Body = RenderIssueStackFinalPRBody(stack)
+			fv.FinalPR.Title = firstNonEmptyIntake(fv.FinalPR.Title, fmt.Sprintf("Final PR for stack %s", stack.StackID))
+			fv.UpdatedAt = now
+			_ = s.persistFinalState(stack)
+		}
 		return fv.FinalPR, nil
 	}
 	gh := s.GitHub
@@ -253,15 +287,33 @@ func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack
 	if err != nil {
 		return nil, err
 	}
+	finalPR := &IssueStackFinalPullRequest{
+		Number: pr.Number, URL: pr.URL, Head: stack.FeatureBranch, Base: stack.BaseBranch,
+		Title: title, Body: body, OpenedAt: now,
+	}
+	fv.FinalPR = finalPR
+	fv.Phase = IssueStackFinalPhaseFinalPR
+	fv.UpdatedAt = now
+	if err := s.persistFinalState(stack); err != nil {
+		return finalPR, err
+	}
 	if pr != nil && pr.Number > 0 {
 		if err := gh.ReadyPR(ctx, stack.Repo, pr.Number); err != nil {
-			return nil, err
+			return finalPR, err
 		}
 	}
-	return &IssueStackFinalPullRequest{
-		Number: pr.Number, URL: pr.URL, Head: stack.FeatureBranch, Base: stack.BaseBranch,
-		Title: title, Body: body, OpenedAt: now, Ready: true,
-	}, nil
+	finalPR.Ready = true
+	finalPR.Body = RenderIssueStackFinalPRBody(stack)
+	fv.UpdatedAt = now
+	_ = s.persistFinalState(stack)
+	return finalPR, nil
+}
+
+func (s IssueStackFinalValidationService) persistFinalState(stack *IssueStack) error {
+	if s.Store == nil {
+		return nil
+	}
+	return s.Store.WriteState(stack)
 }
 
 type DefaultIssueStackFinalQARunner struct {
@@ -272,6 +324,9 @@ type DefaultIssueStackFinalQARunner struct {
 func (r DefaultIssueStackFinalQARunner) RunFinalQALanes(ctx context.Context, stack *IssueStack, now time.Time) ([]QARuntimeReport, error) {
 	if stack == nil {
 		return nil, errors.New("final QA: stack is required")
+	}
+	if err := (GitIssueStackFinalBranchPreparer{Timeout: r.Timeout}).PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(r.RepoDir, ".")); err != nil {
+		return nil, err
 	}
 	lanes := uniqueQARuntimeLanes(append(append([]string{}, stack.Supervisor.QARuntimePolicy.RequiredLanes...), stack.Supervisor.QARuntimePolicy.OptionalLanes...))
 	reports := make([]QARuntimeReport, 0, len(lanes))
@@ -311,6 +366,9 @@ type ProviderIssueStackFinalReviewer struct {
 }
 
 func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, stack *IssueStack, qa QARuntimeGateSummary, now time.Time) (*IssueStackFinalCodexReview, []IssueStackFinalFinding, error) {
+	if err := (GitIssueStackFinalBranchPreparer{Timeout: r.StageTimeout}).PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(r.RepoDir, ".")); err != nil {
+		return nil, nil, err
+	}
 	cfg := PipelineConfig{Provider: ProviderCodex, Repo: stack.Repo, BaseBranch: stack.FeatureBranch, RepoDir: firstNonEmptyIntake(r.RepoDir, "."), PlanModel: r.Model, StageTimeout: r.StageTimeout}
 	res, err := runProviderStageFunc(ctx, cfg, "plan", cfg.RepoDir, buildIssueStackFinalReviewPrompt(stack, qa))
 	if err != nil {
@@ -326,6 +384,59 @@ func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, 
 	}
 	parsed.RawOutput = raw
 	return parsed, findings, nil
+}
+
+type GitIssueStackFinalBranchPreparer struct {
+	Timeout time.Duration
+}
+
+func (p GitIssueStackFinalBranchPreparer) PrepareFinalBranch(ctx context.Context, stack *IssueStack, repoDir string) error {
+	if stack == nil {
+		return errors.New("final validation: stack is required")
+	}
+	repoDir = strings.TrimSpace(repoDir)
+	if repoDir == "" {
+		repoDir = "."
+	}
+	branch := strings.TrimSpace(stack.FeatureBranch)
+	if branch == "" {
+		return errors.New("final validation: feature branch is required")
+	}
+	timeout := firstPositiveDuration(p.Timeout, 5*time.Minute)
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	if err := runFinalGit(ctx, repoDir, "fetch", "origin", branch); err != nil {
+		return fmt.Errorf("final validation: fetch feature branch %s: %w", branch, err)
+	}
+	if err := runFinalGit(ctx, repoDir, "checkout", branch); err != nil {
+		return fmt.Errorf("final validation: checkout feature branch %s: %w", branch, err)
+	}
+	out, err := runFinalGitOutput(ctx, repoDir, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return fmt.Errorf("final validation: verify feature branch %s: %w", branch, err)
+	}
+	if got := strings.TrimSpace(out); got != branch {
+		return fmt.Errorf("final validation: repo is on branch %q, want %q", got, branch)
+	}
+	return nil
+}
+
+func runFinalGit(ctx context.Context, dir string, args ...string) error {
+	_, err := runFinalGitOutput(ctx, dir, args...)
+	return err
+}
+
+func runFinalGitOutput(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
 }
 
 type issueStackFinalGHClient struct {

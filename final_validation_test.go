@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -57,6 +58,22 @@ func TestIssueStackSupervisorRunsFinalValidationOnlyAfterAllChildrenComplete(t *
 	}
 }
 
+func TestIssueStackSupervisorBlocksWhenFinalValidatorMissing(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	store := newMemoryIssueStackStore(stack)
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+	supervisor.FinalValidator = nil
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if result.Status != IssueStackStatusBlocked || !strings.Contains(result.State.BlockingReason, "final validator is required") {
+		t.Fatalf("status=%s reason=%q", result.Status, result.State.BlockingReason)
+	}
+}
+
 func TestFinalValidationCleanOpensFinalPRWithEvidence(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := finalValidationReadyStack(t, now)
@@ -81,6 +98,26 @@ func TestFinalValidationCleanOpensFinalPRWithEvidence(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("final PR body missing %q:\n%s", want, body)
 		}
+	}
+}
+
+func TestFinalValidationPreparesFeatureBranchBeforeQAAndReview(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	preparer := &fakeFinalBranchPreparer{}
+	service := IssueStackFinalValidationService{
+		BranchPreparer: preparer,
+		QARunner:       &fakeFinalQARunner{reports: []QARuntimeReport{{ID: "backend", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportPassed, Summary: "go test passed", CompletedAt: now}}},
+		Reviewer:       &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}},
+		GitHub:         &fakeFinalValidationGitHub{},
+		RepoDir:        "/tmp/integrated",
+	}
+
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
+		t.Fatalf("ReconcileFinalValidation: %v", err)
+	}
+	if preparer.calls != 1 || preparer.repoDir != "/tmp/integrated" || preparer.branch != stack.FeatureBranch {
+		t.Fatalf("preparer = %#v", preparer)
 	}
 }
 
@@ -128,6 +165,46 @@ func TestFinalValidationConcreteFindingCreatesFollowUpAndRerunsAfterCompletion(t
 	}
 	if got := stack.FinalValidation.Findings[0].Status; got != IssueStackFinalFindingResolved {
 		t.Fatalf("finding status = %s, want resolved", got)
+	}
+}
+
+func TestFinalValidationReadyPRErrorPersistsDraftAndRetryDoesNotDuplicatePR(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	store := newMemoryIssueStackStore(stack)
+	gh := &fakeFinalValidationGitHub{readyErrs: []error{errors.New("ready failed"), nil}}
+	service := IssueStackFinalValidationService{
+		QARunner: &fakeFinalQARunner{},
+		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{
+			{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}},
+			{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready retry", CompletedAt: now.Add(time.Minute)}},
+		}},
+		GitHub: gh,
+		Store:  store,
+	}
+
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err == nil || !strings.Contains(err.Error(), "ready failed") {
+		t.Fatalf("first ReconcileFinalValidation err = %v, want ready failed", err)
+	}
+	persisted, ok := store.ReadState(stack.StackID)
+	if !ok || persisted.FinalValidation == nil || persisted.FinalValidation.FinalPR == nil || persisted.FinalValidation.FinalPR.Number == 0 {
+		t.Fatalf("persisted final PR missing: ok=%v state=%#v", ok, persisted)
+	}
+	if persisted.FinalValidation.FinalPR.Ready {
+		t.Fatalf("persisted PR ready = true, want false")
+	}
+	if len(gh.openedPRs) != 1 {
+		t.Fatalf("opened PRs = %d, want 1", len(gh.openedPRs))
+	}
+
+	if err := service.ReconcileFinalValidation(context.Background(), persisted, &SupervisorReport{}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("second ReconcileFinalValidation: %v", err)
+	}
+	if len(gh.openedPRs) != 1 {
+		t.Fatalf("opened PRs after retry = %d, want 1", len(gh.openedPRs))
+	}
+	if len(gh.readyPRs) != 2 || persisted.FinalValidation.FinalPR == nil || !persisted.FinalValidation.FinalPR.Ready {
+		t.Fatalf("readyPRs=%#v finalPR=%#v", gh.readyPRs, persisted.FinalValidation.FinalPR)
 	}
 }
 
@@ -219,6 +296,22 @@ func (f *fakeIssueStackFinalValidator) ReconcileFinalValidation(_ context.Contex
 	return nil
 }
 
+type fakeFinalBranchPreparer struct {
+	calls   int
+	repoDir string
+	branch  string
+	err     error
+}
+
+func (f *fakeFinalBranchPreparer) PrepareFinalBranch(_ context.Context, stack *IssueStack, repoDir string) error {
+	f.calls++
+	f.repoDir = repoDir
+	if stack != nil {
+		f.branch = stack.FeatureBranch
+	}
+	return f.err
+}
+
 type fakeFinalQARunner struct {
 	reports []QARuntimeReport
 	err     error
@@ -261,6 +354,7 @@ type fakeFinalValidationGitHub struct {
 	createdIssues []fakeFinalIssueWrite
 	openedPRs     []CreatePRRequest
 	readyPRs      []int
+	readyErrs     []error
 }
 
 func (f *fakeFinalValidationGitHub) CreateIssue(_ context.Context, repo, title, body string, labels []string) (*Issue, error) {
@@ -282,6 +376,11 @@ func (f *fakeFinalValidationGitHub) OpenPR(_ context.Context, repo string, in Cr
 
 func (f *fakeFinalValidationGitHub) ReadyPR(_ context.Context, _ string, number int) error {
 	f.readyPRs = append(f.readyPRs, number)
+	if len(f.readyErrs) > 0 {
+		err := f.readyErrs[0]
+		f.readyErrs = f.readyErrs[1:]
+		return err
+	}
 	return nil
 }
 

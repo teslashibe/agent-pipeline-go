@@ -146,7 +146,7 @@ func (s IssueStackSupervisor) reconcileFinalValidation(ctx context.Context, stac
 	}
 	validator := s.FinalValidator
 	if validator == nil {
-		return nil
+		return errors.New("issue stack supervisor: final validator is required")
 	}
 	return validator.ReconcileFinalValidation(ctx, stack, report, now)
 }
@@ -729,11 +729,13 @@ func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, ti
 		Store: store, BranchManager: IssueStackGitBranchManager{GitHub: gh}, GitHub: gh,
 		PipelineStore: pipelineStore, Starter: IssueStackDiskPipelineStarter{Store: pipelineStore, Worker: worker},
 		WorkerStarter: worker, FinalValidator: IssueStackFinalValidationService{
-			QARunner:     DefaultIssueStackFinalQARunner{RepoDir: strings.TrimSpace(os.Getenv("AGENT_REPO_DIR"))},
-			Reviewer:     ProviderIssueStackFinalReviewer{RepoDir: strings.TrimSpace(os.Getenv("AGENT_REPO_DIR"))},
-			GitHub:       issueStackFinalGHClient{GH: gh},
-			RepoDir:      strings.TrimSpace(os.Getenv("AGENT_REPO_DIR")),
-			StageTimeout: timeout,
+			QARunner:       DefaultIssueStackFinalQARunner{RepoDir: strings.TrimSpace(os.Getenv("AGENT_REPO_DIR")), Timeout: timeout},
+			Reviewer:       ProviderIssueStackFinalReviewer{RepoDir: strings.TrimSpace(os.Getenv("AGENT_REPO_DIR")), StageTimeout: timeout},
+			GitHub:         issueStackFinalGHClient{GH: gh},
+			BranchPreparer: GitIssueStackFinalBranchPreparer{Timeout: timeout},
+			Store:          store,
+			RepoDir:        strings.TrimSpace(os.Getenv("AGENT_REPO_DIR")),
+			StageTimeout:   timeout,
 		}, Now: now, Timeout: timeout,
 		RepoDir:                   strings.TrimSpace(os.Getenv("AGENT_REPO_DIR")),
 		WorktreeParent:            strings.TrimSpace(os.Getenv("AGENT_WORKTREE_PARENT")),

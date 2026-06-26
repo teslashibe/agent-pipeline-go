@@ -134,6 +134,44 @@ func TestIssueStackServiceErrors(t *testing.T) {
 	}
 }
 
+func TestIssueStackServiceAcceptResidualRiskPersists(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	store := NewIssueStackDiskStoreAt(t.TempDir())
+	stack := finalValidationReadyStack(t, now)
+	stack.FinalValidation = &IssueStackFinalValidation{
+		Phase:     IssueStackFinalPhaseBlocked,
+		StartedAt: now,
+		UpdatedAt: now,
+		Findings: []IssueStackFinalFinding{{
+			ID: "risk-1", Kind: IssueStackFinalFindingResidual, Title: "Accepted docs lag", Status: IssueStackFinalFindingOpen,
+		}},
+	}
+	if err := store.WriteState(stack); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	service := IssueStackService{Store: store, Now: func() time.Time { return now.Add(time.Minute) }}
+
+	result, err := service.AcceptResidualRisk(context.Background(), IssueStackAcceptResidualRequest{
+		StackID:   stack.StackID,
+		FindingID: "risk-1",
+		Actor:     "maintainer",
+		Reason:    "documented and accepted",
+	})
+	if err != nil {
+		t.Fatalf("AcceptResidualRisk: %v", err)
+	}
+	if !result.OK || result.FindingID != "risk-1" {
+		t.Fatalf("result = %#v", result)
+	}
+	roundTrip, ok := store.ReadState(stack.StackID)
+	if !ok || len(roundTrip.FinalValidation.AcceptedResidualRisks) != 1 {
+		t.Fatalf("roundTrip ok=%v state=%#v", ok, roundTrip)
+	}
+	if got := roundTrip.FinalValidation.Findings[0].Status; got != IssueStackFinalFindingAccepted {
+		t.Fatalf("finding status = %s, want accepted", got)
+	}
+}
+
 func TestIssueStackServiceJSONShape(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	service := IssueStackService{Store: NewIssueStackDiskStoreAt(t.TempDir()), Now: func() time.Time { return now }}
