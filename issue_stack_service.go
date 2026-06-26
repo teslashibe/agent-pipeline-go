@@ -55,12 +55,13 @@ type IssueStackCancelResult struct {
 }
 
 type IssueStackReconcileResult struct {
-	OK          bool        `json:"ok"`
-	StackID     string      `json:"stack_id"`
-	Status      string      `json:"status"`
-	Implemented bool        `json:"implemented"`
-	Message     string      `json:"message"`
-	State       *IssueStack `json:"state"`
+	OK          bool              `json:"ok"`
+	StackID     string            `json:"stack_id"`
+	Status      string            `json:"status"`
+	Implemented bool              `json:"implemented"`
+	Message     string            `json:"message"`
+	State       *IssueStack       `json:"state"`
+	Report      *SupervisorReport `json:"report,omitempty"`
 }
 
 func (s IssueStackService) Submit(ctx context.Context, req IssueStackSubmitRequest) (IssueStackSubmitResult, error) {
@@ -144,14 +145,8 @@ func (s IssueStackService) Reconcile(ctx context.Context, stackID string) (Issue
 	if stack.Status == IssueStackStatusCancelled {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
 	}
-	return IssueStackReconcileResult{
-		OK:          true,
-		StackID:     stack.StackID,
-		Status:      stack.Status,
-		Implemented: false,
-		Message:     "active reconcile is not yet implemented",
-		State:       stack,
-	}, nil
+	supervisor := defaultIssueStackSupervisor(s.Store, s.Now, s.Timeout)
+	return supervisor.Reconcile(ctx, stack.StackID)
 }
 
 func (s IssueStackService) read(ctx context.Context, stackID string) (*IssueStack, error) {

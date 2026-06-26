@@ -1,0 +1,311 @@
+package pipeline
+
+import (
+	"context"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestIssueStackSupervisorHappyPathTargetsFeatureBranchAndStartsDependentAfterMerge(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	starter := &fakePipelineStarter{ids: []string{"pipe-88", "pipe-89"}}
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{}}
+	gh := &fakeIssueStackGitHub{
+		prs: map[int]*IssueStackPREvidence{
+			10: issueStackPassingPR(10, stack.FeatureBranch),
+		},
+		merges: map[int]*IssueStackMergeEvidence{10: {Merged: true, SHA: "merge-10", PRNumber: 10}},
+	}
+	supervisor := issueStackSupervisorForTest(store, states, starter, gh, now)
+
+	first, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	if !first.Implemented || first.Status != IssueStackStatusRunning {
+		t.Fatalf("first result = %#v", first)
+	}
+	if got := len(starter.configs); got != 1 {
+		t.Fatalf("started configs = %d, want 1", got)
+	}
+	if cfg := starter.configs[0]; cfg.BaseBranch != stack.FeatureBranch || cfg.Repo != stack.Repo || cfg.IssueNumber != 88 {
+		t.Fatalf("started config = %#v", cfg)
+	}
+
+	states.states["pipe-88"] = completedPipelineState("pipe-88", 88, 10, now.Add(time.Minute))
+	second, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if second.Status != IssueStackStatusRunning {
+		t.Fatalf("second status = %s", second.Status)
+	}
+	updated := second.State
+	firstNode := issueStackNodeByID(updated, "teslashibe/agent-pipeline-go#88")
+	secondNode := issueStackNodeByID(updated, "teslashibe/agent-pipeline-go#89")
+	if firstNode == nil || firstNode.Status != IssueStackNodeCompleted || !firstNode.Merged || firstNode.MergedBranch != stack.FeatureBranch || firstNode.MergeState != "merge-10" {
+		t.Fatalf("first node = %#v", firstNode)
+	}
+	if secondNode == nil || secondNode.Status != IssueStackNodeRunning || secondNode.PipelineID != "pipe-89" {
+		t.Fatalf("second node = %#v", secondNode)
+	}
+	if got := len(starter.configs); got != 2 {
+		t.Fatalf("started configs after merge = %d, want 2", got)
+	}
+	if starter.configs[1].BaseBranch != stack.FeatureBranch {
+		t.Fatalf("dependent base branch = %q", starter.configs[1].BaseBranch)
+	}
+	if !issueStackHasAudit(updated, IssueStackAuditBranchVerified) || !issueStackHasAudit(updated, IssueStackAuditStart) || !issueStackHasAudit(updated, IssueStackAuditMerge) {
+		t.Fatalf("audit events = %#v", updated.AuditEvents)
+	}
+}
+
+func TestIssueStackSupervisorDependencyBlockDoesNotStartDependent(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	starter := &fakePipelineStarter{ids: []string{"pipe-88", "pipe-89"}}
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{}}
+	supervisor := issueStackSupervisorForTest(store, states, starter, &fakeIssueStackGitHub{}, now)
+
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	states.states["pipe-88"] = &PipelineState{
+		ID: "pipe-88", Repo: stack.Repo, Issue: 88, Status: PipelineStatusManualReview,
+		Stage: "review", FailureKind: PipelineFailureProviderOutput, Error: "provider output malformed", UpdatedAt: now.Add(time.Minute),
+	}
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	firstNode := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#88")
+	secondNode := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#89")
+	if firstNode == nil || firstNode.Status != IssueStackNodeBlocked || !strings.Contains(firstNode.BlockingReason, "manual-review/provider-output") {
+		t.Fatalf("first node = %#v", firstNode)
+	}
+	if secondNode == nil || secondNode.Status != IssueStackNodeBlocked || !strings.Contains(secondNode.BlockingReason, firstNode.ID) {
+		t.Fatalf("second node = %#v", secondNode)
+	}
+	if got := len(starter.configs); got != 1 {
+		t.Fatalf("started configs = %d, want only upstream start", got)
+	}
+}
+
+func TestIssueStackSupervisorPausedResumeIsIdempotent(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(stack)
+	worker := &fakeIssueStackWorkerStarter{}
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": {ID: "pipe-88", Repo: stack.Repo, Issue: 88, Status: PipelineStatusPaused, Stage: "code", Error: "rate limited", UpdatedAt: now.Add(-time.Minute)},
+	}}
+	supervisor := issueStackSupervisorForTest(store, states, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+	supervisor.WorkerStarter = worker
+
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if !reflect.DeepEqual(worker.calls, []workerCall{{pipelineID: "pipe-88", resume: true}}) {
+		t.Fatalf("worker calls = %#v", worker.calls)
+	}
+}
+
+func TestIssueStackSupervisorStaleWorkerRecoveryIsIdempotent(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now.Add(-time.Hour))
+	store := newMemoryIssueStackStore(stack)
+	worker := &fakeIssueStackWorkerStarter{}
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": {ID: "pipe-88", Repo: stack.Repo, Issue: 88, Status: PipelineStatusRunning, Stage: "code", UpdatedAt: now.Add(-time.Hour)},
+	}}
+	supervisor := issueStackSupervisorForTest(store, states, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+	supervisor.WorkerStarter = worker
+	supervisor.StaleAfter = 5 * time.Minute
+
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if !reflect.DeepEqual(worker.calls, []workerCall{{pipelineID: "pipe-88", resume: true}}) {
+		t.Fatalf("worker calls = %#v", worker.calls)
+	}
+}
+
+func TestIssueStackSupervisorMergeGateBlockIsIdempotent(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(stack)
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": completedPipelineState("pipe-88", 88, 10, now),
+	}}
+	states.states["pipe-88"].Approval = nil
+	pr := issueStackPassingPR(10, stack.FeatureBranch)
+	pr.Approved = false
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{10: pr}}
+	supervisor := issueStackSupervisorForTest(store, states, &fakePipelineStarter{}, gh, now)
+
+	first, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	second, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if len(gh.mergeCalls) != 0 {
+		t.Fatalf("merge calls = %#v", gh.mergeCalls)
+	}
+	if got := auditCount(second.State, IssueStackAuditMergeGate); got != auditCount(first.State, IssueStackAuditMergeGate) {
+		t.Fatalf("merge gate audit repeated: first=%d second=%d", auditCount(first.State, IssueStackAuditMergeGate), got)
+	}
+}
+
+func issueStackSupervisorFixture(t *testing.T, now time.Time) *IssueStack {
+	t.Helper()
+	stack, err := NewIssueStack(issueStackInputFixture(), now)
+	if err != nil {
+		t.Fatalf("NewIssueStack: %v", err)
+	}
+	stack.Provider = ProviderCodex
+	attachIssueStackPipelineConfigs(stack, ProviderCodex)
+	return stack
+}
+
+func issueStackSupervisorForTest(store *memoryIssueStackStore, states *mutablePipelineStateReader, starter *fakePipelineStarter, gh *fakeIssueStackGitHub, now time.Time) IssueStackSupervisor {
+	return IssueStackSupervisor{
+		Store: store, BranchManager: &fakeIssueStackBranchManager{}, GitHub: gh, PipelineStore: states,
+		Starter: starter, WorkerStarter: &fakeIssueStackWorkerStarter{},
+		Now: func() time.Time { return now }, RepoDir: "/tmp/repo",
+	}
+}
+
+func completedPipelineState(id string, issue, pr int, now time.Time) *PipelineState {
+	return &PipelineState{
+		ID: id, Repo: "teslashibe/agent-pipeline-go", Issue: issue, Status: PipelineStatusCompleted, Stage: "done",
+		PRNumber: pr, PRURL: "https://github.com/teslashibe/agent-pipeline-go/pull/10", UpdatedAt: now, EndedAt: &now,
+		Review: &ReviewVerdict{AllMet: true}, Checks: &PipelineCheckSummary{Passed: true, Status: "passed"},
+		Approval: &PipelineApprovalState{Status: PipelineApprovalApproved, Actor: "maintainer", Source: "test", DecidedAt: now},
+	}
+}
+
+func issueStackPassingPR(number int, base string) *IssueStackPREvidence {
+	return &IssueStackPREvidence{
+		Number: number, URL: "https://github.com/teslashibe/agent-pipeline-go/pull/10", BaseBranch: base,
+		CIStatus: "passed", LocalVerificationStatus: "passed", LinkedIssue: 88,
+		ReviewPresent: true, ReviewAllMet: true, BranchFresh: true, Approved: true,
+	}
+}
+
+func markNodeRunning(t *testing.T, stack *IssueStack, nodeID, pipelineID string, now time.Time) {
+	t.Helper()
+	if err := SetIssueStackNodeStatus(stack, nodeID, IssueStackNodeUpdate{Status: IssueStackNodeRunning, PipelineID: pipelineID}, now); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+}
+
+type memoryIssueStackStore struct {
+	state *IssueStack
+}
+
+func newMemoryIssueStackStore(state *IssueStack) *memoryIssueStackStore {
+	return &memoryIssueStackStore{state: cloneIssueStack(state)}
+}
+
+func (s *memoryIssueStackStore) WriteState(state *IssueStack) error {
+	s.state = cloneIssueStack(state)
+	return nil
+}
+
+func (s *memoryIssueStackStore) ReadState(id string) (*IssueStack, bool) {
+	if s.state == nil || s.state.StackID != id {
+		return nil, false
+	}
+	return cloneIssueStack(s.state), true
+}
+
+func cloneIssueStack(state *IssueStack) *IssueStack {
+	if state == nil {
+		return nil
+	}
+	cp := *state
+	cp.Nodes = append([]IssueStackNode(nil), state.Nodes...)
+	cp.Edges = append([]IssueStackEdge(nil), state.Edges...)
+	cp.AuditEvents = append([]IssueStackAuditEvent(nil), state.AuditEvents...)
+	return &cp
+}
+
+type mutablePipelineStateReader struct {
+	states map[string]*PipelineState
+}
+
+func (r *mutablePipelineStateReader) ReadState(id string) (*PipelineState, bool) {
+	state, ok := r.states[id]
+	return state, ok
+}
+
+type fakeIssueStackBranchManager struct {
+	calls []string
+}
+
+func (f *fakeIssueStackBranchManager) EnsureFeatureBranch(_ context.Context, repo, baseBranch, featureBranch string) error {
+	f.calls = append(f.calls, repo+":"+baseBranch+":"+featureBranch)
+	return nil
+}
+
+type fakeIssueStackGitHub struct {
+	prs        map[int]*IssueStackPREvidence
+	merges     map[int]*IssueStackMergeEvidence
+	mergeCalls []int
+}
+
+func (f *fakeIssueStackGitHub) GetPullRequestEvidence(_ context.Context, _ string, number int) (*IssueStackPREvidence, error) {
+	if f.prs == nil {
+		return nil, nil
+	}
+	return f.prs[number], nil
+}
+
+func (f *fakeIssueStackGitHub) MergePullRequest(_ context.Context, _ string, number int, _ string) (*IssueStackMergeEvidence, error) {
+	f.mergeCalls = append(f.mergeCalls, number)
+	if f.merges == nil {
+		return &IssueStackMergeEvidence{Merged: true, PRNumber: number}, nil
+	}
+	return f.merges[number], nil
+}
+
+type workerCall struct {
+	pipelineID string
+	resume     bool
+}
+
+type fakeIssueStackWorkerStarter struct {
+	calls []workerCall
+}
+
+func (f *fakeIssueStackWorkerStarter) StartWorker(_ context.Context, pipelineID string, resume bool) error {
+	f.calls = append(f.calls, workerCall{pipelineID: pipelineID, resume: resume})
+	return nil
+}
+
+func auditCount(stack *IssueStack, action string) int {
+	count := 0
+	for _, event := range stack.AuditEvents {
+		if event.Action == action {
+			count++
+		}
+	}
+	return count
+}
