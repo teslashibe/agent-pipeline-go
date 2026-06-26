@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -370,6 +371,64 @@ func TestIssueStackSupervisorRequiresPipelineReviewVerdictForMerge(t *testing.T)
 	}
 }
 
+func TestIssueStackSupervisorCreateFollowUpIssuesPersistsAfterIssueCreation(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	gh := &fakeIssueStackGitHub{}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+	plan := HardeningTicketPlan{
+		Repo: "teslashibe/agent-pipeline-go", Title: "Follow up", Body: "body",
+		Signature: "sig-1", Labels: []string{"agent:follow-up"}, Needed: true,
+	}
+	report := &SupervisorReport{}
+
+	if err := supervisor.createFollowUpIssues(context.Background(), stack, []HardeningTicketPlan{plan}, report, now); err != nil {
+		t.Fatalf("createFollowUpIssues: %v", err)
+	}
+	if len(gh.createCalls) != 1 {
+		t.Fatalf("create calls = %#v", gh.createCalls)
+	}
+	if len(store.writes) < 2 {
+		t.Fatalf("store writes = %d, want at least issue mapping and node insertion writes", len(store.writes))
+	}
+	first := store.writes[0]
+	if len(first.FollowUpIssues) != 1 || first.FollowUpIssues[0].Signature != "sig-1" || first.FollowUpIssues[0].IssueNumber != 200 {
+		t.Fatalf("first persisted follow-up = %#v", first.FollowUpIssues)
+	}
+	if node := issueStackNodeByID(first, "teslashibe/agent-pipeline-go#200"); node != nil {
+		t.Fatalf("first persisted snapshot already has node: %#v", node)
+	}
+	last := store.writes[len(store.writes)-1]
+	if node := issueStackNodeByID(last, "teslashibe/agent-pipeline-go#200"); node == nil {
+		t.Fatalf("last persisted snapshot missing follow-up node: %#v", last.Nodes)
+	}
+}
+
+func TestIssueStackSupervisorCreateFollowUpIssuesSkipsPersistedSignature(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	stack.FollowUpIssues = []IssueStackFollowUpIssue{{
+		Signature: "sig-1", Repo: "teslashibe/agent-pipeline-go", IssueNumber: 200,
+		URL: "https://github.com/teslashibe/agent-pipeline-go/issues/200", CreatedAt: now, UpdatedAt: now,
+	}}
+	store := newMemoryIssueStackStore(stack)
+	gh := &fakeIssueStackGitHub{}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+	plan := HardeningTicketPlan{Repo: stack.Repo, Title: "Follow up", Body: "body", Signature: "sig-1", Needed: true}
+	report := &SupervisorReport{}
+
+	if err := supervisor.createFollowUpIssues(context.Background(), stack, []HardeningTicketPlan{plan}, report, now); err != nil {
+		t.Fatalf("createFollowUpIssues: %v", err)
+	}
+	if len(gh.createCalls) != 0 {
+		t.Fatalf("create calls = %#v, want none", gh.createCalls)
+	}
+	if len(store.writes) != 0 {
+		t.Fatalf("store writes = %d, want none for existing signature", len(store.writes))
+	}
+}
+
 func issueStackSupervisorFixture(t *testing.T, now time.Time) *IssueStack {
 	t.Helper()
 	stack, err := NewIssueStack(issueStackInputFixture(), now)
@@ -414,7 +473,8 @@ func markNodeRunning(t *testing.T, stack *IssueStack, nodeID, pipelineID string,
 }
 
 type memoryIssueStackStore struct {
-	state *IssueStack
+	state  *IssueStack
+	writes []*IssueStack
 }
 
 func newMemoryIssueStackStore(state *IssueStack) *memoryIssueStackStore {
@@ -423,6 +483,7 @@ func newMemoryIssueStackStore(state *IssueStack) *memoryIssueStackStore {
 
 func (s *memoryIssueStackStore) WriteState(state *IssueStack) error {
 	s.state = cloneIssueStack(state)
+	s.writes = append(s.writes, cloneIssueStack(state))
 	return nil
 }
 
@@ -441,6 +502,7 @@ func cloneIssueStack(state *IssueStack) *IssueStack {
 	cp.Nodes = append([]IssueStackNode(nil), state.Nodes...)
 	cp.Edges = append([]IssueStackEdge(nil), state.Edges...)
 	cp.AuditEvents = append([]IssueStackAuditEvent(nil), state.AuditEvents...)
+	cp.FollowUpIssues = append([]IssueStackFollowUpIssue(nil), state.FollowUpIssues...)
 	return &cp
 }
 
@@ -463,9 +525,26 @@ func (f *fakeIssueStackBranchManager) EnsureFeatureBranch(_ context.Context, rep
 }
 
 type fakeIssueStackGitHub struct {
-	prs        map[int]*IssueStackPREvidence
-	merges     map[int]*IssueStackMergeEvidence
-	mergeCalls []int
+	prs         map[int]*IssueStackPREvidence
+	merges      map[int]*IssueStackMergeEvidence
+	mergeCalls  []int
+	createCalls []issueCreateCall
+}
+
+type issueCreateCall struct {
+	repo   string
+	title  string
+	body   string
+	labels []string
+}
+
+func (f *fakeIssueStackGitHub) CreateIssue(_ context.Context, repo, title, body string, labels []string) (*Issue, error) {
+	f.createCalls = append(f.createCalls, issueCreateCall{repo: repo, title: title, body: body, labels: append([]string(nil), labels...)})
+	number := 199 + len(f.createCalls)
+	return &Issue{
+		Number: number, Title: title, Body: body,
+		URL: fmt.Sprintf("https://github.com/%s/issues/%d", repo, number),
+	}, nil
 }
 
 func (f *fakeIssueStackGitHub) GetPullRequestEvidence(_ context.Context, _ string, number int) (*IssueStackPREvidence, error) {

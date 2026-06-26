@@ -20,6 +20,7 @@ type IssueStackBranchManager interface {
 }
 
 type IssueStackGitHubClient interface {
+	CreateIssue(ctx context.Context, repo, title, body string, labels []string) (*Issue, error)
 	GetPullRequestEvidence(ctx context.Context, repo string, number int) (*IssueStackPREvidence, error)
 	MergePullRequest(ctx context.Context, repo string, number int, baseBranch string) (*IssueStackMergeEvidence, error)
 }
@@ -64,6 +65,7 @@ type IssueStackSupervisor struct {
 	Now                       func() time.Time
 	Timeout                   time.Duration
 	StaleAfter                time.Duration
+	HardeningThreshold        int
 	RepoDir                   string
 	WorktreeParent            string
 	RulesDir                  string
@@ -112,11 +114,21 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	s.recordDependencyBlockedAudit(stack, now)
 	s.refreshNodes(ctx, stack, &report, now)
 	s.propagateBlockedDependents(stack, &report, now)
-	s.recoverRuns(ctx, stack, &report, now)
-	s.mergeReadyNodes(ctx, stack, &report, now)
+	if err := s.recoverRuns(ctx, stack, &report, now); err != nil {
+		return IssueStackReconcileResult{}, err
+	}
+	if err := s.mergeReadyNodes(ctx, stack, &report, now); err != nil {
+		return IssueStackReconcileResult{}, err
+	}
+	report.HardeningTickets = PlanHardeningTickets(report.Failures, SupervisorConfig{Repo: stack.Repo, HardeningThreshold: s.hardeningThreshold(), Now: now})
+	if err := s.createFollowUpIssues(ctx, stack, report.HardeningTickets, &report, now); err != nil {
+		return IssueStackReconcileResult{}, err
+	}
 	s.propagateBlockedDependents(stack, &report, now)
 	if !isTerminalIssueStackStatus(stack.Status) {
-		s.startRunnable(ctx, stack, &report, now)
+		if err := s.startRunnable(ctx, stack, &report, now); err != nil {
+			return IssueStackReconcileResult{}, err
+		}
 	}
 	updateIssueStackStatus(stack, now)
 	sortIssueStackState(stack)
@@ -209,9 +221,9 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 	}
 }
 
-func (s IssueStackSupervisor) recoverRuns(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) {
+func (s IssueStackSupervisor) recoverRuns(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	if s.PipelineStore == nil || s.WorkerStarter == nil {
-		return
+		return nil
 	}
 	for i := range stack.Nodes {
 		node := &stack.Nodes[i]
@@ -234,6 +246,9 @@ func (s IssueStackSupervisor) recoverRuns(ctx context.Context, stack *IssueStack
 		if fc.RecoveryAction == "" {
 			continue
 		}
+		if fc.Signature != "" {
+			report.Failures = append(report.Failures, fc)
+		}
 		switch fc.RecoveryAction {
 		case SupervisorRecoveryResumeWorker:
 			if !safeIssueStackPausedResume(st) {
@@ -251,6 +266,9 @@ func (s IssueStackSupervisor) recoverRuns(ctx context.Context, stack *IssueStack
 			}
 			stack.appendAudit(IssueStackAuditResume, node.ID, "", node.Status, key+" resumed paused pipeline", now)
 			report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, SupervisorRecoveryResumeWorker, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, fc.Reason, now))
+			if err := s.persistSideEffect(stack); err != nil {
+				return err
+			}
 		case SupervisorRecoveryRetryWorker:
 			key := auditKey(IssueStackAuditStaleRecovery, node.ID, node.PipelineID)
 			if s.hasAudit(stack, IssueStackAuditStaleRecovery, node.ID, key) {
@@ -263,15 +281,19 @@ func (s IssueStackSupervisor) recoverRuns(ctx context.Context, stack *IssueStack
 			}
 			stack.appendAudit(IssueStackAuditStaleRecovery, node.ID, "", node.Status, key+" recovered stale/dead worker", now)
 			report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, SupervisorRecoveryRetryWorker, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, fc.Reason, now))
+			if err := s.persistSideEffect(stack); err != nil {
+				return err
+			}
 		case SupervisorRecoveryRequestHumanInput, SupervisorRecoveryOpenPRManually:
 			s.blockNode(stack, node.ID, firstNonEmptyIntake(fc.Reason, "human input required"), report, now)
 		}
 	}
+	return nil
 }
 
-func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) {
+func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	if s.PipelineStore == nil || s.GitHub == nil {
-		return
+		return nil
 	}
 	for i := range stack.Nodes {
 		node := &stack.Nodes[i]
@@ -333,7 +355,11 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 		}, now)
 		stack.appendAudit(IssueStackAuditMerge, node.ID, "", IssueStackNodeCompleted, key+" merged child PR into feature branch", now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionMergeGate, "merge_pr", node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "PR passed supervisor merge gates", now))
+		if err := s.persistSideEffect(stack); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNode, st *PipelineState, ev *IssueStackPREvidence, now time.Time) PRGateInput {
@@ -368,10 +394,10 @@ func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNod
 	return in
 }
 
-func (s IssueStackSupervisor) startRunnable(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) {
+func (s IssueStackSupervisor) startRunnable(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	if s.Starter == nil {
 		s.persistBlocked(stack, "", "issue stack supervisor: pipeline starter is required", now)
-		return
+		return nil
 	}
 	for _, runnable := range issueStackRunnableNodes(stack) {
 		node := issueStackNodeByIDMutable(stack, runnable.ID)
@@ -404,7 +430,11 @@ func (s IssueStackSupervisor) startRunnable(ctx context.Context, stack *IssueSta
 		stack.Version++
 		stack.appendAudit(IssueStackAuditStart, node.ID, "", node.Status, key+" started child pipeline targeting "+stack.FeatureBranch, now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionQueueStart, "start_pipeline", node.Repo, node.IssueNumber, node.PipelineID, 0, "dependency-unblocked node started", now))
+		if err := s.persistSideEffect(stack); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func issueStackRunnableNodes(stack *IssueStack) []IssueStackNode {
@@ -541,6 +571,83 @@ func (s IssueStackSupervisor) recordMergeGate(stack *IssueStack, node *IssueStac
 	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionMergeGate, action, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, reason, now))
 }
 
+func (s IssueStackSupervisor) createFollowUpIssues(ctx context.Context, stack *IssueStack, plans []HardeningTicketPlan, report *SupervisorReport, now time.Time) error {
+	if len(plans) == 0 || s.GitHub == nil {
+		return nil
+	}
+	for _, plan := range plans {
+		signature := strings.TrimSpace(plan.Signature)
+		if signature == "" || !plan.Needed {
+			continue
+		}
+		if existing := issueStackFollowUpBySignature(stack, signature); existing != nil && (existing.IssueNumber > 0 || strings.TrimSpace(existing.URL) != "") {
+			report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHardeningTicket, SupervisorRecoveryNoAction, existing.Repo, existing.IssueNumber, "", 0, "follow-up issue already recorded for "+signature, now))
+			continue
+		}
+		repo := firstNonEmptyIntake(plan.Repo, stack.Repo)
+		issue, err := s.GitHub.CreateIssue(ctx, repo, plan.Title, plan.Body, plan.Labels)
+		if err != nil {
+			return NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: create follow-up issue failed", err)
+		}
+		record := IssueStackFollowUpIssue{
+			Signature: signature,
+			Repo:      repo,
+			Title:     strings.TrimSpace(plan.Title),
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if issue != nil {
+			record.IssueNumber = issue.Number
+			record.URL = firstNonEmptyIntake(issue.HTMLURL, issue.URL)
+		}
+		upsertIssueStackFollowUp(stack, record, now)
+		stack.appendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "created follow-up issue for "+signature, now)
+		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHardeningTicket, SupervisorRecoveryCreateHardening, repo, record.IssueNumber, "", 0, signature, now))
+		if err := s.persistSideEffect(stack); err != nil {
+			return err
+		}
+		if record.IssueNumber <= 0 {
+			continue
+		}
+		nodeID := IssueStackNodeID(TicketRef{Repo: repo, IssueNumber: record.IssueNumber})
+		if issueStackNodeByIDMutable(stack, nodeID) != nil {
+			continue
+		}
+		stack.Nodes = append(stack.Nodes, IssueStackNode{
+			ID:          nodeID,
+			IssueRef:    nodeID,
+			Repo:        repo,
+			IssueNumber: record.IssueNumber,
+			Status:      IssueStackNodePending,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		})
+		if follow := issueStackFollowUpBySignature(stack, signature); follow != nil {
+			follow.NodeID = nodeID
+			follow.UpdatedAt = now
+		}
+		stack.Edges = issueStackEdges(stack.Nodes)
+		stack.UpdatedAt = now
+		stack.Version++
+		stack.appendAudit(IssueStackAuditFollowUpIssue, nodeID, "", IssueStackNodePending, "added follow-up node for "+signature, now)
+		if err := s.persistSideEffect(stack); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s IssueStackSupervisor) persistSideEffect(stack *IssueStack) error {
+	if s.Store == nil {
+		return NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: store is required", nil)
+	}
+	sortIssueStackState(stack)
+	if err := s.Store.WriteState(stack); err != nil {
+		return NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: write state after side effect failed", err)
+	}
+	return nil
+}
+
 func (s IssueStackSupervisor) result(stack *IssueStack, report SupervisorReport, message string) IssueStackReconcileResult {
 	if len(report.Decisions) > 0 {
 		report.LastDecision = report.Decisions[len(report.Decisions)-1].Reason
@@ -591,6 +698,13 @@ func (s IssueStackSupervisor) staleAfter() time.Duration {
 		return s.StaleAfter
 	}
 	return defaultIssueStackStaleAfter
+}
+
+func (s IssueStackSupervisor) hardeningThreshold() int {
+	if s.HardeningThreshold > 0 {
+		return s.HardeningThreshold
+	}
+	return defaultSupervisorHardeningThreshold
 }
 
 func (s IssueStackSupervisor) workerAlive(pid int) bool {

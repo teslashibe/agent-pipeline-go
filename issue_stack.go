@@ -41,6 +41,7 @@ const (
 	IssueStackAuditBlock               = "block"
 	IssueStackAuditMergeGate           = "merge_gate"
 	IssueStackAuditMerge               = "merge"
+	IssueStackAuditFollowUpIssue       = "follow_up_issue"
 	IssueStackAuditSkipped             = "skipped"
 )
 
@@ -61,6 +62,7 @@ type IssueStack struct {
 	Nodes          []IssueStackNode           `json:"nodes"`
 	Edges          []IssueStackEdge           `json:"edges,omitempty"`
 	AuditEvents    []IssueStackAuditEvent     `json:"audit_events,omitempty"`
+	FollowUpIssues []IssueStackFollowUpIssue  `json:"follow_up_issues,omitempty"`
 	Supervisor     IssueStackSupervisorPolicy `json:"supervisor,omitempty"`
 	CreatedAt      time.Time                  `json:"created_at"`
 	UpdatedAt      time.Time                  `json:"updated_at"`
@@ -117,6 +119,17 @@ type IssueStackAuditEvent struct {
 	DependencyID   string    `json:"dependency_id,omitempty"`
 	ResultingState string    `json:"resulting_state,omitempty"`
 	Body           string    `json:"body,omitempty"`
+}
+
+type IssueStackFollowUpIssue struct {
+	Signature   string    `json:"signature"`
+	Repo        string    `json:"repo"`
+	IssueNumber int       `json:"issue_number,omitempty"`
+	URL         string    `json:"url,omitempty"`
+	Title       string    `json:"title,omitempty"`
+	NodeID      string    `json:"node_id,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 type IssueStackCreateInput struct {
@@ -407,6 +420,60 @@ func CancelIssueStack(stack *IssueStack, reason string, now time.Time) error {
 	}
 	stack.appendAudit(IssueStackAuditCancel, "", "", stack.Status, firstNonEmptyIntake(reason, "issue stack cancelled"), now)
 	return nil
+}
+
+func issueStackFollowUpBySignature(stack *IssueStack, signature string) *IssueStackFollowUpIssue {
+	if stack == nil {
+		return nil
+	}
+	signature = strings.TrimSpace(signature)
+	if signature == "" {
+		return nil
+	}
+	for i := range stack.FollowUpIssues {
+		if stack.FollowUpIssues[i].Signature == signature {
+			return &stack.FollowUpIssues[i]
+		}
+	}
+	return nil
+}
+
+func upsertIssueStackFollowUp(stack *IssueStack, follow IssueStackFollowUpIssue, now time.Time) {
+	if stack == nil || strings.TrimSpace(follow.Signature) == "" {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	follow.Signature = strings.TrimSpace(follow.Signature)
+	follow.Repo = strings.TrimSpace(follow.Repo)
+	follow.URL = strings.TrimSpace(follow.URL)
+	follow.Title = strings.TrimSpace(follow.Title)
+	follow.NodeID = strings.TrimSpace(follow.NodeID)
+	if follow.CreatedAt.IsZero() {
+		follow.CreatedAt = now
+	}
+	follow.UpdatedAt = now
+	for i := range stack.FollowUpIssues {
+		if stack.FollowUpIssues[i].Signature != follow.Signature {
+			continue
+		}
+		if stack.FollowUpIssues[i].CreatedAt.IsZero() {
+			stack.FollowUpIssues[i].CreatedAt = follow.CreatedAt
+		}
+		stack.FollowUpIssues[i].Repo = follow.Repo
+		stack.FollowUpIssues[i].IssueNumber = follow.IssueNumber
+		stack.FollowUpIssues[i].URL = follow.URL
+		stack.FollowUpIssues[i].Title = follow.Title
+		stack.FollowUpIssues[i].NodeID = follow.NodeID
+		stack.FollowUpIssues[i].UpdatedAt = follow.UpdatedAt
+		stack.UpdatedAt = now
+		stack.Version++
+		return
+	}
+	stack.FollowUpIssues = append(stack.FollowUpIssues, follow)
+	stack.UpdatedAt = now
+	stack.Version++
 }
 
 func isTerminalIssueStackStatus(status string) bool {
