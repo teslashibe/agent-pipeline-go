@@ -25,6 +25,7 @@ type IssueStackFinalBranchPreparer interface {
 
 type IssueStackGitHubClient interface {
 	CreateIssue(ctx context.Context, repo, title, body string, labels []string) (*Issue, error)
+	FindIssueByBodySignature(ctx context.Context, repo, signature string) (*Issue, error)
 	GetPullRequestEvidence(ctx context.Context, repo string, number int) (*IssueStackPREvidence, error)
 	MergePullRequest(ctx context.Context, repo string, number int, baseBranch string) (*IssueStackMergeEvidence, error)
 }
@@ -171,7 +172,7 @@ func (s IssueStackSupervisor) prepareFinalBranch(ctx context.Context, stack *Iss
 		return err
 	}
 	s.auditOnce(stack, IssueStackAuditBranchVerified, "", auditKey(IssueStackAuditBranchVerified, "", stack.FeatureBranch, "final"), "final validation branch prepared from origin/"+stack.FeatureBranch, now)
-	return nil
+	return s.persistSideEffect(stack)
 }
 
 func (s IssueStackSupervisor) recordDependencyBlockedAudit(stack *IssueStack, now time.Time) {
@@ -612,7 +613,9 @@ func (s IssueStackSupervisor) createFollowUpIssues(ctx context.Context, stack *I
 				report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHardeningTicket, SupervisorRecoveryNoAction, existing.Repo, existing.IssueNumber, "", 0, "follow-up issue already recorded for "+signature, now))
 				continue
 			}
-			report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHumanInput, SupervisorRecoveryRequestHumanInput, firstNonEmptyIntake(existing.Repo, plan.Repo, stack.Repo), 0, "", 0, "follow-up issue creation pending reconciliation for "+signature, now))
+			if err := s.reconcilePendingFollowUpIssue(ctx, stack, existing, plan, report, now); err != nil {
+				return err
+			}
 			continue
 		}
 		repo := firstNonEmptyIntake(plan.Repo, stack.Repo)
@@ -627,32 +630,73 @@ func (s IssueStackSupervisor) createFollowUpIssues(ctx context.Context, stack *I
 		if err := s.persistSideEffect(stack); err != nil {
 			return err
 		}
-		issue, err := s.GitHub.CreateIssue(ctx, repo, plan.Title, plan.Body, plan.Labels)
-		if err != nil {
-			return NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: create follow-up issue failed", err)
-		}
-		record := IssueStackFollowUpIssue{
-			Signature: signature,
-			Repo:      repo,
-			Title:     strings.TrimSpace(plan.Title),
-			CreatedAt: now,
-			UpdatedAt: now,
-		}
-		if issue != nil {
-			record.IssueNumber = issue.Number
-			record.URL = firstNonEmptyIntake(issue.HTMLURL, issue.URL)
-		}
-		upsertIssueStackFollowUp(stack, record, now)
-		stack.appendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "created follow-up issue for "+signature, now)
-		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHardeningTicket, SupervisorRecoveryCreateHardening, repo, record.IssueNumber, "", 0, signature, now))
-		if err := s.persistSideEffect(stack); err != nil {
-			return err
-		}
-		if err := s.ensureFollowUpNode(stack, &record, signature, now); err != nil {
+		if err := s.createAndPersistFollowUpIssue(ctx, stack, plan, report, now); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s IssueStackSupervisor) reconcilePendingFollowUpIssue(ctx context.Context, stack *IssueStack, existing *IssueStackFollowUpIssue, plan HardeningTicketPlan, report *SupervisorReport, now time.Time) error {
+	signature := strings.TrimSpace(plan.Signature)
+	repo := firstNonEmptyIntake(existing.Repo, plan.Repo, stack.Repo)
+	if s.GitHub != nil {
+		issue, err := s.GitHub.FindIssueByBodySignature(ctx, repo, signature)
+		if err != nil {
+			return NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: reconcile follow-up issue failed", err)
+		}
+		if issue != nil && (issue.Number > 0 || strings.TrimSpace(firstNonEmptyIntake(issue.HTMLURL, issue.URL)) != "") {
+			record := followUpRecordFromIssue(signature, repo, firstNonEmptyIntake(existing.Title, plan.Title), issue, now)
+			if !existing.CreatedAt.IsZero() {
+				record.CreatedAt = existing.CreatedAt
+			}
+			upsertIssueStackFollowUp(stack, record, now)
+			stack.appendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "recovered follow-up issue for "+signature, now)
+			report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHardeningTicket, SupervisorRecoveryNoAction, repo, record.IssueNumber, "", 0, "recovered follow-up issue for "+signature, now))
+			if err := s.persistSideEffect(stack); err != nil {
+				return err
+			}
+			return s.ensureFollowUpNode(stack, &record, signature, now)
+		}
+	}
+	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHardeningTicket, SupervisorRecoveryCreateHardening, repo, 0, "", 0, "pending follow-up signature not found on GitHub; creating "+signature, now))
+	plan.Repo = repo
+	return s.createAndPersistFollowUpIssue(ctx, stack, plan, report, now)
+}
+
+func (s IssueStackSupervisor) createAndPersistFollowUpIssue(ctx context.Context, stack *IssueStack, plan HardeningTicketPlan, report *SupervisorReport, now time.Time) error {
+	signature := strings.TrimSpace(plan.Signature)
+	repo := firstNonEmptyIntake(plan.Repo, stack.Repo)
+	issue, err := s.GitHub.CreateIssue(ctx, repo, plan.Title, plan.Body, plan.Labels)
+	if err != nil {
+		return NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: create follow-up issue failed", err)
+	}
+	record := followUpRecordFromIssue(signature, repo, plan.Title, issue, now)
+	upsertIssueStackFollowUp(stack, record, now)
+	stack.appendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "created follow-up issue for "+signature, now)
+	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHardeningTicket, SupervisorRecoveryCreateHardening, repo, record.IssueNumber, "", 0, signature, now))
+	if err := s.persistSideEffect(stack); err != nil {
+		return err
+	}
+	return s.ensureFollowUpNode(stack, &record, signature, now)
+}
+
+func followUpRecordFromIssue(signature, repo, title string, issue *Issue, now time.Time) IssueStackFollowUpIssue {
+	record := IssueStackFollowUpIssue{
+		Signature: strings.TrimSpace(signature),
+		Repo:      strings.TrimSpace(repo),
+		Title:     strings.TrimSpace(title),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if issue != nil {
+		record.IssueNumber = issue.Number
+		record.URL = firstNonEmptyIntake(issue.HTMLURL, issue.URL)
+		if strings.TrimSpace(record.Title) == "" {
+			record.Title = strings.TrimSpace(issue.Title)
+		}
+	}
+	return record
 }
 
 func (s IssueStackSupervisor) ensureFollowUpNode(stack *IssueStack, follow *IssueStackFollowUpIssue, signature string, now time.Time) error {

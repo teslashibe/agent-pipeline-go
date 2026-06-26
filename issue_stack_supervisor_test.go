@@ -386,6 +386,11 @@ func TestIssueStackSupervisorPreparesFinalBranchBeforeMergeEvaluation(t *testing
 	preparer := &fakeFinalBranchPreparer{}
 	supervisor := issueStackSupervisorForTest(store, states, &fakePipelineStarter{}, gh, now)
 	supervisor.FinalBranchPreparer = preparer
+	gh.onGetPREvidence = func() {
+		if len(store.writes) == 0 || !issueStackAuditBodyContains(store.writes[0], IssueStackAuditBranchVerified, "final validation branch prepared") {
+			t.Fatalf("final branch preparation was not persisted before merge evaluation: writes=%d", len(store.writes))
+		}
+	}
 
 	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
 		t.Fatalf("Reconcile: %v", err)
@@ -463,7 +468,7 @@ func TestIssueStackSupervisorCreateFollowUpIssuesCompletesPersistedMappingWithou
 	}
 }
 
-func TestIssueStackSupervisorCreateFollowUpIssuesDoesNotDuplicatePendingSignature(t *testing.T) {
+func TestIssueStackSupervisorCreateFollowUpIssuesRecoversPendingSignatureWithoutDuplicate(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
 	stack.FollowUpIssues = []IssueStackFollowUpIssue{{
@@ -471,7 +476,9 @@ func TestIssueStackSupervisorCreateFollowUpIssuesDoesNotDuplicatePendingSignatur
 		CreatedAt: now, UpdatedAt: now,
 	}}
 	store := newMemoryIssueStackStore(stack)
-	gh := &fakeIssueStackGitHub{}
+	gh := &fakeIssueStackGitHub{issuesBySignature: map[string]*Issue{
+		"sig-1": {Number: 201, Title: "Follow up", Body: "Final validation finding signature: `sig-1`", URL: "https://github.com/teslashibe/agent-pipeline-go/issues/201"},
+	}}
 	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
 	plan := HardeningTicketPlan{Repo: stack.Repo, Title: "Follow up", Body: "body", Signature: "sig-1", Needed: true}
 	report := &SupervisorReport{}
@@ -480,13 +487,17 @@ func TestIssueStackSupervisorCreateFollowUpIssuesDoesNotDuplicatePendingSignatur
 		t.Fatalf("createFollowUpIssues: %v", err)
 	}
 	if len(gh.createCalls) != 0 {
-		t.Fatalf("create calls = %#v, want none for pending signature", gh.createCalls)
+		t.Fatalf("create calls = %#v, want none for recovered pending signature", gh.createCalls)
 	}
-	if len(store.writes) != 0 {
-		t.Fatalf("store writes = %d, want none for pending signature", len(store.writes))
+	if !reflect.DeepEqual(gh.findCalls, []string{"teslashibe/agent-pipeline-go:sig-1"}) {
+		t.Fatalf("find calls = %#v", gh.findCalls)
 	}
-	if len(report.Decisions) == 0 || report.Decisions[0].Action != SupervisorRecoveryRequestHumanInput {
-		t.Fatalf("decisions = %#v, want reconciliation decision", report.Decisions)
+	last := store.writes[len(store.writes)-1]
+	if follow := issueStackFollowUpBySignature(last, "sig-1"); follow == nil || follow.IssueNumber != 201 || follow.NodeID != "teslashibe/agent-pipeline-go#201" {
+		t.Fatalf("recovered follow-up = %#v", follow)
+	}
+	if node := issueStackNodeByID(last, "teslashibe/agent-pipeline-go#201"); node == nil {
+		t.Fatalf("persisted state missing recovered node: %#v", last.Nodes)
 	}
 }
 
@@ -623,10 +634,13 @@ func (f *fakeFinalBranchPreparer) PrepareFinalBranch(_ context.Context, featureB
 }
 
 type fakeIssueStackGitHub struct {
-	prs         map[int]*IssueStackPREvidence
-	merges      map[int]*IssueStackMergeEvidence
-	mergeCalls  []int
-	createCalls []issueCreateCall
+	prs               map[int]*IssueStackPREvidence
+	merges            map[int]*IssueStackMergeEvidence
+	issuesBySignature map[string]*Issue
+	mergeCalls        []int
+	createCalls       []issueCreateCall
+	findCalls         []string
+	onGetPREvidence   func()
 }
 
 type issueCreateCall struct {
@@ -645,7 +659,18 @@ func (f *fakeIssueStackGitHub) CreateIssue(_ context.Context, repo, title, body 
 	}, nil
 }
 
+func (f *fakeIssueStackGitHub) FindIssueByBodySignature(_ context.Context, repo, signature string) (*Issue, error) {
+	f.findCalls = append(f.findCalls, repo+":"+signature)
+	if f.issuesBySignature == nil {
+		return nil, nil
+	}
+	return f.issuesBySignature[signature], nil
+}
+
 func (f *fakeIssueStackGitHub) GetPullRequestEvidence(_ context.Context, _ string, number int) (*IssueStackPREvidence, error) {
+	if f.onGetPREvidence != nil {
+		f.onGetPREvidence()
+	}
 	if f.prs == nil {
 		return nil, nil
 	}
@@ -682,4 +707,13 @@ func auditCount(stack *IssueStack, action string) int {
 		}
 	}
 	return count
+}
+
+func issueStackAuditBodyContains(stack *IssueStack, action, body string) bool {
+	for _, event := range stack.AuditEvents {
+		if event.Action == action && strings.Contains(event.Body, body) {
+			return true
+		}
+	}
+	return false
 }
