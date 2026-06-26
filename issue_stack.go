@@ -16,6 +16,7 @@ const (
 	IssueStackStatusCompleted = "completed"
 	IssueStackStatusBlocked   = "blocked"
 	IssueStackStatusFailed    = "failed"
+	IssueStackStatusCancelled = "cancelled"
 )
 
 const (
@@ -29,6 +30,7 @@ const (
 const (
 	IssueStackAuditCreate              = "create"
 	IssueStackAuditValidate            = "validate"
+	IssueStackAuditCancel              = "cancel"
 	IssueStackAuditNodeStatusChange    = "node_status_change"
 	IssueStackAuditDependencyBlocked   = "dependency_blocked"
 	IssueStackAuditDependencySatisfied = "dependency_satisfied"
@@ -45,6 +47,7 @@ type IssueStack struct {
 	Repo           string                 `json:"repo"`
 	BaseBranch     string                 `json:"base_branch"`
 	FeatureBranch  string                 `json:"feature_branch"`
+	Provider       Provider               `json:"provider,omitempty"`
 	Status         string                 `json:"status"`
 	Version        int                    `json:"version,omitempty"`
 	Nodes          []IssueStackNode       `json:"nodes"`
@@ -57,29 +60,38 @@ type IssueStack struct {
 }
 
 type IssueStackNode struct {
-	ID             string     `json:"id"`
-	IssueRef       string     `json:"issue_ref"`
-	Repo           string     `json:"repo"`
-	IssueNumber    int        `json:"issue_number"`
-	Status         string     `json:"status"`
-	Dependencies   []string   `json:"dependencies,omitempty"`
-	PipelineID     string     `json:"pipeline_id,omitempty"`
-	PRNumber       int        `json:"pr_number,omitempty"`
-	PRURL          string     `json:"pr_url,omitempty"`
-	Merged         bool       `json:"merged"`
-	MergedBranch   string     `json:"merged_branch,omitempty"`
-	MergeState     string     `json:"merge_state,omitempty"`
-	Error          string     `json:"error,omitempty"`
-	BlockingReason string     `json:"blocking_reason,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	StartedAt      *time.Time `json:"started_at,omitempty"`
-	CompletedAt    *time.Time `json:"completed_at,omitempty"`
+	ID             string                    `json:"id"`
+	IssueRef       string                    `json:"issue_ref"`
+	Repo           string                    `json:"repo"`
+	IssueNumber    int                       `json:"issue_number"`
+	Status         string                    `json:"status"`
+	Dependencies   []string                  `json:"dependencies,omitempty"`
+	PipelineID     string                    `json:"pipeline_id,omitempty"`
+	PipelineConfig *IssueStackPipelineConfig `json:"pipeline_config,omitempty"`
+	PRNumber       int                       `json:"pr_number,omitempty"`
+	PRURL          string                    `json:"pr_url,omitempty"`
+	Merged         bool                      `json:"merged"`
+	MergedBranch   string                    `json:"merged_branch,omitempty"`
+	MergeState     string                    `json:"merge_state,omitempty"`
+	Error          string                    `json:"error,omitempty"`
+	BlockingReason string                    `json:"blocking_reason,omitempty"`
+	CreatedAt      time.Time                 `json:"created_at"`
+	UpdatedAt      time.Time                 `json:"updated_at"`
+	StartedAt      *time.Time                `json:"started_at,omitempty"`
+	CompletedAt    *time.Time                `json:"completed_at,omitempty"`
 }
 
 type IssueStackEdge struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+}
+
+type IssueStackPipelineConfig struct {
+	Provider    Provider `json:"provider"`
+	Repo        string   `json:"repo"`
+	IssueNumber int      `json:"issue_number"`
+	BaseBranch  string   `json:"base_branch"`
+	PipelineID  string   `json:"pipeline_id"`
 }
 
 type IssueStackAuditEvent struct {
@@ -357,6 +369,32 @@ func SetIssueStackNodeStatus(stack *IssueStack, nodeID string, update IssueStack
 	return fmt.Errorf("issue stack: node %q not found", nodeID)
 }
 
+func CancelIssueStack(stack *IssueStack, reason string, now time.Time) error {
+	if stack == nil {
+		return errors.New("issue stack: stack is required")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if stack.Status == IssueStackStatusCancelled {
+		return fmt.Errorf("issue stack: stack %q is already cancelled", stack.StackID)
+	}
+	stack.Status = IssueStackStatusCancelled
+	stack.BlockingReason = strings.TrimSpace(reason)
+	stack.Version++
+	stack.UpdatedAt = now
+	if stack.CompletedAt == nil {
+		completed := now
+		stack.CompletedAt = &completed
+	}
+	stack.appendAudit(IssueStackAuditCancel, "", "", stack.Status, firstNonEmptyIntake(reason, "issue stack cancelled"), now)
+	return nil
+}
+
+func isTerminalIssueStackStatus(status string) bool {
+	return status == IssueStackStatusCompleted || status == IssueStackStatusBlocked || status == IssueStackStatusFailed || status == IssueStackStatusCancelled
+}
+
 func parseGitHubIssueURL(ref string) (TicketRef, error) {
 	u, err := url.Parse(ref)
 	if err != nil {
@@ -559,6 +597,9 @@ func isTerminalIssueStackNodeStatus(status string) bool {
 }
 
 func updateIssueStackStatus(stack *IssueStack, now time.Time) {
+	if stack.Status == IssueStackStatusCancelled {
+		return
+	}
 	allCompleted := len(stack.Nodes) > 0
 	hasRunning := false
 	hasFailed := false
