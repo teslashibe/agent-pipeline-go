@@ -91,6 +91,55 @@ func (g *GHClient) CreateIssue(ctx context.Context, repo, title, body string, la
 	return issue, nil
 }
 
+// FindIssueByBodySignature returns an existing issue whose body contains the
+// supplied durable signature. It is used to recover after a crash between
+// issue creation and local state persistence.
+func (g *GHClient) FindIssueByBodySignature(ctx context.Context, repo, signature string) (*Issue, error) {
+	repo = strings.TrimSpace(repo)
+	signature = strings.TrimSpace(signature)
+	if repo == "" {
+		return nil, errors.New("gh: repo is required")
+	}
+	if signature == "" {
+		return nil, errors.New("gh: signature is required")
+	}
+	query := fmt.Sprintf("%q in:body", signature)
+	out, err := g.run(ctx, "issue", "list", "-R", repo, "--state", "all", "--limit", "10", "--search", query, "--json", "number,title,body,state,url")
+	if err != nil {
+		return nil, err
+	}
+	var raw []struct {
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		Body   string `json:"body"`
+		State  string `json:"state"`
+		URL    string `json:"url"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return nil, fmt.Errorf("gh: parse issue search: %w", err)
+	}
+	for _, item := range raw {
+		body := item.Body
+		if strings.TrimSpace(body) == "" && item.Number > 0 {
+			issue, err := g.FetchIssue(ctx, repo, item.Number)
+			if err != nil {
+				return nil, err
+			}
+			if issue != nil {
+				body = issue.Body
+				if strings.Contains(body, signature) {
+					return issue, nil
+				}
+			}
+			continue
+		}
+		if strings.Contains(body, signature) {
+			return &Issue{Number: item.Number, Title: item.Title, Body: item.Body, State: item.State, URL: item.URL, HTMLURL: item.URL}, nil
+		}
+	}
+	return nil, nil
+}
+
 // CommentIssue posts a comment on a GitHub issue.
 func (g *GHClient) CommentIssue(ctx context.Context, repo string, number int, body string) error {
 	if repo == "" {

@@ -27,15 +27,27 @@ type IssueStackFinalGitHub interface {
 	ReadyPR(ctx context.Context, repo string, number int) error
 }
 
-type IssueStackFinalBranchPreparer interface {
+type FinalValidationBranchPreparer interface {
 	PrepareFinalBranch(ctx context.Context, stack *IssueStack, repoDir string) error
+}
+
+type finalValidationBranchPreparer struct {
+	RepoDir string
+}
+
+func (p finalValidationBranchPreparer) PrepareFinalBranch(ctx context.Context, stack *IssueStack, repoDir string) error {
+	if stack == nil {
+		return errors.New("final validation: stack is required")
+	}
+	dir := firstNonEmptyIntake(repoDir, p.RepoDir, ".")
+	return GitIssueStackFinalBranchPreparer{RepoDir: dir}.PrepareFinalBranch(ctx, stack.FeatureBranch)
 }
 
 type IssueStackFinalValidationService struct {
 	QARunner       IssueStackFinalQARunner
 	Reviewer       IssueStackFinalReviewer
 	GitHub         IssueStackFinalGitHub
-	BranchPreparer IssueStackFinalBranchPreparer
+	BranchPreparer FinalValidationBranchPreparer
 	Store          IssueStackStore
 	RepoDir        string
 	StageTimeout   time.Duration
@@ -177,7 +189,7 @@ func (s IssueStackFinalValidationService) prepareFinalBranch(ctx context.Context
 	}
 	preparer := s.BranchPreparer
 	if preparer == nil {
-		preparer = GitIssueStackFinalBranchPreparer{Timeout: s.StageTimeout}
+		preparer = finalValidationBranchPreparer{RepoDir: s.RepoDir}
 	}
 	return preparer.PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(s.RepoDir, "."))
 }
@@ -337,7 +349,8 @@ func (r DefaultIssueStackFinalQARunner) RunFinalQALanes(ctx context.Context, sta
 	if stack == nil {
 		return nil, errors.New("final QA: stack is required")
 	}
-	if err := (GitIssueStackFinalBranchPreparer{Timeout: r.Timeout}).PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(r.RepoDir, ".")); err != nil {
+	preparer := finalValidationBranchPreparer{RepoDir: r.RepoDir}
+	if err := preparer.PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(r.RepoDir, ".")); err != nil {
 		return nil, err
 	}
 	lanes := uniqueQARuntimeLanes(append(append([]string{}, stack.Supervisor.QARuntimePolicy.RequiredLanes...), stack.Supervisor.QARuntimePolicy.OptionalLanes...))
@@ -378,7 +391,8 @@ type ProviderIssueStackFinalReviewer struct {
 }
 
 func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, stack *IssueStack, qa QARuntimeGateSummary, now time.Time) (*IssueStackFinalCodexReview, []IssueStackFinalFinding, error) {
-	if err := (GitIssueStackFinalBranchPreparer{Timeout: r.StageTimeout}).PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(r.RepoDir, ".")); err != nil {
+	preparer := finalValidationBranchPreparer{RepoDir: r.RepoDir}
+	if err := preparer.PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(r.RepoDir, ".")); err != nil {
 		return nil, nil, err
 	}
 	cfg := PipelineConfig{Provider: ProviderCodex, Repo: stack.Repo, BaseBranch: stack.FeatureBranch, RepoDir: firstNonEmptyIntake(r.RepoDir, "."), PlanModel: r.Model, StageTimeout: r.StageTimeout}
@@ -396,44 +410,6 @@ func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, 
 	}
 	parsed.RawOutput = raw
 	return parsed, findings, nil
-}
-
-type GitIssueStackFinalBranchPreparer struct {
-	Timeout time.Duration
-}
-
-func (p GitIssueStackFinalBranchPreparer) PrepareFinalBranch(ctx context.Context, stack *IssueStack, repoDir string) error {
-	if stack == nil {
-		return errors.New("final validation: stack is required")
-	}
-	repoDir = strings.TrimSpace(repoDir)
-	if repoDir == "" {
-		repoDir = "."
-	}
-	branch := strings.TrimSpace(stack.FeatureBranch)
-	if branch == "" {
-		return errors.New("final validation: feature branch is required")
-	}
-	timeout := firstPositiveDuration(p.Timeout, 5*time.Minute)
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	if err := runFinalGit(ctx, repoDir, "fetch", "origin", branch); err != nil {
-		return fmt.Errorf("final validation: fetch feature branch %s: %w", branch, err)
-	}
-	if err := runFinalGit(ctx, repoDir, "checkout", branch); err != nil {
-		return fmt.Errorf("final validation: checkout feature branch %s: %w", branch, err)
-	}
-	out, err := runFinalGitOutput(ctx, repoDir, "rev-parse", "--abbrev-ref", "HEAD")
-	if err != nil {
-		return fmt.Errorf("final validation: verify feature branch %s: %w", branch, err)
-	}
-	if got := strings.TrimSpace(out); got != branch {
-		return fmt.Errorf("final validation: repo is on branch %q, want %q", got, branch)
-	}
-	return nil
 }
 
 func runFinalGit(ctx context.Context, dir string, args ...string) error {

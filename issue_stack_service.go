@@ -350,4 +350,7 @@ func sortIssueStackState(stack *IssueStack) {
 		}
 		return stack.AuditEvents[i].Time.Before(stack.AuditEvents[j].Time)
 	})
+	sort.Slice(stack.FollowUpIssues, func(i, j int) bool {
+		return stack.FollowUpIssues[i].Signature < stack.FollowUpIssues[j].Signature
+	})
 }
