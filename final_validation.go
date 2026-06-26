@@ -1,0 +1,824 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"sort"
+	"strings"
+	"time"
+)
+
+const defaultFinalValidationReportID = "final-validation"
+
+type IssueStackFinalQARunner interface {
+	RunFinalQALanes(ctx context.Context, stack *IssueStack, now time.Time) ([]QARuntimeReport, error)
+}
+
+type IssueStackFinalReviewer interface {
+	ReviewFinalBranch(ctx context.Context, stack *IssueStack, qa QARuntimeGateSummary, now time.Time) (*IssueStackFinalCodexReview, []IssueStackFinalFinding, error)
+}
+
+type IssueStackFinalGitHub interface {
+	CreateIssue(ctx context.Context, repo, title, body string, labels []string) (*Issue, error)
+	OpenPR(ctx context.Context, repo string, in CreatePRRequest) (*PullRequest, error)
+	ReadyPR(ctx context.Context, repo string, number int) error
+}
+
+type FinalValidationBranchPreparer interface {
+	PrepareFinalBranch(ctx context.Context, stack *IssueStack, repoDir string) error
+}
+
+type finalValidationBranchPreparer struct {
+	RepoDir string
+}
+
+func (p finalValidationBranchPreparer) PrepareFinalBranch(ctx context.Context, stack *IssueStack, repoDir string) error {
+	if stack == nil {
+		return errors.New("final validation: stack is required")
+	}
+	dir := firstNonEmptyIntake(repoDir, p.RepoDir, ".")
+	return GitIssueStackFinalBranchPreparer{RepoDir: dir}.PrepareFinalBranch(ctx, stack.FeatureBranch)
+}
+
+type IssueStackFinalValidationService struct {
+	QARunner       IssueStackFinalQARunner
+	Reviewer       IssueStackFinalReviewer
+	GitHub         IssueStackFinalGitHub
+	BranchPreparer FinalValidationBranchPreparer
+	Store          IssueStackStore
+	RepoDir        string
+	StageTimeout   time.Duration
+}
+
+func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+	if stack == nil {
+		return errors.New("final validation: stack is required")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if stack.FinalValidation != nil && stack.FinalValidation.Phase == IssueStackFinalPhaseProductionReady {
+		return nil
+	}
+	ready, reason := IssueStackReadyForFinalValidation(stack)
+	if !ready {
+		return fmt.Errorf("final validation: stack is not ready: %s", reason)
+	}
+
+	fv := ensureIssueStackFinalValidation(stack, now)
+	s.resolveCompletedFinalFindings(stack, fv, now)
+	applyAcceptedIssueStackResidualRisks(fv, now)
+	if fv.Phase == IssueStackFinalPhaseBlocked && finalValidationHasBlockingHumanFindings(fv) {
+		return nil
+	}
+	if fv.FinalPR != nil && fv.FinalPR.Number > 0 && fv.FinalPR.Ready {
+		fv.Phase = IssueStackFinalPhaseProductionReady
+		stack.Status = IssueStackStatusCompleted
+		stack.BlockingReason = ""
+		return nil
+	}
+
+	fv.Iteration++
+	fv.Phase = IssueStackFinalPhaseValidation
+	fv.Branch = stack.FeatureBranch
+	fv.BaseBranch = stack.BaseBranch
+	fv.StartedAt = firstNonZeroTime(fv.StartedAt, now)
+	fv.UpdatedAt = now
+	stack.appendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, fmt.Sprintf("started final validation iteration %d for %s", fv.Iteration, stack.FeatureBranch), now)
+
+	if err := s.prepareFinalBranch(ctx, stack); err != nil {
+		return err
+	}
+	qaReports, err := s.runQALanes(ctx, stack, now)
+	if err != nil {
+		return err
+	}
+	fv.QARuntime = &QARuntimeState{Policy: stack.Supervisor.QARuntimePolicy, Reports: qaReports}
+	qaSummary := EvaluateQARuntimeGate(fv.QARuntime, stack.Supervisor.QARuntimePolicy, now)
+	fv.QASummary = &qaSummary
+	fv.QARuntime.Summary = &qaSummary
+	recordFinalValidationQAEvidence(fv, qaReports, qaSummary)
+	if !qaSummary.Eligible {
+		fv.Phase = IssueStackFinalPhaseBlocked
+		stack.Status = IssueStackStatusBlocked
+		stack.BlockingReason = strings.Join(qaSummary.BlockingReasons, "; ")
+		report.Decisions = append(report.Decisions, SupervisorDecision{
+			Type: SupervisorDecisionQARuntimeGate, Action: SupervisorRecoveryRequestHumanInput,
+			Repo: stack.Repo, Severity: "info", Reason: stack.BlockingReason, CreatedAt: now,
+		})
+		stack.appendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, "QA/runtime gate blocked final validation: "+stack.BlockingReason, now)
+		return nil
+	}
+
+	review, findings, err := s.reviewFinalBranch(ctx, stack, qaSummary, now)
+	if err != nil {
+		return err
+	}
+	fv.Codex = review
+	fv.Findings = mergeFinalFindings(fv.Findings, findings)
+	applyAcceptedIssueStackResidualRisks(fv, now)
+	fv.UpdatedAt = now
+	recordFinalValidationFindings(stack, fv, findings, now)
+	s.resolveCompletedFinalFindings(stack, fv, now)
+	requireTicketableConcreteFinalFindings(fv)
+
+	if finalValidationHasBlockingHumanFindings(fv) {
+		fv.Phase = IssueStackFinalPhaseBlocked
+		stack.Status = IssueStackStatusBlocked
+		stack.BlockingReason = "final validation requires human input"
+		report.Decisions = append(report.Decisions, SupervisorDecision{
+			Type: SupervisorDecisionHumanInput, Action: SupervisorRecoveryRequestHumanInput,
+			Repo: stack.Repo, Severity: "info", Reason: stack.BlockingReason, CreatedAt: now,
+		})
+		stack.appendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, stack.BlockingReason, now)
+		return nil
+	}
+
+	created, err := s.createFollowUpIssues(ctx, stack, fv, now)
+	if err != nil {
+		return err
+	}
+	if created > 0 {
+		fv.Phase = IssueStackFinalPhaseFollowUp
+		stack.Status = IssueStackStatusRunning
+		stack.BlockingReason = ""
+		report.Decisions = append(report.Decisions, SupervisorDecision{
+			Type: SupervisorDecisionQueueStart, Action: "create_final_follow_up",
+			Repo: stack.Repo, Severity: "info", Reason: fmt.Sprintf("created %d final validation follow-up issue(s)", created), CreatedAt: now,
+		})
+		return nil
+	}
+	if finalValidationHasOpenConcreteFindings(fv) {
+		fv.Phase = IssueStackFinalPhaseFollowUp
+		stack.Status = IssueStackStatusRunning
+		return nil
+	}
+	if finalValidationReviewBlocksRelease(fv) {
+		fv.Phase = IssueStackFinalPhaseBlocked
+		stack.Status = IssueStackStatusBlocked
+		stack.BlockingReason = "Codex final validation was not clean and did not provide accepted residual risks or resolved follow-up findings"
+		report.Decisions = append(report.Decisions, SupervisorDecision{
+			Type: SupervisorDecisionHumanInput, Action: SupervisorRecoveryRequestHumanInput,
+			Repo: stack.Repo, Severity: "info", Reason: stack.BlockingReason, CreatedAt: now,
+		})
+		stack.appendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, stack.BlockingReason, now)
+		return nil
+	}
+
+	pr, err := s.openFinalPR(ctx, stack, fv, now)
+	if err != nil {
+		return err
+	}
+	fv.Phase = IssueStackFinalPhaseProductionReady
+	completed := now
+	fv.CompletedAt = &completed
+	stack.Status = IssueStackStatusCompleted
+	stack.BlockingReason = ""
+	stack.CompletedAt = &completed
+	stack.UpdatedAt = now
+	stack.appendAudit(IssueStackAuditFinalPR, "", "", fv.Phase, fmt.Sprintf("final PR ready: #%d %s", pr.Number, pr.URL), now)
+	return nil
+}
+
+func (s IssueStackFinalValidationService) prepareFinalBranch(ctx context.Context, stack *IssueStack) error {
+	if s.BranchPreparer == nil && s.QARunner != nil && s.Reviewer != nil {
+		return nil
+	}
+	preparer := s.BranchPreparer
+	if preparer == nil {
+		preparer = finalValidationBranchPreparer{RepoDir: s.RepoDir}
+	}
+	return preparer.PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(s.RepoDir, "."))
+}
+
+func applyAcceptedIssueStackResidualRisks(fv *IssueStackFinalValidation, now time.Time) {
+	if fv == nil {
+		return
+	}
+	accepted := map[string]bool{}
+	for _, residual := range fv.AcceptedResidualRisks {
+		if strings.TrimSpace(residual.FindingID) != "" {
+			accepted[residual.FindingID] = true
+		}
+	}
+	for i := range fv.Findings {
+		if fv.Findings[i].Kind == IssueStackFinalFindingResidual && accepted[fv.Findings[i].ID] {
+			fv.Findings[i].Status = IssueStackFinalFindingAccepted
+			if !now.IsZero() {
+				fv.UpdatedAt = now
+			}
+		}
+	}
+}
+
+func ensureIssueStackFinalValidation(stack *IssueStack, now time.Time) *IssueStackFinalValidation {
+	if stack.FinalValidation == nil {
+		stack.FinalValidation = &IssueStackFinalValidation{
+			Phase:      IssueStackFinalPhaseChildNodes,
+			StartedAt:  now,
+			UpdatedAt:  now,
+			Branch:     stack.FeatureBranch,
+			BaseBranch: stack.BaseBranch,
+		}
+	}
+	return stack.FinalValidation
+}
+
+func (s IssueStackFinalValidationService) runQALanes(ctx context.Context, stack *IssueStack, now time.Time) ([]QARuntimeReport, error) {
+	runner := s.QARunner
+	if runner == nil {
+		runner = DefaultIssueStackFinalQARunner{RepoDir: s.RepoDir, Timeout: s.StageTimeout}
+	}
+	return runner.RunFinalQALanes(ctx, stack, now)
+}
+
+func (s IssueStackFinalValidationService) reviewFinalBranch(ctx context.Context, stack *IssueStack, qa QARuntimeGateSummary, now time.Time) (*IssueStackFinalCodexReview, []IssueStackFinalFinding, error) {
+	reviewer := s.Reviewer
+	if reviewer == nil {
+		reviewer = ProviderIssueStackFinalReviewer{RepoDir: s.RepoDir, StageTimeout: s.StageTimeout}
+	}
+	return reviewer.ReviewFinalBranch(ctx, stack, qa, now)
+}
+
+func (s IssueStackFinalValidationService) createFollowUpIssues(ctx context.Context, stack *IssueStack, fv *IssueStackFinalValidation, now time.Time) (int, error) {
+	gh := s.GitHub
+	if gh == nil {
+		gh = issueStackFinalGHClient{GH: NewGH("")}
+	}
+	created := 0
+	for i := range fv.Findings {
+		finding := &fv.Findings[i]
+		if finding.Kind != IssueStackFinalFindingConcrete || finding.Status == IssueStackFinalFindingResolved || finding.IssueRef != "" {
+			continue
+		}
+		body := RenderIssueStackFinalFollowUpIssueBody(stack, *finding, fv)
+		issue, err := gh.CreateIssue(ctx, stack.Repo, "Final validation: "+finding.Title, body, []string{ScopedTicketLabel, ChildIssueLabel, ReadyForDevLabel})
+		if err != nil {
+			return created, err
+		}
+		ref := ticketRefFromIssue(issue, stack.Repo, 0)
+		if ref.IssueNumber <= 0 {
+			return created, errors.New("final validation: created follow-up issue did not include a number")
+		}
+		node, inserted, err := InsertIssueStackFinalFollowUp(stack, ref, finding.ID, now)
+		if err != nil {
+			return created, err
+		}
+		finding.IssueRef = node.IssueRef
+		finding.IssueURL = firstNonEmptyIntake(ref.URL, issue.HTMLURL, issue.URL)
+		finding.Status = IssueStackFinalFindingTicketed
+		if inserted {
+			created++
+		}
+	}
+	return created, nil
+}
+
+func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack *IssueStack, fv *IssueStackFinalValidation, now time.Time) (*IssueStackFinalPullRequest, error) {
+	if fv.FinalPR != nil && fv.FinalPR.Number > 0 {
+		if !fv.FinalPR.Ready {
+			gh := s.GitHub
+			if gh == nil {
+				gh = issueStackFinalGHClient{GH: NewGH("")}
+			}
+			if err := gh.ReadyPR(ctx, stack.Repo, fv.FinalPR.Number); err != nil {
+				return fv.FinalPR, err
+			}
+			fv.FinalPR.Ready = true
+			fv.FinalPR.Body = RenderIssueStackFinalPRBody(stack)
+			fv.FinalPR.Title = firstNonEmptyIntake(fv.FinalPR.Title, fmt.Sprintf("Final PR for stack %s", stack.StackID))
+			fv.UpdatedAt = now
+			_ = s.persistFinalState(stack)
+		}
+		return fv.FinalPR, nil
+	}
+	gh := s.GitHub
+	if gh == nil {
+		gh = issueStackFinalGHClient{GH: NewGH("")}
+	}
+	title := fmt.Sprintf("Final PR for stack %s", stack.StackID)
+	body := RenderIssueStackFinalPRBody(stack)
+	pr, err := gh.OpenPR(ctx, stack.Repo, CreatePRRequest{
+		Title: title,
+		Body:  body,
+		Head:  stack.FeatureBranch,
+		Base:  stack.BaseBranch,
+		Draft: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	finalPR := &IssueStackFinalPullRequest{
+		Number: pr.Number, URL: pr.URL, Head: stack.FeatureBranch, Base: stack.BaseBranch,
+		Title: title, Body: body, OpenedAt: now,
+	}
+	fv.FinalPR = finalPR
+	fv.Phase = IssueStackFinalPhaseFinalPR
+	fv.UpdatedAt = now
+	if err := s.persistFinalState(stack); err != nil {
+		return finalPR, err
+	}
+	if pr != nil && pr.Number > 0 {
+		if err := gh.ReadyPR(ctx, stack.Repo, pr.Number); err != nil {
+			return finalPR, err
+		}
+	}
+	finalPR.Ready = true
+	finalPR.Body = RenderIssueStackFinalPRBody(stack)
+	fv.UpdatedAt = now
+	_ = s.persistFinalState(stack)
+	return finalPR, nil
+}
+
+func (s IssueStackFinalValidationService) persistFinalState(stack *IssueStack) error {
+	if s.Store == nil {
+		return nil
+	}
+	return s.Store.WriteState(stack)
+}
+
+type DefaultIssueStackFinalQARunner struct {
+	RepoDir string
+	Timeout time.Duration
+}
+
+func (r DefaultIssueStackFinalQARunner) RunFinalQALanes(ctx context.Context, stack *IssueStack, now time.Time) ([]QARuntimeReport, error) {
+	if stack == nil {
+		return nil, errors.New("final QA: stack is required")
+	}
+	preparer := finalValidationBranchPreparer{RepoDir: r.RepoDir}
+	if err := preparer.PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(r.RepoDir, ".")); err != nil {
+		return nil, err
+	}
+	lanes := uniqueQARuntimeLanes(append(append([]string{}, stack.Supervisor.QARuntimePolicy.RequiredLanes...), stack.Supervisor.QARuntimePolicy.OptionalLanes...))
+	reports := make([]QARuntimeReport, 0, len(lanes))
+	for _, lane := range lanes {
+		laneCtx, cancel := context.WithTimeout(ctx, firstPositiveDuration(r.Timeout, 30*time.Minute))
+		var report QARuntimeReport
+		var err error
+		reportID := fmt.Sprintf("%s-%s-%d", defaultFinalValidationReportID, lane, now.UnixNano())
+		switch lane {
+		case QARuntimeLaneBackendTest:
+			report, err = RunBackendTestLane(laneCtx, BackendTestConfig{RepoDir: firstNonEmptyIntake(r.RepoDir, "."), ReportID: reportID, Actor: "stack_final_validation", Now: now})
+		case QARuntimeLaneLiveHarness:
+			report, err = RunLiveHarnessLane(laneCtx, LiveHarnessConfig{RepoDir: firstNonEmptyIntake(r.RepoDir, "."), ReportID: reportID, Actor: "stack_final_validation", Now: now})
+		case QARuntimeLaneUIReview:
+			report, err = RunUIReviewLane(laneCtx, UIReviewConfig{ReportID: reportID, Actor: "stack_final_validation", Now: now})
+		case QARuntimeLaneRuntimeMonitor:
+			report, err = RunRuntimeMonitorLane(laneCtx, RuntimeMonitorConfig{ReportID: reportID, Actor: "stack_final_validation", Now: now, Optional: containsLane(stack.Supervisor.QARuntimePolicy.OptionalLanes, lane)})
+		default:
+			report = QARuntimeReport{ID: reportID, Lane: lane, Status: QARuntimeReportSkipped, Summary: "unknown QA/runtime lane", StartedAt: now, CompletedAt: now, Actor: "stack_final_validation"}
+		}
+		cancel()
+		if err != nil {
+			return reports, err
+		}
+		report.Metadata = ensureStringMap(report.Metadata)
+		report.Metadata["feature_branch"] = stack.FeatureBranch
+		report.Metadata["base_branch"] = stack.BaseBranch
+		reports = append(reports, report)
+	}
+	return reports, nil
+}
+
+type ProviderIssueStackFinalReviewer struct {
+	RepoDir      string
+	Model        string
+	StageTimeout time.Duration
+}
+
+func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, stack *IssueStack, qa QARuntimeGateSummary, now time.Time) (*IssueStackFinalCodexReview, []IssueStackFinalFinding, error) {
+	preparer := finalValidationBranchPreparer{RepoDir: r.RepoDir}
+	if err := preparer.PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(r.RepoDir, ".")); err != nil {
+		return nil, nil, err
+	}
+	cfg := PipelineConfig{Provider: ProviderCodex, Repo: stack.Repo, BaseBranch: stack.FeatureBranch, RepoDir: firstNonEmptyIntake(r.RepoDir, "."), PlanModel: r.Model, StageTimeout: r.StageTimeout}
+	res, err := runProviderStageFunc(ctx, cfg, "plan", cfg.RepoDir, buildIssueStackFinalReviewPrompt(stack, qa))
+	if err != nil {
+		return nil, nil, err
+	}
+	raw := ""
+	if res != nil {
+		raw = firstNonEmptyIntake(res.Result, res.Output)
+	}
+	parsed, findings, err := parseIssueStackFinalReview(raw, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	parsed.RawOutput = raw
+	return parsed, findings, nil
+}
+
+func runFinalGit(ctx context.Context, dir string, args ...string) error {
+	_, err := runFinalGitOutput(ctx, dir, args...)
+	return err
+}
+
+func runFinalGitOutput(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+type issueStackFinalGHClient struct {
+	GH *GHClient
+}
+
+func (c issueStackFinalGHClient) CreateIssue(ctx context.Context, repo, title, body string, labels []string) (*Issue, error) {
+	return c.gh().CreateIssue(ctx, repo, title, body, labels)
+}
+
+func (c issueStackFinalGHClient) OpenPR(ctx context.Context, repo string, in CreatePRRequest) (*PullRequest, error) {
+	return c.gh().OpenPR(ctx, repo, in)
+}
+
+func (c issueStackFinalGHClient) ReadyPR(ctx context.Context, repo string, number int) error {
+	return c.gh().ReadyPR(ctx, repo, number)
+}
+
+func (c issueStackFinalGHClient) gh() *GHClient {
+	if c.GH != nil {
+		return c.GH
+	}
+	return NewGH("")
+}
+
+func buildIssueStackFinalReviewPrompt(stack *IssueStack, qa QARuntimeGateSummary) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Run final production-readiness validation for the integrated feature branch.\n\n")
+	fmt.Fprintf(&b, "Repository: %s\nBase branch: %s\nFeature branch: %s\nStack ID: %s\n\n", stack.Repo, stack.BaseBranch, stack.FeatureBranch, stack.StackID)
+	b.WriteString("Child issues and merged PRs:\n")
+	for _, node := range stack.Nodes {
+		fmt.Fprintf(&b, "- %s status=%s merged=%v pr=%d branch=%s finding=%s\n", node.IssueRef, node.Status, node.Merged, node.PRNumber, node.MergedBranch, node.FinalFindingID)
+	}
+	fmt.Fprintf(&b, "\nQA/runtime gate: %s eligible=%v blockers=%s\n", qa.Status, qa.Eligible, strings.Join(qa.BlockingReasons, "; "))
+	b.WriteString(`
+Return exactly one JSON object and nothing else:
+{
+  "clean": true,
+  "summary": "short production readiness summary",
+  "findings": [
+    {
+      "id": "stable-id",
+      "kind": "concrete|ambiguous|residual_risk",
+      "severity": "critical|high|medium|low",
+      "title": "specific finding",
+      "detail": "why this blocks or risks release",
+      "user_stories": ["As a ..., I want ..., so that ..."],
+      "acceptance_criteria": ["[ ] concrete AC"],
+      "evidence": ["file, command, PR, or report evidence"],
+      "recommended_action": "specific next action"
+    }
+  ]
+}
+
+Set clean=true only when there are no release-blocking findings and no unaccepted residual risks. Mark ambiguous or product-judgment findings as kind "ambiguous"; do not turn them into implementation tickets.
+`)
+	return b.String()
+}
+
+func parseIssueStackFinalReview(raw string, now time.Time) (*IssueStackFinalCodexReview, []IssueStackFinalFinding, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil, errors.New("final review: empty Codex output")
+	}
+	var firstErr error
+	candidates := append([]string{raw}, extractJSONObjects(raw)...)
+	for _, candidate := range candidates {
+		var out struct {
+			Clean    bool                     `json:"clean"`
+			Summary  string                   `json:"summary"`
+			Findings []IssueStackFinalFinding `json:"findings"`
+		}
+		if err := json.Unmarshal([]byte(candidate), &out); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		findings := normalizeIssueStackFinalFindings(out.Findings)
+		return &IssueStackFinalCodexReview{Summary: strings.TrimSpace(out.Summary), Clean: out.Clean && len(findings) == 0, CompletedAt: now}, findings, nil
+	}
+	if firstErr == nil {
+		firstErr = errors.New("no JSON object found")
+	}
+	return nil, nil, fmt.Errorf("final review: parse Codex JSON: %w", firstErr)
+}
+
+func normalizeIssueStackFinalFindings(findings []IssueStackFinalFinding) []IssueStackFinalFinding {
+	out := make([]IssueStackFinalFinding, 0, len(findings))
+	seen := map[string]int{}
+	for i, finding := range findings {
+		finding.ID = strings.TrimSpace(finding.ID)
+		if finding.ID == "" {
+			finding.ID = fmt.Sprintf("final-finding-%d", i+1)
+		}
+		baseID := sanitizeIssueStackID(finding.ID)
+		if seen[baseID] > 0 {
+			finding.ID = fmt.Sprintf("%s-%d", baseID, seen[baseID]+1)
+		} else {
+			finding.ID = baseID
+		}
+		seen[baseID]++
+		finding.Kind = normalizeFinalFindingKind(finding.Kind)
+		finding.Status = firstNonEmptyIntake(finding.Status, IssueStackFinalFindingOpen)
+		finding.Title = strings.TrimSpace(finding.Title)
+		if finding.Title == "" {
+			finding.Title = "Untitled final validation finding"
+		}
+		if finding.Kind == IssueStackFinalFindingAmbiguous {
+			finding.RequiresHumanInput = true
+		}
+		out = append(out, finding)
+	}
+	return out
+}
+
+func normalizeFinalFindingKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case IssueStackFinalFindingConcrete, "actionable", "ticket":
+		return IssueStackFinalFindingConcrete
+	case IssueStackFinalFindingResidual, "residual", "risk":
+		return IssueStackFinalFindingResidual
+	case IssueStackFinalFindingAmbiguous, "human", "judgment", "product_judgment":
+		return IssueStackFinalFindingAmbiguous
+	default:
+		return IssueStackFinalFindingAmbiguous
+	}
+}
+
+func mergeFinalFindings(existing, next []IssueStackFinalFinding) []IssueStackFinalFinding {
+	byID := make(map[string]int, len(existing)+len(next))
+	out := append([]IssueStackFinalFinding(nil), existing...)
+	for i := range out {
+		byID[out[i].ID] = i
+	}
+	for _, finding := range next {
+		if idx, ok := byID[finding.ID]; ok {
+			finding.IssueRef = firstNonEmptyIntake(out[idx].IssueRef, finding.IssueRef)
+			finding.IssueURL = firstNonEmptyIntake(out[idx].IssueURL, finding.IssueURL)
+			finding.Status = firstNonEmptyIntake(out[idx].Status, finding.Status)
+			out[idx] = finding
+			continue
+		}
+		byID[finding.ID] = len(out)
+		out = append(out, finding)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (s IssueStackFinalValidationService) resolveCompletedFinalFindings(stack *IssueStack, fv *IssueStackFinalValidation, now time.Time) {
+	nodes := map[string]IssueStackNode{}
+	for _, node := range stack.Nodes {
+		nodes[node.ID] = node
+	}
+	for i := range fv.Findings {
+		finding := &fv.Findings[i]
+		if finding.Kind != IssueStackFinalFindingConcrete || finding.IssueRef == "" {
+			continue
+		}
+		node, ok := nodes[finding.IssueRef]
+		if ok && node.Status == IssueStackNodeCompleted && node.Merged && strings.TrimSpace(node.MergedBranch) == strings.TrimSpace(stack.FeatureBranch) {
+			finding.Status = IssueStackFinalFindingResolved
+			fv.UpdatedAt = now
+		}
+	}
+}
+
+func finalValidationHasBlockingHumanFindings(fv *IssueStackFinalValidation) bool {
+	for _, finding := range fv.Findings {
+		switch finding.Kind {
+		case IssueStackFinalFindingAmbiguous:
+			if finding.Status != IssueStackFinalFindingAccepted && finding.Status != IssueStackFinalFindingResolved {
+				return true
+			}
+		case IssueStackFinalFindingResidual:
+			if finding.Status != IssueStackFinalFindingAccepted && finding.Status != IssueStackFinalFindingResolved {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func requireTicketableConcreteFinalFindings(fv *IssueStackFinalValidation) {
+	if fv == nil {
+		return
+	}
+	for i := range fv.Findings {
+		finding := &fv.Findings[i]
+		if finding.Kind != IssueStackFinalFindingConcrete || finding.Status == IssueStackFinalFindingResolved || finding.IssueRef != "" {
+			continue
+		}
+		if finalFindingHasUserStory(finding.UserStories) && finalFindingHasAcceptanceCriteria(finding.AcceptanceCriteria) {
+			continue
+		}
+		finding.Kind = IssueStackFinalFindingAmbiguous
+		finding.RequiresHumanInput = true
+		finding.Status = IssueStackFinalFindingOpen
+		if strings.TrimSpace(finding.RecommendedAction) == "" {
+			finding.RecommendedAction = "clarify user stories and acceptance criteria before creating an automated follow-up issue"
+		}
+	}
+}
+
+func finalFindingHasUserStory(items []string) bool {
+	for _, item := range items {
+		item = strings.ToLower(strings.TrimSpace(item))
+		if strings.HasPrefix(item, "as ") || strings.HasPrefix(item, "as a ") || strings.HasPrefix(item, "as an ") {
+			if strings.Contains(item, " i want ") && strings.Contains(item, " so that ") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func finalFindingHasAcceptanceCriteria(items []string) bool {
+	for _, item := range items {
+		item = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(item), "[ ]"))
+		if item != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func finalValidationHasOpenConcreteFindings(fv *IssueStackFinalValidation) bool {
+	for _, finding := range fv.Findings {
+		if finding.Kind == IssueStackFinalFindingConcrete && finding.Status != IssueStackFinalFindingResolved {
+			return true
+		}
+	}
+	return false
+}
+
+func finalValidationReviewBlocksRelease(fv *IssueStackFinalValidation) bool {
+	if fv == nil || fv.Codex == nil || fv.Codex.Clean {
+		return false
+	}
+	if len(fv.Findings) == 0 {
+		return true
+	}
+	for _, finding := range fv.Findings {
+		switch finding.Status {
+		case IssueStackFinalFindingResolved:
+			continue
+		case IssueStackFinalFindingAccepted:
+			if finding.Kind == IssueStackFinalFindingResidual {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func recordFinalValidationFindings(stack *IssueStack, fv *IssueStackFinalValidation, findings []IssueStackFinalFinding, now time.Time) {
+	for _, finding := range findings {
+		stack.appendAudit(IssueStackAuditFinalFinding, "", "", finding.Status, fmt.Sprintf("%s %s: %s", finding.Kind, finding.ID, finding.Title), now)
+	}
+}
+
+func recordFinalValidationQAEvidence(fv *IssueStackFinalValidation, reports []QARuntimeReport, summary QARuntimeGateSummary) {
+	fv.Evidence = append(fv.Evidence, IssueStackFinalEvidence{Kind: "qa_runtime_gate", Summary: fmt.Sprintf("%s eligible=%v", summary.Status, summary.Eligible), Ref: strings.Join(summary.BlockingReasons, "; ")})
+	for _, report := range reports {
+		fv.Evidence = append(fv.Evidence, IssueStackFinalEvidence{Kind: "qa_runtime_report", Summary: report.Lane + ": " + report.Summary, Ref: report.ID})
+	}
+}
+
+func RenderIssueStackFinalFollowUpIssueBody(stack *IssueStack, finding IssueStackFinalFinding, fv *IssueStackFinalValidation) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Parent stack: %s\n", stack.StackID)
+	fmt.Fprintf(&b, "Repository: %s\n", stack.Repo)
+	fmt.Fprintf(&b, "Feature branch: %s\n", stack.FeatureBranch)
+	fmt.Fprintf(&b, "Base branch: %s\n", stack.BaseBranch)
+	fmt.Fprintf(&b, "Final validation iteration: %d\n\n", fv.Iteration)
+	b.WriteString("## Summary\n\n")
+	b.WriteString(firstNonEmptyIntake(finding.Detail, finding.Title))
+	b.WriteString("\n\n")
+	writeBullets(&b, "## User stories", finalFollowUpUserStories(finding))
+	writeCheckboxes(&b, "## Acceptance criteria", finalFollowUpAcceptanceCriteria(finding))
+	writeBullets(&b, "## Evidence", finding.Evidence)
+	if strings.TrimSpace(finding.RecommendedAction) != "" {
+		b.WriteString("## Recommended action\n\n")
+		b.WriteString(finding.RecommendedAction)
+		b.WriteString("\n\n")
+	}
+	return b.String()
+}
+
+func finalFollowUpUserStories(finding IssueStackFinalFinding) []string {
+	if finalFindingHasUserStory(finding.UserStories) {
+		return finding.UserStories
+	}
+	return []string{fmt.Sprintf("As a release owner, I want %s resolved, so that the integrated feature branch can be production-ready.", strings.TrimSpace(finding.Title))}
+}
+
+func finalFollowUpAcceptanceCriteria(finding IssueStackFinalFinding) []string {
+	if finalFindingHasAcceptanceCriteria(finding.AcceptanceCriteria) {
+		return finding.AcceptanceCriteria
+	}
+	action := firstNonEmptyIntake(finding.RecommendedAction, "the final validation finding is resolved")
+	return []string{
+		action,
+		"Final validation is rerun and no longer reports this finding.",
+	}
+}
+
+func RenderIssueStackFinalPRBody(stack *IssueStack) string {
+	var b strings.Builder
+	fv := stack.FinalValidation
+	fmt.Fprintf(&b, "Stack ID: %s\n", stack.StackID)
+	fmt.Fprintf(&b, "Repository: %s\n", stack.Repo)
+	fmt.Fprintf(&b, "Feature branch: %s\n", stack.FeatureBranch)
+	fmt.Fprintf(&b, "Base branch: %s\n\n", stack.BaseBranch)
+	b.WriteString("## Child issues\n\n")
+	for _, node := range stack.Nodes {
+		fmt.Fprintf(&b, "- %s: %s, PR #%d, merged=%v, branch=%s\n", node.IssueRef, node.Status, node.PRNumber, node.Merged, node.MergedBranch)
+	}
+	if fv != nil {
+		b.WriteString("\n## Validation evidence\n\n")
+		if fv.QASummary != nil {
+			fmt.Fprintf(&b, "- QA/runtime: %s eligible=%v\n", fv.QASummary.Status, fv.QASummary.Eligible)
+			for _, reason := range fv.QASummary.BlockingReasons {
+				fmt.Fprintf(&b, "  - %s\n", reason)
+			}
+		}
+		if fv.QARuntime != nil {
+			for _, qaReport := range fv.QARuntime.Reports {
+				fmt.Fprintf(&b, "- %s: %s\n", qaReport.Lane, qaReport.Summary)
+				for _, command := range qaReport.CommandsRun {
+					fmt.Fprintf(&b, "  - `%s`: %s\n", command.Command, command.Status)
+				}
+			}
+		}
+		if fv.Codex != nil {
+			fmt.Fprintf(&b, "- Codex final validation: clean=%v; %s\n", fv.Codex.Clean, fv.Codex.Summary)
+		}
+		b.WriteString("\n## Follow-up findings\n\n")
+		if len(fv.Findings) == 0 {
+			b.WriteString("- None\n")
+		}
+		for _, finding := range fv.Findings {
+			fmt.Fprintf(&b, "- %s [%s/%s]: %s", finding.ID, finding.Kind, finding.Status, finding.Title)
+			if finding.IssueRef != "" {
+				fmt.Fprintf(&b, " (%s)", finding.IssueRef)
+			}
+			b.WriteString("\n")
+		}
+		b.WriteString("\n## Accepted residual risks\n\n")
+		if len(fv.AcceptedResidualRisks) == 0 {
+			b.WriteString("- None\n")
+		}
+		for _, residual := range fv.AcceptedResidualRisks {
+			fmt.Fprintf(&b, "- %s accepted by %s: %s\n", residual.FindingID, residual.Actor, residual.Reason)
+		}
+	}
+	b.WriteString("\n## Supervisor audit summary\n\n")
+	for _, event := range finalPRAuditSummary(stack.AuditEvents) {
+		fmt.Fprintf(&b, "- %s: %s\n", event.Action, event.Body)
+	}
+	return b.String()
+}
+
+func finalPRAuditSummary(events []IssueStackAuditEvent) []IssueStackAuditEvent {
+	const limit = 12
+	if len(events) <= limit {
+		return events
+	}
+	return events[len(events)-limit:]
+}
+
+func ensureStringMap(m map[string]string) map[string]string {
+	if m != nil {
+		return m
+	}
+	return map[string]string{}
+}
+
+func firstPositiveDuration(values ...time.Duration) time.Duration {
+	for _, value := range values {
+		if value > 0 {
+			return value
+		}
+	}
+	return 0
+}
+
+func firstNonZeroTime(values ...time.Time) time.Time {
+	for _, value := range values {
+		if !value.IsZero() {
+			return value
+		}
+	}
+	return time.Time{}
+}

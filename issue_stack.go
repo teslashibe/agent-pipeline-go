@@ -43,6 +43,32 @@ const (
 	IssueStackAuditMerge               = "merge"
 	IssueStackAuditFollowUpIssue       = "follow_up_issue"
 	IssueStackAuditSkipped             = "skipped"
+	IssueStackAuditFinalValidation     = "final_validation"
+	IssueStackAuditFinalFinding        = "final_finding"
+	IssueStackAuditFinalFollowUp       = "final_follow_up"
+	IssueStackAuditFinalPR             = "final_pr"
+)
+
+const (
+	IssueStackFinalPhaseChildNodes      = "child_nodes"
+	IssueStackFinalPhaseValidation      = "final_validation"
+	IssueStackFinalPhaseFollowUp        = "follow_up"
+	IssueStackFinalPhaseFinalPR         = "final_pr"
+	IssueStackFinalPhaseProductionReady = "production_ready"
+	IssueStackFinalPhaseBlocked         = "blocked"
+)
+
+const (
+	IssueStackFinalFindingConcrete  = "concrete"
+	IssueStackFinalFindingAmbiguous = "ambiguous"
+	IssueStackFinalFindingResidual  = "residual_risk"
+)
+
+const (
+	IssueStackFinalFindingOpen     = "open"
+	IssueStackFinalFindingTicketed = "ticketed"
+	IssueStackFinalFindingAccepted = "accepted"
+	IssueStackFinalFindingResolved = "resolved"
 )
 
 // IssueStackState is the persisted issue-stack state. It aliases IssueStack so
@@ -52,22 +78,23 @@ type IssueStackState = IssueStack
 // IssueStack is the durable core model for a dependency-aware set of GitHub
 // issues that must integrate into one feature branch before main.
 type IssueStack struct {
-	StackID        string                     `json:"stack_id"`
-	Repo           string                     `json:"repo"`
-	BaseBranch     string                     `json:"base_branch"`
-	FeatureBranch  string                     `json:"feature_branch"`
-	Provider       Provider                   `json:"provider,omitempty"`
-	Status         string                     `json:"status"`
-	Version        int                        `json:"version,omitempty"`
-	Nodes          []IssueStackNode           `json:"nodes"`
-	Edges          []IssueStackEdge           `json:"edges,omitempty"`
-	AuditEvents    []IssueStackAuditEvent     `json:"audit_events,omitempty"`
-	FollowUpIssues []IssueStackFollowUpIssue  `json:"follow_up_issues,omitempty"`
-	Supervisor     IssueStackSupervisorPolicy `json:"supervisor,omitempty"`
-	CreatedAt      time.Time                  `json:"created_at"`
-	UpdatedAt      time.Time                  `json:"updated_at"`
-	CompletedAt    *time.Time                 `json:"completed_at,omitempty"`
-	BlockingReason string                     `json:"blocking_reason,omitempty"`
+	StackID         string                     `json:"stack_id"`
+	Repo            string                     `json:"repo"`
+	BaseBranch      string                     `json:"base_branch"`
+	FeatureBranch   string                     `json:"feature_branch"`
+	Provider        Provider                   `json:"provider,omitempty"`
+	Status          string                     `json:"status"`
+	Version         int                        `json:"version,omitempty"`
+	Nodes           []IssueStackNode           `json:"nodes"`
+	Edges           []IssueStackEdge           `json:"edges,omitempty"`
+	AuditEvents     []IssueStackAuditEvent     `json:"audit_events,omitempty"`
+	FollowUpIssues  []IssueStackFollowUpIssue  `json:"follow_up_issues,omitempty"`
+	Supervisor      IssueStackSupervisorPolicy `json:"supervisor,omitempty"`
+	FinalValidation *IssueStackFinalValidation `json:"final_validation,omitempty"`
+	CreatedAt       time.Time                  `json:"created_at"`
+	UpdatedAt       time.Time                  `json:"updated_at"`
+	CompletedAt     *time.Time                 `json:"completed_at,omitempty"`
+	BlockingReason  string                     `json:"blocking_reason,omitempty"`
 }
 
 type IssueStackSupervisorPolicy struct {
@@ -95,6 +122,73 @@ type IssueStackNode struct {
 	UpdatedAt      time.Time                 `json:"updated_at"`
 	StartedAt      *time.Time                `json:"started_at,omitempty"`
 	CompletedAt    *time.Time                `json:"completed_at,omitempty"`
+	FinalFollowUp  bool                      `json:"final_follow_up,omitempty"`
+	FinalFindingID string                    `json:"final_finding_id,omitempty"`
+}
+
+type IssueStackFinalValidation struct {
+	Phase                 string                       `json:"phase,omitempty"`
+	Iteration             int                          `json:"iteration,omitempty"`
+	StartedAt             time.Time                    `json:"started_at,omitempty"`
+	UpdatedAt             time.Time                    `json:"updated_at,omitempty"`
+	CompletedAt           *time.Time                   `json:"completed_at,omitempty"`
+	Branch                string                       `json:"branch,omitempty"`
+	BaseBranch            string                       `json:"base_branch,omitempty"`
+	QARuntime             *QARuntimeState              `json:"qa_runtime,omitempty"`
+	QASummary             *QARuntimeGateSummary        `json:"qa_summary,omitempty"`
+	Codex                 *IssueStackFinalCodexReview  `json:"codex,omitempty"`
+	Findings              []IssueStackFinalFinding     `json:"findings,omitempty"`
+	AcceptedResidualRisks []IssueStackAcceptedResidual `json:"accepted_residual_risks,omitempty"`
+	FinalPR               *IssueStackFinalPullRequest  `json:"final_pr,omitempty"`
+	Evidence              []IssueStackFinalEvidence    `json:"evidence,omitempty"`
+}
+
+type IssueStackFinalCodexReview struct {
+	Summary     string    `json:"summary,omitempty"`
+	Clean       bool      `json:"clean"`
+	RawOutput   string    `json:"raw_output,omitempty"`
+	CompletedAt time.Time `json:"completed_at,omitempty"`
+}
+
+type IssueStackFinalFinding struct {
+	ID                 string   `json:"id"`
+	Kind               string   `json:"kind"`
+	Severity           string   `json:"severity,omitempty"`
+	Title              string   `json:"title"`
+	Detail             string   `json:"detail,omitempty"`
+	UserStories        []string `json:"user_stories,omitempty"`
+	AcceptanceCriteria []string `json:"acceptance_criteria,omitempty"`
+	Evidence           []string `json:"evidence,omitempty"`
+	RecommendedAction  string   `json:"recommended_action,omitempty"`
+	Status             string   `json:"status,omitempty"`
+	IssueRef           string   `json:"issue_ref,omitempty"`
+	IssueURL           string   `json:"issue_url,omitempty"`
+	RequiresHumanInput bool     `json:"requires_human_input,omitempty"`
+}
+
+type IssueStackAcceptedResidual struct {
+	FindingID  string    `json:"finding_id"`
+	Reason     string    `json:"reason,omitempty"`
+	Actor      string    `json:"actor,omitempty"`
+	AcceptedAt time.Time `json:"accepted_at,omitempty"`
+}
+
+type IssueStackFinalPullRequest struct {
+	Number   int       `json:"number,omitempty"`
+	URL      string    `json:"url,omitempty"`
+	Head     string    `json:"head,omitempty"`
+	Base     string    `json:"base,omitempty"`
+	Title    string    `json:"title,omitempty"`
+	Body     string    `json:"body,omitempty"`
+	OpenedAt time.Time `json:"opened_at,omitempty"`
+	Ready    bool      `json:"ready,omitempty"`
+	Approved bool      `json:"approved,omitempty"`
+}
+
+type IssueStackFinalEvidence struct {
+	Kind    string `json:"kind,omitempty"`
+	Summary string `json:"summary"`
+	Ref     string `json:"ref,omitempty"`
 }
 
 type IssueStackEdge struct {
@@ -400,6 +494,122 @@ func SetIssueStackNodeStatus(stack *IssueStack, nodeID string, update IssueStack
 	return fmt.Errorf("issue stack: node %q not found", nodeID)
 }
 
+func IssueStackReadyForFinalValidation(stack *IssueStack) (bool, string) {
+	if stack == nil {
+		return false, "stack is required"
+	}
+	if len(stack.Nodes) == 0 {
+		return false, "stack has no nodes"
+	}
+	for _, node := range stack.Nodes {
+		if node.Status != IssueStackNodeCompleted {
+			return false, fmt.Sprintf("node %s status is %s", node.ID, firstNonEmptyIntake(node.Status, "unknown"))
+		}
+		if !node.Merged {
+			return false, fmt.Sprintf("node %s is not merged", node.ID)
+		}
+		if strings.TrimSpace(node.MergedBranch) != strings.TrimSpace(stack.FeatureBranch) {
+			return false, fmt.Sprintf("node %s merged into %q, want %q", node.ID, node.MergedBranch, stack.FeatureBranch)
+		}
+	}
+	return true, ""
+}
+
+func InsertIssueStackFinalFollowUp(stack *IssueStack, issue TicketRef, findingID string, now time.Time) (IssueStackNode, bool, error) {
+	if stack == nil {
+		return IssueStackNode{}, false, errors.New("issue stack: stack is required")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if strings.TrimSpace(issue.Repo) == "" || issue.IssueNumber <= 0 {
+		return IssueStackNode{}, false, errors.New("issue stack: follow-up issue ref is required")
+	}
+	if err := validateRepoName("issue ref repo", issue.Repo); err != nil {
+		return IssueStackNode{}, false, err
+	}
+	id := IssueStackNodeID(issue)
+	if existing := issueStackNodeByIDLocal(stack, id); existing != nil {
+		return *existing, false, nil
+	}
+	deps := make([]string, 0, len(stack.Nodes))
+	for _, node := range stack.Nodes {
+		deps = append(deps, node.ID)
+	}
+	deps = uniqueSortedStrings(deps)
+	provider := stack.Provider
+	if strings.TrimSpace(string(provider)) == "" {
+		provider = DefaultIssueStackProvider
+	}
+	pipelineID := "agent-pipe-" + sanitizeIssueStackID(stack.StackID+"-"+id)
+	node := IssueStackNode{
+		ID: id, IssueRef: id, Repo: strings.TrimSpace(issue.Repo), IssueNumber: issue.IssueNumber,
+		Status: IssueStackNodePending, Dependencies: deps, PipelineID: pipelineID,
+		PipelineConfig: &IssueStackPipelineConfig{Provider: provider, Repo: strings.TrimSpace(issue.Repo), IssueNumber: issue.IssueNumber, BaseBranch: stack.FeatureBranch, PipelineID: pipelineID},
+		CreatedAt:      now, UpdatedAt: now, FinalFollowUp: true, FinalFindingID: strings.TrimSpace(findingID),
+	}
+	stack.Nodes = append(stack.Nodes, node)
+	stack.Edges = issueStackEdges(stack.Nodes)
+	stack.Status = IssueStackStatusRunning
+	stack.CompletedAt = nil
+	stack.UpdatedAt = now
+	stack.Version++
+	if stack.FinalValidation != nil {
+		stack.FinalValidation.Phase = IssueStackFinalPhaseFollowUp
+		stack.FinalValidation.UpdatedAt = now
+	}
+	stack.appendAudit(IssueStackAuditFinalFollowUp, node.ID, "", node.Status, "inserted final validation follow-up for "+strings.TrimSpace(findingID), now)
+	return node, true, nil
+}
+
+func AcceptIssueStackResidualRisk(stack *IssueStack, findingID, actor, reason string, now time.Time) error {
+	if stack == nil {
+		return errors.New("issue stack: stack is required")
+	}
+	if stack.FinalValidation == nil {
+		return errors.New("issue stack: final validation is required")
+	}
+	findingID = strings.TrimSpace(findingID)
+	if findingID == "" {
+		return errors.New("issue stack: finding ID is required")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	for i := range stack.FinalValidation.Findings {
+		finding := &stack.FinalValidation.Findings[i]
+		if finding.ID != findingID {
+			continue
+		}
+		if finding.Kind != IssueStackFinalFindingResidual {
+			return fmt.Errorf("issue stack: finding %q is not a residual risk", findingID)
+		}
+		finding.Status = IssueStackFinalFindingAccepted
+		stack.FinalValidation.AcceptedResidualRisks = upsertAcceptedResidual(stack.FinalValidation.AcceptedResidualRisks, IssueStackAcceptedResidual{
+			FindingID:  findingID,
+			Actor:      strings.TrimSpace(actor),
+			Reason:     strings.TrimSpace(reason),
+			AcceptedAt: now,
+		})
+		stack.FinalValidation.UpdatedAt = now
+		stack.UpdatedAt = now
+		stack.Version++
+		stack.appendAudit(IssueStackAuditFinalFinding, "", "", finding.Status, "accepted residual risk "+findingID, now)
+		return nil
+	}
+	return fmt.Errorf("issue stack: final finding %q not found", findingID)
+}
+
+func upsertAcceptedResidual(items []IssueStackAcceptedResidual, next IssueStackAcceptedResidual) []IssueStackAcceptedResidual {
+	for i := range items {
+		if items[i].FindingID == next.FindingID {
+			items[i] = next
+			return items
+		}
+	}
+	return append(items, next)
+}
+
 func CancelIssueStack(stack *IssueStack, reason string, now time.Time) error {
 	if stack == nil {
 		return errors.New("issue stack: stack is required")
@@ -478,6 +688,18 @@ func upsertIssueStackFollowUp(stack *IssueStack, follow IssueStackFollowUpIssue,
 
 func isTerminalIssueStackStatus(status string) bool {
 	return status == IssueStackStatusCompleted || status == IssueStackStatusBlocked || status == IssueStackStatusFailed || status == IssueStackStatusCancelled
+}
+
+func issueStackNodeByIDLocal(stack *IssueStack, id string) *IssueStackNode {
+	if stack == nil {
+		return nil
+	}
+	for i := range stack.Nodes {
+		if stack.Nodes[i].ID == id {
+			return &stack.Nodes[i]
+		}
+	}
+	return nil
 }
 
 func parseGitHubIssueURL(ref string) (TicketRef, error) {
@@ -735,11 +957,30 @@ func updateIssueStackStatus(stack *IssueStack, now time.Time) {
 	}
 	switch {
 	case allCompleted:
-		stack.Status = IssueStackStatusCompleted
-		stack.BlockingReason = ""
-		if stack.CompletedAt == nil {
-			completed := now
-			stack.CompletedAt = &completed
+		if stack.FinalValidation != nil {
+			switch stack.FinalValidation.Phase {
+			case IssueStackFinalPhaseProductionReady:
+				stack.Status = IssueStackStatusCompleted
+				stack.BlockingReason = ""
+				if stack.CompletedAt == nil {
+					completed := now
+					stack.CompletedAt = &completed
+				}
+			case IssueStackFinalPhaseBlocked:
+				stack.Status = IssueStackStatusBlocked
+				stack.BlockingReason = firstNonEmptyIntake(stack.BlockingReason, "final validation requires human input")
+			default:
+				stack.Status = IssueStackStatusRunning
+				stack.BlockingReason = ""
+				stack.CompletedAt = nil
+			}
+		} else {
+			stack.Status = IssueStackStatusCompleted
+			stack.BlockingReason = ""
+			if stack.CompletedAt == nil {
+				completed := now
+				stack.CompletedAt = &completed
+			}
 		}
 	case hasFailed:
 		stack.Status = IssueStackStatusFailed

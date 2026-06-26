@@ -383,7 +383,7 @@ func TestIssueStackSupervisorPreparesFinalBranchBeforeMergeEvaluation(t *testing
 		prs:    map[int]*IssueStackPREvidence{10: issueStackPassingPR(10, stack.FeatureBranch)},
 		merges: map[int]*IssueStackMergeEvidence{10: {Merged: true, SHA: "merge-10", PRNumber: 10}},
 	}
-	preparer := &fakeFinalBranchPreparer{}
+	preparer := &fakeSupervisorFinalBranchPreparer{}
 	supervisor := issueStackSupervisorForTest(store, states, &fakePipelineStarter{}, gh, now)
 	supervisor.FinalBranchPreparer = preparer
 	gh.onGetPREvidence = func() {
@@ -624,11 +624,11 @@ func (f *fakeIssueStackBranchManager) EnsureFeatureBranch(_ context.Context, rep
 	return nil
 }
 
-type fakeFinalBranchPreparer struct {
+type fakeSupervisorFinalBranchPreparer struct {
 	branches []string
 }
 
-func (f *fakeFinalBranchPreparer) PrepareFinalBranch(_ context.Context, featureBranch string) error {
+func (f *fakeSupervisorFinalBranchPreparer) PrepareFinalBranch(_ context.Context, featureBranch string) error {
 	f.branches = append(f.branches, featureBranch)
 	return nil
 }

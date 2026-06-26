@@ -34,6 +34,10 @@ type IssueStackWorkerStarter interface {
 	StartWorker(ctx context.Context, pipelineID string, resume bool) error
 }
 
+type IssueStackFinalValidator interface {
+	ReconcileFinalValidation(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error
+}
+
 type IssueStackPREvidence struct {
 	Number                  int
 	URL                     string
@@ -67,6 +71,7 @@ type IssueStackSupervisor struct {
 	PipelineStore             PipelineStateReader
 	Starter                   PipelineStarter
 	WorkerStarter             IssueStackWorkerStarter
+	FinalValidator            IssueStackFinalValidator
 	WorkerAlive               func(int) bool
 	Now                       func() time.Time
 	Timeout                   time.Duration
@@ -145,11 +150,33 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		}
 	}
 	updateIssueStackStatus(stack, now)
+	if err := s.reconcileFinalValidation(ctx, stack, &report, now); err != nil {
+		s.persistBlocked(stack, "", err.Error(), now)
+	}
 	sortIssueStackState(stack)
 	if err := s.Store.WriteState(stack); err != nil {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: write state failed", err)
 	}
 	return s.result(stack, report, "active reconcile completed"), nil
+}
+
+func (s IssueStackSupervisor) reconcileFinalValidation(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+	ready, reason := IssueStackReadyForFinalValidation(stack)
+	if !ready {
+		if stack.FinalValidation != nil && stack.FinalValidation.Phase != IssueStackFinalPhaseProductionReady && stack.FinalValidation.Phase != IssueStackFinalPhaseBlocked {
+			if stack.FinalValidation.Phase != IssueStackFinalPhaseFollowUp {
+				stack.FinalValidation.Phase = IssueStackFinalPhaseChildNodes
+			}
+			stack.FinalValidation.UpdatedAt = now
+			stack.appendAudit(IssueStackAuditFinalValidation, "", "", stack.Status, "waiting for child nodes: "+reason, now)
+		}
+		return nil
+	}
+	validator := s.FinalValidator
+	if validator == nil {
+		return errors.New("issue stack supervisor: final validator is required")
+	}
+	return validator.ReconcileFinalValidation(ctx, stack, report, now)
 }
 
 func (s IssueStackSupervisor) ensureFeatureBranch(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
@@ -1021,7 +1048,15 @@ func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, ti
 	return IssueStackSupervisor{
 		Store: store, BranchManager: IssueStackGitBranchManager{GitHub: gh}, FinalBranchPreparer: finalBranchPreparer, GitHub: gh,
 		PipelineStore: pipelineStore, Starter: IssueStackDiskPipelineStarter{Store: pipelineStore, Worker: worker},
-		WorkerStarter: worker, Now: now, Timeout: timeout,
+		WorkerStarter: worker, FinalValidator: IssueStackFinalValidationService{
+			QARunner:       DefaultIssueStackFinalQARunner{RepoDir: repoDir, Timeout: timeout},
+			Reviewer:       ProviderIssueStackFinalReviewer{RepoDir: repoDir, StageTimeout: timeout},
+			GitHub:         issueStackFinalGHClient{GH: gh},
+			BranchPreparer: finalValidationBranchPreparer{RepoDir: repoDir},
+			Store:          store,
+			RepoDir:        repoDir,
+			StageTimeout:   timeout,
+		}, Now: now, Timeout: timeout,
 		RepoDir:                   repoDir,
 		WorktreeParent:            strings.TrimSpace(os.Getenv("AGENT_WORKTREE_PARENT")),
 		RulesDir:                  strings.TrimSpace(os.Getenv("AGENT_RULES_DIR")),

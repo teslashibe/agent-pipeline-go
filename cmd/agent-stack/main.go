@@ -16,6 +16,7 @@ type stackService interface {
 	Submit(context.Context, pipeline.IssueStackSubmitRequest) (pipeline.IssueStackSubmitResult, error)
 	Status(context.Context, string) (pipeline.IssueStackStatusResult, error)
 	Cancel(context.Context, string, string) (pipeline.IssueStackCancelResult, error)
+	AcceptResidualRisk(context.Context, pipeline.IssueStackAcceptResidualRequest) (pipeline.IssueStackAcceptResidualResult, error)
 	Reconcile(context.Context, string) (pipeline.IssueStackReconcileResult, error)
 }
 
@@ -54,6 +55,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newServic
 		return runStatus(ctx, args[1:], stdout, stderr, newService)
 	case "cancel":
 		return runCancel(ctx, args[1:], stdout, stderr, newService)
+	case "accept-residual":
+		return runAcceptResidual(ctx, args[1:], stdout, stderr, newService)
 	case "reconcile":
 		return runReconcile(ctx, args[1:], stdout, stderr, newService)
 	default:
@@ -117,6 +120,28 @@ func runCancel(ctx context.Context, args []string, stdout, stderr io.Writer, new
 	}
 	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
 	result, err := newService(*stateDir).Cancel(ctx, id, *reason)
+	return writeResult(stdout, stderr, result, err)
+}
+
+func runAcceptResidual(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
+	fs := flag.NewFlagSet("accept-residual", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	stateDir := fs.String("state-dir", "", "stack state directory")
+	stackID := fs.String("stack-id", "", "stack ID")
+	findingID := fs.String("finding-id", "", "final validation finding ID")
+	actor := fs.String("actor", "", "actor accepting the residual risk")
+	reason := fs.String("reason", "", "acceptance reason")
+	if err := fs.Parse(args); err != nil {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
+		return 2
+	}
+	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
+	result, err := newService(*stateDir).AcceptResidualRisk(ctx, pipeline.IssueStackAcceptResidualRequest{
+		StackID:   id,
+		FindingID: *findingID,
+		Actor:     *actor,
+		Reason:    *reason,
+	})
 	return writeResult(stdout, stderr, result, err)
 }
 
