@@ -179,7 +179,7 @@ func TestIssueStackServiceJSONShape(t *testing.T) {
 
 func TestIssueStackServiceReconcileRecordsDependencyBlockedAuditIdempotently(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
-	store := NewIssueStackDiskStoreAt(t.TempDir())
+	store := &memoryIssueStackStore{}
 	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
 	submitted, err := service.Submit(context.Background(), IssueStackSubmitRequest{
 		Repo:          "teslashibe/agent-pipeline-go",
@@ -202,7 +202,8 @@ func TestIssueStackServiceReconcileRecordsDependencyBlockedAuditIdempotently(t *
 		t.Fatalf("WriteState: %v", err)
 	}
 
-	first, err := service.Reconcile(context.Background(), submitted.StackID)
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+	first, err := supervisor.Reconcile(context.Background(), submitted.StackID)
 	if err != nil {
 		t.Fatalf("first Reconcile: %v", err)
 	}
@@ -210,7 +211,7 @@ func TestIssueStackServiceReconcileRecordsDependencyBlockedAuditIdempotently(t *
 	if firstCount != 1 {
 		t.Fatalf("dependency-blocked audit count after first reconcile = %d, want 1; events=%#v", firstCount, first.State.AuditEvents)
 	}
-	second, err := service.Reconcile(context.Background(), submitted.StackID)
+	second, err := supervisor.Reconcile(context.Background(), submitted.StackID)
 	if err != nil {
 		t.Fatalf("second Reconcile: %v", err)
 	}
