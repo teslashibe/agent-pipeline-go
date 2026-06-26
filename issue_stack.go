@@ -111,7 +111,7 @@ type IssueStackNodeUpdate struct {
 	PipelineID     string
 	PRNumber       int
 	PRURL          string
-	Merged         bool
+	Merged         *bool
 	MergedBranch   string
 	MergeState     string
 	Error          string
@@ -328,7 +328,9 @@ func SetIssueStackNodeStatus(stack *IssueStack, nodeID string, update IssueStack
 		if strings.TrimSpace(update.PRURL) != "" {
 			node.PRURL = strings.TrimSpace(update.PRURL)
 		}
-		node.Merged = update.Merged
+		if update.Merged != nil {
+			node.Merged = *update.Merged
+		}
 		if strings.TrimSpace(update.MergedBranch) != "" {
 			node.MergedBranch = strings.TrimSpace(update.MergedBranch)
 		}

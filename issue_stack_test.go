@@ -237,7 +237,7 @@ func TestIssueStackRunnableSelectionRequiresFeatureBranchMerge(t *testing.T) {
 		Status:       IssueStackNodeCompleted,
 		PRNumber:     20,
 		PRURL:        "https://github.com/teslashibe/agent-pipeline-go/pull/20",
-		Merged:       true,
+		Merged:       boolPtr(true),
 		MergedBranch: "main",
 	}, now.Add(time.Minute)); err != nil {
 		t.Fatalf("SetIssueStackNodeStatus: %v", err)
@@ -249,13 +249,45 @@ func TestIssueStackRunnableSelectionRequiresFeatureBranchMerge(t *testing.T) {
 		Status:       IssueStackNodeCompleted,
 		PRNumber:     20,
 		PRURL:        "https://github.com/teslashibe/agent-pipeline-go/pull/20",
-		Merged:       true,
+		Merged:       boolPtr(true),
 		MergedBranch: "feature/issue-stack",
 	}, now.Add(3*time.Minute)); err != nil {
 		t.Fatalf("SetIssueStackNodeStatus: %v", err)
 	}
 	if got := issueStackNodeIDs(NextRunnable(stack, now.Add(4*time.Minute))); !reflect.DeepEqual(got, []string{"teslashibe/agent-pipeline-go#89"}) {
 		t.Fatalf("runnable after feature branch merge = %#v", got)
+	}
+}
+
+func TestIssueStackNodeStatusUpdatePreservesMergeStateWhenOmitted(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack, err := NewIssueStack(issueStackInputFixture(), now)
+	if err != nil {
+		t.Fatalf("NewIssueStack: %v", err)
+	}
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status:       IssueStackNodeCompleted,
+		PRNumber:     20,
+		PRURL:        "https://github.com/teslashibe/agent-pipeline-go/pull/20",
+		Merged:       boolPtr(true),
+		MergedBranch: "feature/issue-stack",
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus merge: %v", err)
+	}
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		PipelineID: "pipe-88",
+	}, now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus metadata: %v", err)
+	}
+
+	node := issueStackNodeByID(stack, "teslashibe/agent-pipeline-go#88")
+	if node == nil || !node.Merged || node.MergedBranch != "feature/issue-stack" {
+		t.Fatalf("node merge state after metadata update = %#v", node)
+	}
+	if got := issueStackNodeIDs(NextRunnable(stack, now.Add(3*time.Minute))); !reflect.DeepEqual(got, []string{"teslashibe/agent-pipeline-go#89"}) {
+		t.Fatalf("runnable after metadata update = %#v", got)
 	}
 }
 
@@ -273,7 +305,6 @@ func TestIssueStackAuditEvents(t *testing.T) {
 	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
 		Status:   IssueStackNodeCompleted,
 		PRNumber: 20,
-		Merged:   false,
 	}, now.Add(time.Minute)); err != nil {
 		t.Fatalf("SetIssueStackNodeStatus: %v", err)
 	}
@@ -311,4 +342,17 @@ func issueStackHasAudit(stack *IssueStack, action string) bool {
 		}
 	}
 	return false
+}
+
+func issueStackNodeByID(stack *IssueStack, id string) *IssueStackNode {
+	for i := range stack.Nodes {
+		if stack.Nodes[i].ID == id {
+			return &stack.Nodes[i]
+		}
+	}
+	return nil
+}
+
+func boolPtr(value bool) *bool {
+	return &value
 }
