@@ -1,0 +1,131 @@
+package pipeline
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// IssueStackStateDir returns the directory used to persist issue-stack state.
+// It honors AGENT_ISSUE_STACK_STATE_DIR, then AGENT_STATE_DIR/stacks, then a
+// default under the user's home directory.
+func IssueStackStateDir() string {
+	if d := strings.TrimSpace(os.Getenv("AGENT_ISSUE_STACK_STATE_DIR")); d != "" {
+		return d
+	}
+	if d := strings.TrimSpace(os.Getenv("AGENT_STATE_DIR")); d != "" {
+		return filepath.Join(d, "stacks")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = os.TempDir()
+	}
+	return filepath.Join(home, ".agent-pipeline", "stacks")
+}
+
+// IssueStackDiskStore persists one issue-stack JSON file per stack.
+type IssueStackDiskStore struct {
+	dir string
+}
+
+func NewIssueStackDiskStore() *IssueStackDiskStore {
+	return &IssueStackDiskStore{dir: IssueStackStateDir()}
+}
+
+func NewIssueStackDiskStoreAt(dir string) *IssueStackDiskStore {
+	if strings.TrimSpace(dir) == "" {
+		return NewIssueStackDiskStore()
+	}
+	return &IssueStackDiskStore{dir: dir}
+}
+
+func (s *IssueStackDiskStore) Dir() string {
+	return s.dir
+}
+
+func (s *IssueStackDiskStore) EnsureDir() error {
+	return os.MkdirAll(s.dir, 0o755)
+}
+
+func (s *IssueStackDiskStore) StateFilePath(id string) string {
+	return s.statePath(id)
+}
+
+func (s *IssueStackDiskStore) WriteState(state *IssueStack) error {
+	if state == nil || strings.TrimSpace(state.StackID) == "" {
+		return fmt.Errorf("issue stack disk: state and state.StackID are required")
+	}
+	if err := s.EnsureDir(); err != nil {
+		return err
+	}
+	now := time.Now()
+	if state.CreatedAt.IsZero() {
+		state.CreatedAt = now
+	}
+	if state.UpdatedAt.IsZero() {
+		state.UpdatedAt = now
+	}
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("issue stack disk: marshal: %w", err)
+	}
+	tmp := s.statePath(state.StackID) + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return fmt.Errorf("issue stack disk: write tmp: %w", err)
+	}
+	if err := os.Rename(tmp, s.statePath(state.StackID)); err != nil {
+		return fmt.Errorf("issue stack disk: rename: %w", err)
+	}
+	return nil
+}
+
+func (s *IssueStackDiskStore) ReadState(id string) (*IssueStack, bool) {
+	data, err := os.ReadFile(s.statePath(id))
+	if err != nil {
+		return nil, false
+	}
+	var st IssueStack
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, false
+	}
+	return &st, true
+}
+
+func (s *IssueStackDiskStore) ListStates() []*IssueStack {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil
+	}
+	var out []*IssueStack
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") || strings.HasSuffix(entry.Name(), ".tmp") {
+			continue
+		}
+		id := strings.TrimSuffix(entry.Name(), ".json")
+		if st, ok := s.ReadState(id); ok {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+func (s *IssueStackDiskStore) Delete(id string) {
+	_ = os.Remove(s.statePath(id))
+	_ = os.Remove(s.statePath(id) + ".tmp")
+}
+
+func (s *IssueStackDiskStore) statePath(id string) string {
+	return filepath.Join(s.dir, sanitizeIssueStackID(id)+".json")
+}
+
+func sanitizeIssueStackID(id string) string {
+	id = strings.TrimSpace(id)
+	id = strings.NewReplacer("/", "-", ":", "-", " ", "-").Replace(id)
+	if id == "" {
+		return "stack"
+	}
+	return id
+}

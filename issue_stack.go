@@ -1,0 +1,996 @@
+package pipeline
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	IssueStackStatusPending   = "pending"
+	IssueStackStatusRunning   = "running"
+	IssueStackStatusCompleted = "completed"
+	IssueStackStatusBlocked   = "blocked"
+	IssueStackStatusFailed    = "failed"
+	IssueStackStatusCancelled = "cancelled"
+)
+
+const (
+	IssueStackNodePending   = "pending"
+	IssueStackNodeRunning   = "running"
+	IssueStackNodeCompleted = "completed"
+	IssueStackNodeBlocked   = "blocked"
+	IssueStackNodeFailed    = "failed"
+)
+
+const (
+	IssueStackAuditCreate              = "create"
+	IssueStackAuditValidate            = "validate"
+	IssueStackAuditCancel              = "cancel"
+	IssueStackAuditNodeStatusChange    = "node_status_change"
+	IssueStackAuditDependencyBlocked   = "dependency_blocked"
+	IssueStackAuditDependencySatisfied = "dependency_satisfied"
+	IssueStackAuditBranchVerified      = "branch_verified"
+	IssueStackAuditStart               = "start"
+	IssueStackAuditResume              = "resume"
+	IssueStackAuditStaleRecovery       = "stale_recovery"
+	IssueStackAuditBlock               = "block"
+	IssueStackAuditMergeGate           = "merge_gate"
+	IssueStackAuditMerge               = "merge"
+	IssueStackAuditFollowUpIssue       = "follow_up_issue"
+	IssueStackAuditSkipped             = "skipped"
+	IssueStackAuditFinalValidation     = "final_validation"
+	IssueStackAuditFinalFinding        = "final_finding"
+	IssueStackAuditFinalFollowUp       = "final_follow_up"
+	IssueStackAuditFinalPR             = "final_pr"
+)
+
+const (
+	IssueStackFinalPhaseChildNodes      = "child_nodes"
+	IssueStackFinalPhaseValidation      = "final_validation"
+	IssueStackFinalPhaseFollowUp        = "follow_up"
+	IssueStackFinalPhaseFinalPR         = "final_pr"
+	IssueStackFinalPhaseProductionReady = "production_ready"
+	IssueStackFinalPhaseBlocked         = "blocked"
+)
+
+const (
+	IssueStackFinalFindingConcrete  = "concrete"
+	IssueStackFinalFindingAmbiguous = "ambiguous"
+	IssueStackFinalFindingResidual  = "residual_risk"
+)
+
+const (
+	IssueStackFinalFindingOpen     = "open"
+	IssueStackFinalFindingTicketed = "ticketed"
+	IssueStackFinalFindingAccepted = "accepted"
+	IssueStackFinalFindingResolved = "resolved"
+)
+
+// IssueStackState is the persisted issue-stack state. It aliases IssueStack so
+// callers can use either name while the JSON shape stays stable.
+type IssueStackState = IssueStack
+
+// IssueStack is the durable core model for a dependency-aware set of GitHub
+// issues that must integrate into one feature branch before main.
+type IssueStack struct {
+	StackID         string                     `json:"stack_id"`
+	Repo            string                     `json:"repo"`
+	BaseBranch      string                     `json:"base_branch"`
+	FeatureBranch   string                     `json:"feature_branch"`
+	Provider        Provider                   `json:"provider,omitempty"`
+	Status          string                     `json:"status"`
+	Version         int                        `json:"version,omitempty"`
+	Nodes           []IssueStackNode           `json:"nodes"`
+	Edges           []IssueStackEdge           `json:"edges,omitempty"`
+	AuditEvents     []IssueStackAuditEvent     `json:"audit_events,omitempty"`
+	FollowUpIssues  []IssueStackFollowUpIssue  `json:"follow_up_issues,omitempty"`
+	Supervisor      IssueStackSupervisorPolicy `json:"supervisor,omitempty"`
+	FinalValidation *IssueStackFinalValidation `json:"final_validation,omitempty"`
+	CreatedAt       time.Time                  `json:"created_at"`
+	UpdatedAt       time.Time                  `json:"updated_at"`
+	CompletedAt     *time.Time                 `json:"completed_at,omitempty"`
+	BlockingReason  string                     `json:"blocking_reason,omitempty"`
+}
+
+type IssueStackSupervisorPolicy struct {
+	AllowSupervisorAutoApproval bool                `json:"allow_supervisor_auto_approval,omitempty"`
+	QARuntimePolicy             QARuntimeGatePolicy `json:"qa_runtime_policy,omitempty"`
+}
+
+type IssueStackNode struct {
+	ID             string                    `json:"id"`
+	IssueRef       string                    `json:"issue_ref"`
+	Repo           string                    `json:"repo"`
+	IssueNumber    int                       `json:"issue_number"`
+	Status         string                    `json:"status"`
+	Dependencies   []string                  `json:"dependencies,omitempty"`
+	PipelineID     string                    `json:"pipeline_id,omitempty"`
+	PipelineConfig *IssueStackPipelineConfig `json:"pipeline_config,omitempty"`
+	PRNumber       int                       `json:"pr_number,omitempty"`
+	PRURL          string                    `json:"pr_url,omitempty"`
+	Merged         bool                      `json:"merged"`
+	MergedBranch   string                    `json:"merged_branch,omitempty"`
+	MergeState     string                    `json:"merge_state,omitempty"`
+	Error          string                    `json:"error,omitempty"`
+	BlockingReason string                    `json:"blocking_reason,omitempty"`
+	CreatedAt      time.Time                 `json:"created_at"`
+	UpdatedAt      time.Time                 `json:"updated_at"`
+	StartedAt      *time.Time                `json:"started_at,omitempty"`
+	CompletedAt    *time.Time                `json:"completed_at,omitempty"`
+	FinalFollowUp  bool                      `json:"final_follow_up,omitempty"`
+	FinalFindingID string                    `json:"final_finding_id,omitempty"`
+}
+
+type IssueStackFinalValidation struct {
+	Phase                 string                       `json:"phase,omitempty"`
+	Iteration             int                          `json:"iteration,omitempty"`
+	StartedAt             time.Time                    `json:"started_at,omitempty"`
+	UpdatedAt             time.Time                    `json:"updated_at,omitempty"`
+	CompletedAt           *time.Time                   `json:"completed_at,omitempty"`
+	Branch                string                       `json:"branch,omitempty"`
+	BaseBranch            string                       `json:"base_branch,omitempty"`
+	QARuntime             *QARuntimeState              `json:"qa_runtime,omitempty"`
+	QASummary             *QARuntimeGateSummary        `json:"qa_summary,omitempty"`
+	Codex                 *IssueStackFinalCodexReview  `json:"codex,omitempty"`
+	Findings              []IssueStackFinalFinding     `json:"findings,omitempty"`
+	AcceptedResidualRisks []IssueStackAcceptedResidual `json:"accepted_residual_risks,omitempty"`
+	FinalPR               *IssueStackFinalPullRequest  `json:"final_pr,omitempty"`
+	Evidence              []IssueStackFinalEvidence    `json:"evidence,omitempty"`
+}
+
+type IssueStackFinalCodexReview struct {
+	Summary     string    `json:"summary,omitempty"`
+	Clean       bool      `json:"clean"`
+	RawOutput   string    `json:"raw_output,omitempty"`
+	CompletedAt time.Time `json:"completed_at,omitempty"`
+}
+
+type IssueStackFinalFinding struct {
+	ID                 string   `json:"id"`
+	Kind               string   `json:"kind"`
+	Severity           string   `json:"severity,omitempty"`
+	Title              string   `json:"title"`
+	Detail             string   `json:"detail,omitempty"`
+	UserStories        []string `json:"user_stories,omitempty"`
+	AcceptanceCriteria []string `json:"acceptance_criteria,omitempty"`
+	Evidence           []string `json:"evidence,omitempty"`
+	RecommendedAction  string   `json:"recommended_action,omitempty"`
+	Status             string   `json:"status,omitempty"`
+	IssueRef           string   `json:"issue_ref,omitempty"`
+	IssueURL           string   `json:"issue_url,omitempty"`
+	RequiresHumanInput bool     `json:"requires_human_input,omitempty"`
+}
+
+type IssueStackAcceptedResidual struct {
+	FindingID  string    `json:"finding_id"`
+	Reason     string    `json:"reason,omitempty"`
+	Actor      string    `json:"actor,omitempty"`
+	AcceptedAt time.Time `json:"accepted_at,omitempty"`
+}
+
+type IssueStackFinalPullRequest struct {
+	Number   int       `json:"number,omitempty"`
+	URL      string    `json:"url,omitempty"`
+	Head     string    `json:"head,omitempty"`
+	Base     string    `json:"base,omitempty"`
+	Title    string    `json:"title,omitempty"`
+	Body     string    `json:"body,omitempty"`
+	OpenedAt time.Time `json:"opened_at,omitempty"`
+	Ready    bool      `json:"ready,omitempty"`
+	Approved bool      `json:"approved,omitempty"`
+}
+
+type IssueStackFinalEvidence struct {
+	Kind    string `json:"kind,omitempty"`
+	Summary string `json:"summary"`
+	Ref     string `json:"ref,omitempty"`
+}
+
+type IssueStackEdge struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+type IssueStackPipelineConfig struct {
+	Provider    Provider `json:"provider"`
+	Repo        string   `json:"repo"`
+	IssueNumber int      `json:"issue_number"`
+	BaseBranch  string   `json:"base_branch"`
+	PipelineID  string   `json:"pipeline_id"`
+}
+
+type IssueStackAuditEvent struct {
+	ID             string    `json:"id"`
+	Time           time.Time `json:"time"`
+	Action         string    `json:"action"`
+	StackID        string    `json:"stack_id"`
+	NodeID         string    `json:"node_id,omitempty"`
+	DependencyID   string    `json:"dependency_id,omitempty"`
+	ResultingState string    `json:"resulting_state,omitempty"`
+	Body           string    `json:"body,omitempty"`
+}
+
+type IssueStackFollowUpIssue struct {
+	Signature   string    `json:"signature"`
+	Repo        string    `json:"repo"`
+	IssueNumber int       `json:"issue_number,omitempty"`
+	URL         string    `json:"url,omitempty"`
+	Title       string    `json:"title,omitempty"`
+	NodeID      string    `json:"node_id,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type IssueStackCreateInput struct {
+	StackID       string
+	Repo          string
+	BaseBranch    string
+	FeatureBranch string
+	Nodes         []IssueStackNodeInput
+}
+
+type IssueStackNodeInput struct {
+	IssueRef     string
+	Dependencies []string
+}
+
+type IssueStackNodeUpdate struct {
+	Status         string
+	PipelineID     string
+	PRNumber       int
+	PRURL          string
+	Merged         *bool
+	MergedBranch   string
+	MergeState     string
+	Error          string
+	BlockingReason string
+}
+
+func NewIssueStack(input IssueStackCreateInput, now time.Time) (*IssueStack, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	stack := &IssueStack{
+		StackID:       strings.TrimSpace(input.StackID),
+		Repo:          strings.TrimSpace(input.Repo),
+		BaseBranch:    strings.TrimSpace(input.BaseBranch),
+		FeatureBranch: strings.TrimSpace(input.FeatureBranch),
+		Status:        IssueStackStatusPending,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := validateIssueStackRequiredFields(stack); err != nil {
+		return nil, err
+	}
+	if len(input.Nodes) == 0 {
+		return nil, errors.New("issue stack: at least one node is required")
+	}
+	for i, nodeInput := range input.Nodes {
+		ref, err := ParseIssueRef(nodeInput.IssueRef)
+		if err != nil {
+			return nil, fmt.Errorf("issue stack: node[%d]: %w", i, err)
+		}
+		node := IssueStackNode{
+			ID:          IssueStackNodeID(ref),
+			IssueRef:    IssueStackNodeID(ref),
+			Repo:        ref.Repo,
+			IssueNumber: ref.IssueNumber,
+			Status:      IssueStackNodePending,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		for _, dep := range nodeInput.Dependencies {
+			depRef, err := ParseIssueRef(dep)
+			if err != nil {
+				return nil, fmt.Errorf("issue stack: node %q dependency: %w", node.ID, err)
+			}
+			node.Dependencies = append(node.Dependencies, IssueStackNodeID(depRef))
+		}
+		node.Dependencies = uniqueSortedStrings(node.Dependencies)
+		stack.Nodes = append(stack.Nodes, node)
+	}
+	stack.Edges = issueStackEdges(stack.Nodes)
+	stack.appendAudit(IssueStackAuditCreate, "", "", stack.Status, "issue stack created", now)
+	if err := ValidateIssueStack(stack, now); err != nil {
+		return nil, err
+	}
+	return stack, nil
+}
+
+func ParseIssueRef(ref string) (TicketRef, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return TicketRef{}, errors.New("issue ref is required")
+	}
+	if strings.HasPrefix(ref, "https://github.com/") {
+		return parseGitHubIssueURL(ref)
+	}
+	repo, issueText, ok := strings.Cut(ref, "#")
+	if !ok {
+		return TicketRef{}, fmt.Errorf("issue ref %q must use owner/repo#number or GitHub issue URL", ref)
+	}
+	repo = strings.TrimSpace(repo)
+	if err := validateRepoName("issue ref repo", repo); err != nil {
+		return TicketRef{}, err
+	}
+	issue, err := parsePositiveIssueNumber(issueText)
+	if err != nil {
+		return TicketRef{}, err
+	}
+	return TicketRef{Repo: repo, IssueNumber: issue, URL: fmt.Sprintf("https://github.com/%s/issues/%d", repo, issue)}, nil
+}
+
+func IssueStackNodeID(ref TicketRef) string {
+	return fmt.Sprintf("%s#%d", strings.TrimSpace(ref.Repo), ref.IssueNumber)
+}
+
+func ValidateIssueStack(stack *IssueStack, now time.Time) error {
+	if stack == nil {
+		return errors.New("issue stack: stack is required")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if err := validateIssueStackRequiredFields(stack); err != nil {
+		return err
+	}
+	if len(stack.Nodes) == 0 {
+		return errors.New("issue stack: at least one node is required")
+	}
+	nodes := make(map[string]IssueStackNode, len(stack.Nodes))
+	for i := range stack.Nodes {
+		node := &stack.Nodes[i]
+		if err := normalizeIssueStackNode(node); err != nil {
+			return fmt.Errorf("issue stack: node[%d]: %w", i, err)
+		}
+		if _, ok := nodes[node.ID]; ok {
+			return fmt.Errorf("issue stack: duplicate node %q", node.ID)
+		}
+		nodes[node.ID] = *node
+	}
+	for _, node := range stack.Nodes {
+		for _, dep := range node.Dependencies {
+			dep = strings.TrimSpace(dep)
+			if dep == "" {
+				return fmt.Errorf("issue stack: node %q has empty dependency", node.ID)
+			}
+			if _, ok := nodes[dep]; !ok {
+				return fmt.Errorf("issue stack: node %q depends on missing node %q", node.ID, dep)
+			}
+		}
+	}
+	for _, edge := range stack.Edges {
+		from := strings.TrimSpace(edge.From)
+		to := strings.TrimSpace(edge.To)
+		if from == "" || to == "" {
+			return errors.New("issue stack: edge endpoints are required")
+		}
+		if _, ok := nodes[from]; !ok {
+			return fmt.Errorf("issue stack: edge from missing node %q", from)
+		}
+		if _, ok := nodes[to]; !ok {
+			return fmt.Errorf("issue stack: edge to missing node %q", to)
+		}
+	}
+	if _, err := issueStackTopologicalOrder(stack.Nodes); err != nil {
+		return err
+	}
+	stack.Edges = issueStackEdges(stack.Nodes)
+	stack.UpdatedAt = now
+	stack.appendAudit(IssueStackAuditValidate, "", "", stack.Status, "issue stack validated", now)
+	return nil
+}
+
+func NextRunnable(stack *IssueStack, now time.Time) []IssueStackNode {
+	if stack == nil {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	nodes := make(map[string]IssueStackNode, len(stack.Nodes))
+	for _, node := range stack.Nodes {
+		nodes[node.ID] = node
+	}
+	var runnable []IssueStackNode
+	changed := false
+	for _, node := range stack.Nodes {
+		if node.Status != IssueStackNodePending {
+			continue
+		}
+		blocked := false
+		for _, depID := range node.Dependencies {
+			dep, ok := nodes[depID]
+			if !ok {
+				changed = stack.appendDependencyBlockedAudit(node.ID, depID, node.Status, "dependency is missing", now) || changed
+				blocked = true
+				continue
+			}
+			reason := issueStackDependencyBlockReason(dep, stack.FeatureBranch)
+			if reason != "" {
+				changed = stack.appendDependencyBlockedAudit(node.ID, depID, node.Status, reason, now) || changed
+				blocked = true
+			}
+		}
+		if !blocked {
+			stack.appendAudit(IssueStackAuditDependencySatisfied, node.ID, "", node.Status, "dependencies satisfied", now)
+			runnable = append(runnable, node)
+		}
+	}
+	sort.Slice(runnable, func(i, j int) bool {
+		return runnable[i].ID < runnable[j].ID
+	})
+	if len(runnable) > 0 {
+		changed = true
+	}
+	if changed {
+		stack.UpdatedAt = now
+	}
+	return runnable
+}
+
+func SetIssueStackNodeStatus(stack *IssueStack, nodeID string, update IssueStackNodeUpdate, now time.Time) error {
+	if stack == nil {
+		return errors.New("issue stack: stack is required")
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return errors.New("issue stack: node ID is required")
+	}
+	if ref, err := ParseIssueRef(nodeID); err == nil {
+		nodeID = IssueStackNodeID(ref)
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	for i := range stack.Nodes {
+		node := &stack.Nodes[i]
+		if node.ID != nodeID {
+			continue
+		}
+		if strings.TrimSpace(update.Status) != "" {
+			node.Status = strings.TrimSpace(update.Status)
+		}
+		if strings.TrimSpace(update.PipelineID) != "" {
+			node.PipelineID = strings.TrimSpace(update.PipelineID)
+		}
+		if update.PRNumber > 0 {
+			node.PRNumber = update.PRNumber
+		}
+		if strings.TrimSpace(update.PRURL) != "" {
+			node.PRURL = strings.TrimSpace(update.PRURL)
+		}
+		if update.Merged != nil {
+			node.Merged = *update.Merged
+		}
+		if strings.TrimSpace(update.MergedBranch) != "" {
+			node.MergedBranch = strings.TrimSpace(update.MergedBranch)
+		}
+		if strings.TrimSpace(update.MergeState) != "" {
+			node.MergeState = strings.TrimSpace(update.MergeState)
+		}
+		node.Error = strings.TrimSpace(update.Error)
+		node.BlockingReason = strings.TrimSpace(update.BlockingReason)
+		if node.Status == IssueStackNodeRunning && node.StartedAt == nil {
+			started := now
+			node.StartedAt = &started
+		}
+		if isTerminalIssueStackNodeStatus(node.Status) && node.CompletedAt == nil {
+			completed := now
+			node.CompletedAt = &completed
+		}
+		node.UpdatedAt = now
+		stack.UpdatedAt = now
+		stack.Version++
+		stack.appendAudit(IssueStackAuditNodeStatusChange, node.ID, "", node.Status, "node status changed", now)
+		updateIssueStackStatus(stack, now)
+		return nil
+	}
+	return fmt.Errorf("issue stack: node %q not found", nodeID)
+}
+
+func IssueStackReadyForFinalValidation(stack *IssueStack) (bool, string) {
+	if stack == nil {
+		return false, "stack is required"
+	}
+	if len(stack.Nodes) == 0 {
+		return false, "stack has no nodes"
+	}
+	for _, node := range stack.Nodes {
+		if node.Status != IssueStackNodeCompleted {
+			return false, fmt.Sprintf("node %s status is %s", node.ID, firstNonEmptyIntake(node.Status, "unknown"))
+		}
+		if !node.Merged {
+			return false, fmt.Sprintf("node %s is not merged", node.ID)
+		}
+		if strings.TrimSpace(node.MergedBranch) != strings.TrimSpace(stack.FeatureBranch) {
+			return false, fmt.Sprintf("node %s merged into %q, want %q", node.ID, node.MergedBranch, stack.FeatureBranch)
+		}
+	}
+	return true, ""
+}
+
+func InsertIssueStackFinalFollowUp(stack *IssueStack, issue TicketRef, findingID string, now time.Time) (IssueStackNode, bool, error) {
+	if stack == nil {
+		return IssueStackNode{}, false, errors.New("issue stack: stack is required")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if strings.TrimSpace(issue.Repo) == "" || issue.IssueNumber <= 0 {
+		return IssueStackNode{}, false, errors.New("issue stack: follow-up issue ref is required")
+	}
+	if err := validateRepoName("issue ref repo", issue.Repo); err != nil {
+		return IssueStackNode{}, false, err
+	}
+	id := IssueStackNodeID(issue)
+	if existing := issueStackNodeByIDLocal(stack, id); existing != nil {
+		return *existing, false, nil
+	}
+	deps := make([]string, 0, len(stack.Nodes))
+	for _, node := range stack.Nodes {
+		deps = append(deps, node.ID)
+	}
+	deps = uniqueSortedStrings(deps)
+	provider := stack.Provider
+	if strings.TrimSpace(string(provider)) == "" {
+		provider = DefaultIssueStackProvider
+	}
+	pipelineID := "agent-pipe-" + sanitizeIssueStackID(stack.StackID+"-"+id)
+	node := IssueStackNode{
+		ID: id, IssueRef: id, Repo: strings.TrimSpace(issue.Repo), IssueNumber: issue.IssueNumber,
+		Status: IssueStackNodePending, Dependencies: deps, PipelineID: pipelineID,
+		PipelineConfig: &IssueStackPipelineConfig{Provider: provider, Repo: strings.TrimSpace(issue.Repo), IssueNumber: issue.IssueNumber, BaseBranch: stack.FeatureBranch, PipelineID: pipelineID},
+		CreatedAt:      now, UpdatedAt: now, FinalFollowUp: true, FinalFindingID: strings.TrimSpace(findingID),
+	}
+	stack.Nodes = append(stack.Nodes, node)
+	stack.Edges = issueStackEdges(stack.Nodes)
+	stack.Status = IssueStackStatusRunning
+	stack.CompletedAt = nil
+	stack.UpdatedAt = now
+	stack.Version++
+	if stack.FinalValidation != nil {
+		stack.FinalValidation.Phase = IssueStackFinalPhaseFollowUp
+		stack.FinalValidation.UpdatedAt = now
+	}
+	stack.appendAudit(IssueStackAuditFinalFollowUp, node.ID, "", node.Status, "inserted final validation follow-up for "+strings.TrimSpace(findingID), now)
+	return node, true, nil
+}
+
+func AcceptIssueStackResidualRisk(stack *IssueStack, findingID, actor, reason string, now time.Time) error {
+	if stack == nil {
+		return errors.New("issue stack: stack is required")
+	}
+	if stack.FinalValidation == nil {
+		return errors.New("issue stack: final validation is required")
+	}
+	findingID = strings.TrimSpace(findingID)
+	if findingID == "" {
+		return errors.New("issue stack: finding ID is required")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	for i := range stack.FinalValidation.Findings {
+		finding := &stack.FinalValidation.Findings[i]
+		if finding.ID != findingID {
+			continue
+		}
+		if finding.Kind != IssueStackFinalFindingResidual {
+			return fmt.Errorf("issue stack: finding %q is not a residual risk", findingID)
+		}
+		finding.Status = IssueStackFinalFindingAccepted
+		stack.FinalValidation.AcceptedResidualRisks = upsertAcceptedResidual(stack.FinalValidation.AcceptedResidualRisks, IssueStackAcceptedResidual{
+			FindingID:  findingID,
+			Actor:      strings.TrimSpace(actor),
+			Reason:     strings.TrimSpace(reason),
+			AcceptedAt: now,
+		})
+		stack.FinalValidation.UpdatedAt = now
+		stack.UpdatedAt = now
+		stack.Version++
+		stack.appendAudit(IssueStackAuditFinalFinding, "", "", finding.Status, "accepted residual risk "+findingID, now)
+		return nil
+	}
+	return fmt.Errorf("issue stack: final finding %q not found", findingID)
+}
+
+func upsertAcceptedResidual(items []IssueStackAcceptedResidual, next IssueStackAcceptedResidual) []IssueStackAcceptedResidual {
+	for i := range items {
+		if items[i].FindingID == next.FindingID {
+			items[i] = next
+			return items
+		}
+	}
+	return append(items, next)
+}
+
+func CancelIssueStack(stack *IssueStack, reason string, now time.Time) error {
+	if stack == nil {
+		return errors.New("issue stack: stack is required")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if stack.Status == IssueStackStatusCancelled {
+		return fmt.Errorf("issue stack: stack %q is already cancelled", stack.StackID)
+	}
+	stack.Status = IssueStackStatusCancelled
+	stack.BlockingReason = strings.TrimSpace(reason)
+	stack.Version++
+	stack.UpdatedAt = now
+	if stack.CompletedAt == nil {
+		completed := now
+		stack.CompletedAt = &completed
+	}
+	stack.appendAudit(IssueStackAuditCancel, "", "", stack.Status, firstNonEmptyIntake(reason, "issue stack cancelled"), now)
+	return nil
+}
+
+func issueStackFollowUpBySignature(stack *IssueStack, signature string) *IssueStackFollowUpIssue {
+	if stack == nil {
+		return nil
+	}
+	signature = strings.TrimSpace(signature)
+	if signature == "" {
+		return nil
+	}
+	for i := range stack.FollowUpIssues {
+		if stack.FollowUpIssues[i].Signature == signature {
+			return &stack.FollowUpIssues[i]
+		}
+	}
+	return nil
+}
+
+func upsertIssueStackFollowUp(stack *IssueStack, follow IssueStackFollowUpIssue, now time.Time) {
+	if stack == nil || strings.TrimSpace(follow.Signature) == "" {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	follow.Signature = strings.TrimSpace(follow.Signature)
+	follow.Repo = strings.TrimSpace(follow.Repo)
+	follow.URL = strings.TrimSpace(follow.URL)
+	follow.Title = strings.TrimSpace(follow.Title)
+	follow.NodeID = strings.TrimSpace(follow.NodeID)
+	if follow.CreatedAt.IsZero() {
+		follow.CreatedAt = now
+	}
+	follow.UpdatedAt = now
+	for i := range stack.FollowUpIssues {
+		if stack.FollowUpIssues[i].Signature != follow.Signature {
+			continue
+		}
+		if stack.FollowUpIssues[i].CreatedAt.IsZero() {
+			stack.FollowUpIssues[i].CreatedAt = follow.CreatedAt
+		}
+		stack.FollowUpIssues[i].Repo = follow.Repo
+		stack.FollowUpIssues[i].IssueNumber = follow.IssueNumber
+		stack.FollowUpIssues[i].URL = follow.URL
+		stack.FollowUpIssues[i].Title = follow.Title
+		stack.FollowUpIssues[i].NodeID = follow.NodeID
+		stack.FollowUpIssues[i].UpdatedAt = follow.UpdatedAt
+		stack.UpdatedAt = now
+		stack.Version++
+		return
+	}
+	stack.FollowUpIssues = append(stack.FollowUpIssues, follow)
+	stack.UpdatedAt = now
+	stack.Version++
+}
+
+func isTerminalIssueStackStatus(status string) bool {
+	return status == IssueStackStatusCompleted || status == IssueStackStatusBlocked || status == IssueStackStatusFailed || status == IssueStackStatusCancelled
+}
+
+func issueStackNodeByIDLocal(stack *IssueStack, id string) *IssueStackNode {
+	if stack == nil {
+		return nil
+	}
+	for i := range stack.Nodes {
+		if stack.Nodes[i].ID == id {
+			return &stack.Nodes[i]
+		}
+	}
+	return nil
+}
+
+func parseGitHubIssueURL(ref string) (TicketRef, error) {
+	u, err := url.Parse(ref)
+	if err != nil {
+		return TicketRef{}, fmt.Errorf("issue ref %q is invalid: %w", ref, err)
+	}
+	if u.Scheme != "https" || strings.EqualFold(u.Host, "github.com") == false {
+		return TicketRef{}, fmt.Errorf("issue ref %q must be a GitHub issue URL", ref)
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) != 4 || parts[2] != "issues" {
+		return TicketRef{}, fmt.Errorf("issue ref %q must be a GitHub issue URL", ref)
+	}
+	repo := parts[0] + "/" + parts[1]
+	if err := validateRepoName("issue ref repo", repo); err != nil {
+		return TicketRef{}, err
+	}
+	issue, err := parsePositiveIssueNumber(parts[3])
+	if err != nil {
+		return TicketRef{}, err
+	}
+	return TicketRef{Repo: repo, IssueNumber: issue, URL: fmt.Sprintf("https://github.com/%s/issues/%d", repo, issue)}, nil
+}
+
+func parsePositiveIssueNumber(value string) (int, error) {
+	value = strings.TrimSpace(value)
+	n, err := strconv.Atoi(value)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("issue number %q must be positive", value)
+	}
+	return n, nil
+}
+
+func validateIssueStackRequiredFields(stack *IssueStack) error {
+	if stack == nil {
+		return errors.New("issue stack: stack is required")
+	}
+	stack.StackID = strings.TrimSpace(stack.StackID)
+	stack.Repo = strings.TrimSpace(stack.Repo)
+	stack.BaseBranch = strings.TrimSpace(stack.BaseBranch)
+	stack.FeatureBranch = strings.TrimSpace(stack.FeatureBranch)
+	if stack.StackID == "" {
+		return errors.New("issue stack: stack_id is required")
+	}
+	if err := validateRepoName("issue stack repo", stack.Repo); err != nil {
+		return fmt.Errorf("issue stack: %w", err)
+	}
+	if stack.BaseBranch == "" {
+		return errors.New("issue stack: base_branch is required")
+	}
+	if stack.FeatureBranch == "" {
+		return errors.New("issue stack: feature_branch is required")
+	}
+	if stack.FeatureBranch == stack.BaseBranch {
+		return errors.New("issue stack: feature_branch must not equal base_branch")
+	}
+	if strings.TrimSpace(stack.Status) == "" {
+		stack.Status = IssueStackStatusPending
+	}
+	return nil
+}
+
+func normalizeIssueStackNode(node *IssueStackNode) error {
+	if node == nil {
+		return errors.New("node is required")
+	}
+	var ref TicketRef
+	var err error
+	switch {
+	case strings.TrimSpace(node.IssueRef) != "":
+		ref, err = ParseIssueRef(node.IssueRef)
+	case strings.TrimSpace(node.ID) != "":
+		ref, err = ParseIssueRef(node.ID)
+	case strings.TrimSpace(node.Repo) != "" && node.IssueNumber > 0:
+		ref = TicketRef{Repo: strings.TrimSpace(node.Repo), IssueNumber: node.IssueNumber}
+		err = validateRepoName("issue ref repo", ref.Repo)
+	default:
+		err = errors.New("issue ref is required")
+	}
+	if err != nil {
+		return err
+	}
+	id := IssueStackNodeID(ref)
+	node.ID = id
+	node.IssueRef = id
+	node.Repo = ref.Repo
+	node.IssueNumber = ref.IssueNumber
+	if strings.TrimSpace(node.Status) == "" {
+		node.Status = IssueStackNodePending
+	}
+	for i, dep := range node.Dependencies {
+		depRef, err := ParseIssueRef(dep)
+		if err != nil {
+			return fmt.Errorf("dependency[%d]: %w", i, err)
+		}
+		node.Dependencies[i] = IssueStackNodeID(depRef)
+	}
+	node.Dependencies = uniqueSortedStrings(node.Dependencies)
+	return nil
+}
+
+func issueStackTopologicalOrder(nodes []IssueStackNode) ([]string, error) {
+	nodeMap := make(map[string]IssueStackNode, len(nodes))
+	dependents := make(map[string][]string, len(nodes))
+	indegree := make(map[string]int, len(nodes))
+	for _, node := range nodes {
+		id := strings.TrimSpace(node.ID)
+		nodeMap[id] = node
+		if _, ok := indegree[id]; !ok {
+			indegree[id] = 0
+		}
+	}
+	for _, node := range nodes {
+		id := strings.TrimSpace(node.ID)
+		for _, dep := range node.Dependencies {
+			dep = strings.TrimSpace(dep)
+			if _, ok := nodeMap[dep]; !ok {
+				return nil, fmt.Errorf("issue stack: node %q depends on missing node %q", id, dep)
+			}
+			dependents[dep] = append(dependents[dep], id)
+			indegree[id]++
+		}
+	}
+	ready := make([]string, 0, len(indegree))
+	for id, degree := range indegree {
+		if degree == 0 {
+			ready = append(ready, id)
+		}
+	}
+	sort.Strings(ready)
+	order := make([]string, 0, len(indegree))
+	for len(ready) > 0 {
+		id := ready[0]
+		ready = ready[1:]
+		order = append(order, id)
+		sort.Strings(dependents[id])
+		for _, next := range dependents[id] {
+			indegree[next]--
+			if indegree[next] == 0 {
+				ready = append(ready, next)
+				sort.Strings(ready)
+			}
+		}
+	}
+	if len(order) != len(nodes) {
+		return nil, errors.New("issue stack: cycle detected")
+	}
+	return order, nil
+}
+
+func issueStackEdges(nodes []IssueStackNode) []IssueStackEdge {
+	var edges []IssueStackEdge
+	for _, node := range nodes {
+		for _, dep := range node.Dependencies {
+			edges = append(edges, IssueStackEdge{From: dep, To: node.ID})
+		}
+	}
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].From == edges[j].From {
+			return edges[i].To < edges[j].To
+		}
+		return edges[i].From < edges[j].From
+	})
+	return edges
+}
+
+func issueStackDependencyBlockReason(dep IssueStackNode, featureBranch string) string {
+	if dep.Status != IssueStackNodeCompleted {
+		return fmt.Sprintf("dependency %s status is %s", dep.ID, firstNonEmptyIntake(dep.Status, "unknown"))
+	}
+	if !dep.Merged {
+		return fmt.Sprintf("dependency %s is not merged", dep.ID)
+	}
+	if strings.TrimSpace(dep.MergedBranch) != strings.TrimSpace(featureBranch) {
+		return fmt.Sprintf("dependency %s merged into %q, want %q", dep.ID, dep.MergedBranch, featureBranch)
+	}
+	return ""
+}
+
+func (s *IssueStack) appendAudit(action, nodeID, dependencyID, resultingState, body string, now time.Time) {
+	if s == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	s.AuditEvents = append(s.AuditEvents, IssueStackAuditEvent{
+		ID:             fmt.Sprintf("stack_audit_%d_%d", now.UnixNano(), len(s.AuditEvents)+1),
+		Time:           now,
+		Action:         action,
+		StackID:        s.StackID,
+		NodeID:         strings.TrimSpace(nodeID),
+		DependencyID:   strings.TrimSpace(dependencyID),
+		ResultingState: strings.TrimSpace(resultingState),
+		Body:           strings.TrimSpace(body),
+	})
+}
+
+func (s *IssueStack) appendDependencyBlockedAudit(nodeID, dependencyID, resultingState, body string, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	dependencyID = strings.TrimSpace(dependencyID)
+	resultingState = strings.TrimSpace(resultingState)
+	body = strings.TrimSpace(body)
+	for _, event := range s.AuditEvents {
+		if event.Action == IssueStackAuditDependencyBlocked &&
+			event.NodeID == nodeID &&
+			event.DependencyID == dependencyID &&
+			event.ResultingState == resultingState &&
+			event.Body == body {
+			return false
+		}
+	}
+	s.appendAudit(IssueStackAuditDependencyBlocked, nodeID, dependencyID, resultingState, body, now)
+	return true
+}
+
+func isTerminalIssueStackNodeStatus(status string) bool {
+	return status == IssueStackNodeCompleted || status == IssueStackNodeBlocked || status == IssueStackNodeFailed
+}
+
+func updateIssueStackStatus(stack *IssueStack, now time.Time) {
+	if stack.Status == IssueStackStatusCancelled {
+		return
+	}
+	allCompleted := len(stack.Nodes) > 0
+	hasRunning := false
+	hasFailed := false
+	hasBlocked := false
+	var reason string
+	for _, node := range stack.Nodes {
+		switch node.Status {
+		case IssueStackNodeCompleted:
+		case IssueStackNodeRunning:
+			allCompleted = false
+			hasRunning = true
+		case IssueStackNodeFailed:
+			allCompleted = false
+			hasFailed = true
+			if reason == "" {
+				reason = firstNonEmptyIntake(node.Error, node.BlockingReason, "node failed")
+			}
+		case IssueStackNodeBlocked:
+			allCompleted = false
+			hasBlocked = true
+			if reason == "" {
+				reason = firstNonEmptyIntake(node.BlockingReason, node.Error, "node blocked")
+			}
+		default:
+			allCompleted = false
+		}
+	}
+	switch {
+	case allCompleted:
+		if stack.FinalValidation != nil {
+			switch stack.FinalValidation.Phase {
+			case IssueStackFinalPhaseProductionReady:
+				stack.Status = IssueStackStatusCompleted
+				stack.BlockingReason = ""
+				if stack.CompletedAt == nil {
+					completed := now
+					stack.CompletedAt = &completed
+				}
+			case IssueStackFinalPhaseBlocked:
+				stack.Status = IssueStackStatusBlocked
+				stack.BlockingReason = firstNonEmptyIntake(stack.BlockingReason, "final validation requires human input")
+			default:
+				stack.Status = IssueStackStatusRunning
+				stack.BlockingReason = ""
+				stack.CompletedAt = nil
+			}
+		} else {
+			stack.Status = IssueStackStatusCompleted
+			stack.BlockingReason = ""
+			if stack.CompletedAt == nil {
+				completed := now
+				stack.CompletedAt = &completed
+			}
+		}
+	case hasFailed:
+		stack.Status = IssueStackStatusFailed
+		stack.BlockingReason = reason
+	case hasBlocked:
+		stack.Status = IssueStackStatusBlocked
+		stack.BlockingReason = reason
+	case hasRunning:
+		stack.Status = IssueStackStatusRunning
+	default:
+		stack.Status = IssueStackStatusPending
+	}
+}

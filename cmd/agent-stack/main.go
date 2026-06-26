@@ -1,0 +1,210 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	pipeline "github.com/teslashibe/agent-pipeline-go"
+)
+
+type stackService interface {
+	Submit(context.Context, pipeline.IssueStackSubmitRequest) (pipeline.IssueStackSubmitResult, error)
+	Status(context.Context, string) (pipeline.IssueStackStatusResult, error)
+	Cancel(context.Context, string, string) (pipeline.IssueStackCancelResult, error)
+	AcceptResidualRisk(context.Context, pipeline.IssueStackAcceptResidualRequest) (pipeline.IssueStackAcceptResidualResult, error)
+	Reconcile(context.Context, string) (pipeline.IssueStackReconcileResult, error)
+}
+
+type serviceFactory func(stateDir string) stackService
+
+type stringList []string
+
+type cliError struct {
+	OK    bool                         `json:"ok"`
+	Code  pipeline.IssueStackErrorCode `json:"code"`
+	Error string                       `json:"error"`
+}
+
+func (l *stringList) String() string {
+	return strings.Join(*l, ",")
+}
+
+func (l *stringList) Set(value string) error {
+	*l = append(*l, value)
+	return nil
+}
+
+func main() {
+	os.Exit(run(context.Background(), os.Args[1:], os.Stdout, os.Stderr, defaultServiceFactory))
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
+	if len(args) == 0 {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, "command is required")
+		return 2
+	}
+	switch args[0] {
+	case "submit":
+		return runSubmit(ctx, args[1:], stdout, stderr, newService)
+	case "status":
+		return runStatus(ctx, args[1:], stdout, stderr, newService)
+	case "cancel":
+		return runCancel(ctx, args[1:], stdout, stderr, newService)
+	case "accept-residual":
+		return runAcceptResidual(ctx, args[1:], stdout, stderr, newService)
+	case "reconcile":
+		return runReconcile(ctx, args[1:], stdout, stderr, newService)
+	default:
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, fmt.Sprintf("unknown command %q", args[0]))
+		return 2
+	}
+}
+
+func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
+	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var issues stringList
+	var depends stringList
+	repo := fs.String("repo", "", "GitHub repo as owner/name")
+	baseBranch := fs.String("base-branch", "", "base branch")
+	featureBranch := fs.String("feature-branch", "", "feature branch")
+	provider := fs.String("provider", string(pipeline.DefaultIssueStackProvider), "provider")
+	stateDir := fs.String("state-dir", "", "stack state directory")
+	stackID := fs.String("stack-id", "", "stack ID")
+	fs.Var(&issues, "issue", "issue ref; repeatable")
+	fs.Var(&depends, "depends", "dependency edge dependent:dependency; repeatable")
+	if err := fs.Parse(args); err != nil {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
+		return 2
+	}
+	result, err := newService(*stateDir).Submit(ctx, pipeline.IssueStackSubmitRequest{
+		StackID:       *stackID,
+		Repo:          *repo,
+		BaseBranch:    *baseBranch,
+		FeatureBranch: *featureBranch,
+		Issues:        []string(issues),
+		Depends:       []string(depends),
+		Provider:      pipeline.Provider(*provider),
+	})
+	return writeResult(stdout, stderr, result, err)
+}
+
+func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	stateDir := fs.String("state-dir", "", "stack state directory")
+	stackID := fs.String("stack-id", "", "stack ID")
+	if err := fs.Parse(args); err != nil {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
+		return 2
+	}
+	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
+	result, err := newService(*stateDir).Status(ctx, id)
+	return writeResult(stdout, stderr, result, err)
+}
+
+func runCancel(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
+	fs := flag.NewFlagSet("cancel", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	stateDir := fs.String("state-dir", "", "stack state directory")
+	stackID := fs.String("stack-id", "", "stack ID")
+	reason := fs.String("reason", "cancelled from CLI", "cancel reason")
+	if err := fs.Parse(args); err != nil {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
+		return 2
+	}
+	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
+	result, err := newService(*stateDir).Cancel(ctx, id, *reason)
+	return writeResult(stdout, stderr, result, err)
+}
+
+func runAcceptResidual(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
+	fs := flag.NewFlagSet("accept-residual", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	stateDir := fs.String("state-dir", "", "stack state directory")
+	stackID := fs.String("stack-id", "", "stack ID")
+	findingID := fs.String("finding-id", "", "final validation finding ID")
+	actor := fs.String("actor", "", "actor accepting the residual risk")
+	reason := fs.String("reason", "", "acceptance reason")
+	if err := fs.Parse(args); err != nil {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
+		return 2
+	}
+	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
+	result, err := newService(*stateDir).AcceptResidualRisk(ctx, pipeline.IssueStackAcceptResidualRequest{
+		StackID:   id,
+		FindingID: *findingID,
+		Actor:     *actor,
+		Reason:    *reason,
+	})
+	return writeResult(stdout, stderr, result, err)
+}
+
+func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
+	fs := flag.NewFlagSet("reconcile", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	stateDir := fs.String("state-dir", "", "stack state directory")
+	stackID := fs.String("stack-id", "", "stack ID")
+	if err := fs.Parse(args); err != nil {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
+		return 2
+	}
+	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
+	result, err := newService(*stateDir).Reconcile(ctx, id)
+	return writeResult(stdout, stderr, result, err)
+}
+
+func defaultServiceFactory(stateDir string) stackService {
+	return pipeline.IssueStackService{Store: pipeline.NewIssueStackDiskStoreAt(stateDir)}
+}
+
+func writeResult(stdout, stderr io.Writer, result any, err error) int {
+	if err != nil {
+		code := pipeline.IssueStackErrorCodeFor(err)
+		if code == "" {
+			code = pipeline.IssueStackErrorInternal
+		}
+		writeError(stderr, code, err.Error())
+		if code == pipeline.IssueStackErrorValidationFailed {
+			return 2
+		}
+		return 1
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(result); err != nil {
+		writeError(stderr, pipeline.IssueStackErrorInternal, err.Error())
+		return 1
+	}
+	return 0
+}
+
+func writeError(w io.Writer, code pipeline.IssueStackErrorCode, message string) {
+	if code == "" {
+		code = pipeline.IssueStackErrorInternal
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(cliError{OK: false, Code: code, Error: message})
+}
+
+func firstArg(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return args[0]
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
