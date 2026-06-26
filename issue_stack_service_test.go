@@ -56,6 +56,32 @@ func TestIssueStackServiceSubmitStatusCancel(t *testing.T) {
 	}
 }
 
+func TestIssueStackServiceSubmitParsesURLDependencyEdges(t *testing.T) {
+	service := IssueStackService{Store: NewIssueStackDiskStoreAt(t.TempDir())}
+	submitted, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		Repo:          "teslashibe/agent-pipeline-go",
+		BaseBranch:    "main",
+		FeatureBranch: "feature/url-deps",
+		Issues: []string{
+			"https://github.com/teslashibe/agent-pipeline-go/issues/88",
+			"https://github.com/teslashibe/agent-pipeline-go/issues/89",
+		},
+		Depends: []string{
+			"https://github.com/teslashibe/agent-pipeline-go/issues/89:https://github.com/teslashibe/agent-pipeline-go/issues/88",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if len(submitted.State.Nodes) != 2 {
+		t.Fatalf("nodes = %#v", submitted.State.Nodes)
+	}
+	node := submitted.State.Nodes[1]
+	if node.ID != "teslashibe/agent-pipeline-go#89" || len(node.Dependencies) != 1 || node.Dependencies[0] != "teslashibe/agent-pipeline-go#88" {
+		t.Fatalf("url dependency node = %#v", node)
+	}
+}
+
 func TestIssueStackServiceErrors(t *testing.T) {
 	service := IssueStackService{Store: NewIssueStackDiskStoreAt(t.TempDir())}
 

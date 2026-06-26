@@ -250,19 +250,32 @@ func issueStackNodesFromRequest(issues, edges []string) ([]IssueStackNodeInput, 
 }
 
 func parseIssueStackDependency(edge string) (dependent string, dependency string, err error) {
-	parts := strings.Split(strings.TrimSpace(edge), ":")
-	if len(parts) != 2 {
+	edge = strings.TrimSpace(edge)
+	type parsedEdge struct {
+		dependent  string
+		dependency string
+	}
+	var matches []parsedEdge
+	for i, r := range edge {
+		if r != ':' {
+			continue
+		}
+		dependentRef, dependentErr := ParseIssueRef(edge[:i])
+		dependencyRef, dependencyErr := ParseIssueRef(edge[i+1:])
+		if dependentErr == nil && dependencyErr == nil {
+			matches = append(matches, parsedEdge{
+				dependent:  IssueStackNodeID(dependentRef),
+				dependency: IssueStackNodeID(dependencyRef),
+			})
+		}
+	}
+	if len(matches) == 0 {
 		return "", "", issueStackValidationError("dependency %q must use dependent:dependency", edge)
 	}
-	dependentRef, parseErr := ParseIssueRef(parts[0])
-	if parseErr != nil {
-		return "", "", NewIssueStackError(IssueStackErrorValidationFailed, parseErr.Error(), parseErr)
+	if len(matches) > 1 {
+		return "", "", issueStackValidationError("dependency %q is ambiguous", edge)
 	}
-	dependencyRef, parseErr := ParseIssueRef(parts[1])
-	if parseErr != nil {
-		return "", "", NewIssueStackError(IssueStackErrorValidationFailed, parseErr.Error(), parseErr)
-	}
-	return IssueStackNodeID(dependentRef), IssueStackNodeID(dependencyRef), nil
+	return matches[0].dependent, matches[0].dependency, nil
 }
 
 func deterministicIssueStackID(repo, featureBranch string) string {
