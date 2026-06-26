@@ -58,6 +58,27 @@ func TestIssueStackSupervisorRunsFinalValidationOnlyAfterAllChildrenComplete(t *
 	}
 }
 
+func TestIssueStackSupervisorPreservesFollowUpPhaseWhileFollowUpRuns(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	stack.FinalValidation = &IssueStackFinalValidation{Phase: IssueStackFinalPhaseFollowUp, StartedAt: now, UpdatedAt: now}
+	ref := TicketRef{Repo: stack.Repo, IssueNumber: 120}
+	if _, _, err := InsertIssueStackFinalFollowUp(stack, ref, "risk-1", now); err != nil {
+		t.Fatalf("InsertIssueStackFinalFollowUp: %v", err)
+	}
+	store := newMemoryIssueStackStore(stack)
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+	supervisor.FinalValidator = &fakeIssueStackFinalValidator{}
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if result.State.FinalValidation == nil || result.State.FinalValidation.Phase != IssueStackFinalPhaseFollowUp {
+		t.Fatalf("final validation phase = %#v, want follow_up", result.State.FinalValidation)
+	}
+}
+
 func TestIssueStackSupervisorBlocksWhenFinalValidatorMissing(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := finalValidationReadyStack(t, now)
@@ -71,6 +92,29 @@ func TestIssueStackSupervisorBlocksWhenFinalValidatorMissing(t *testing.T) {
 	}
 	if result.Status != IssueStackStatusBlocked || !strings.Contains(result.State.BlockingReason, "final validator is required") {
 		t.Fatalf("status=%s reason=%q", result.Status, result.State.BlockingReason)
+	}
+}
+
+func TestFinalValidationNonCleanWithoutFindingsBlocksFinalPR(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	gh := &fakeFinalValidationGitHub{}
+	service := IssueStackFinalValidationService{
+		QARunner: &fakeFinalQARunner{},
+		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{
+			Clean: false, Summary: "not ready but no structured findings", CompletedAt: now,
+		}}}},
+		GitHub: gh,
+	}
+
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
+		t.Fatalf("ReconcileFinalValidation: %v", err)
+	}
+	if stack.Status != IssueStackStatusBlocked || stack.FinalValidation.Phase != IssueStackFinalPhaseBlocked {
+		t.Fatalf("status=%s final=%#v", stack.Status, stack.FinalValidation)
+	}
+	if len(gh.openedPRs) != 0 {
+		t.Fatalf("opened PRs = %#v, want none", gh.openedPRs)
 	}
 }
 
@@ -98,6 +142,33 @@ func TestFinalValidationCleanOpensFinalPRWithEvidence(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("final PR body missing %q:\n%s", want, body)
 		}
+	}
+}
+
+func TestFinalValidationConcreteFindingWithoutIssueShapeRequiresHumanInput(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	gh := &fakeFinalValidationGitHub{}
+	service := IssueStackFinalValidationService{
+		QARunner: &fakeFinalQARunner{},
+		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Summary: "needs clarification", CompletedAt: now}, findings: []IssueStackFinalFinding{{
+			ID: "missing-story", Kind: IssueStackFinalFindingConcrete, Title: "Finding lacks ticket shape",
+			Detail: "Codex did not provide user stories or acceptance criteria.",
+		}}}}},
+		GitHub: gh,
+	}
+
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
+		t.Fatalf("ReconcileFinalValidation: %v", err)
+	}
+	if stack.Status != IssueStackStatusBlocked || stack.FinalValidation.Phase != IssueStackFinalPhaseBlocked {
+		t.Fatalf("status=%s final=%#v", stack.Status, stack.FinalValidation)
+	}
+	if len(stack.FinalValidation.Findings) != 1 || stack.FinalValidation.Findings[0].Kind != IssueStackFinalFindingAmbiguous || !stack.FinalValidation.Findings[0].RequiresHumanInput {
+		t.Fatalf("finding = %#v", stack.FinalValidation.Findings)
+	}
+	if len(gh.createdIssues) != 0 || len(gh.openedPRs) != 0 {
+		t.Fatalf("created issues=%#v opened PRs=%#v, want none", gh.createdIssues, gh.openedPRs)
 	}
 }
 

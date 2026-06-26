@@ -111,6 +111,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	fv.UpdatedAt = now
 	recordFinalValidationFindings(stack, fv, findings, now)
 	s.resolveCompletedFinalFindings(stack, fv, now)
+	requireTicketableConcreteFinalFindings(fv)
 
 	if finalValidationHasBlockingHumanFindings(fv) {
 		fv.Phase = IssueStackFinalPhaseBlocked
@@ -141,6 +142,17 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	if finalValidationHasOpenConcreteFindings(fv) {
 		fv.Phase = IssueStackFinalPhaseFollowUp
 		stack.Status = IssueStackStatusRunning
+		return nil
+	}
+	if finalValidationReviewBlocksRelease(fv) {
+		fv.Phase = IssueStackFinalPhaseBlocked
+		stack.Status = IssueStackStatusBlocked
+		stack.BlockingReason = "Codex final validation was not clean and did not provide accepted residual risks or resolved follow-up findings"
+		report.Decisions = append(report.Decisions, SupervisorDecision{
+			Type: SupervisorDecisionHumanInput, Action: SupervisorRecoveryRequestHumanInput,
+			Repo: stack.Repo, Severity: "info", Reason: stack.BlockingReason, CreatedAt: now,
+		})
+		stack.appendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, stack.BlockingReason, now)
 		return nil
 	}
 
@@ -621,11 +633,75 @@ func finalValidationHasBlockingHumanFindings(fv *IssueStackFinalValidation) bool
 	return false
 }
 
+func requireTicketableConcreteFinalFindings(fv *IssueStackFinalValidation) {
+	if fv == nil {
+		return
+	}
+	for i := range fv.Findings {
+		finding := &fv.Findings[i]
+		if finding.Kind != IssueStackFinalFindingConcrete || finding.Status == IssueStackFinalFindingResolved || finding.IssueRef != "" {
+			continue
+		}
+		if finalFindingHasUserStory(finding.UserStories) && finalFindingHasAcceptanceCriteria(finding.AcceptanceCriteria) {
+			continue
+		}
+		finding.Kind = IssueStackFinalFindingAmbiguous
+		finding.RequiresHumanInput = true
+		finding.Status = IssueStackFinalFindingOpen
+		if strings.TrimSpace(finding.RecommendedAction) == "" {
+			finding.RecommendedAction = "clarify user stories and acceptance criteria before creating an automated follow-up issue"
+		}
+	}
+}
+
+func finalFindingHasUserStory(items []string) bool {
+	for _, item := range items {
+		item = strings.ToLower(strings.TrimSpace(item))
+		if strings.HasPrefix(item, "as ") || strings.HasPrefix(item, "as a ") || strings.HasPrefix(item, "as an ") {
+			if strings.Contains(item, " i want ") && strings.Contains(item, " so that ") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func finalFindingHasAcceptanceCriteria(items []string) bool {
+	for _, item := range items {
+		item = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(item), "[ ]"))
+		if item != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func finalValidationHasOpenConcreteFindings(fv *IssueStackFinalValidation) bool {
 	for _, finding := range fv.Findings {
 		if finding.Kind == IssueStackFinalFindingConcrete && finding.Status != IssueStackFinalFindingResolved {
 			return true
 		}
+	}
+	return false
+}
+
+func finalValidationReviewBlocksRelease(fv *IssueStackFinalValidation) bool {
+	if fv == nil || fv.Codex == nil || fv.Codex.Clean {
+		return false
+	}
+	if len(fv.Findings) == 0 {
+		return true
+	}
+	for _, finding := range fv.Findings {
+		switch finding.Status {
+		case IssueStackFinalFindingResolved:
+			continue
+		case IssueStackFinalFindingAccepted:
+			if finding.Kind == IssueStackFinalFindingResidual {
+				continue
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -653,8 +729,8 @@ func RenderIssueStackFinalFollowUpIssueBody(stack *IssueStack, finding IssueStac
 	b.WriteString("## Summary\n\n")
 	b.WriteString(firstNonEmptyIntake(finding.Detail, finding.Title))
 	b.WriteString("\n\n")
-	writeBullets(&b, "## User stories", finding.UserStories)
-	writeCheckboxes(&b, "## Acceptance criteria", finding.AcceptanceCriteria)
+	writeBullets(&b, "## User stories", finalFollowUpUserStories(finding))
+	writeCheckboxes(&b, "## Acceptance criteria", finalFollowUpAcceptanceCriteria(finding))
 	writeBullets(&b, "## Evidence", finding.Evidence)
 	if strings.TrimSpace(finding.RecommendedAction) != "" {
 		b.WriteString("## Recommended action\n\n")
@@ -662,6 +738,24 @@ func RenderIssueStackFinalFollowUpIssueBody(stack *IssueStack, finding IssueStac
 		b.WriteString("\n\n")
 	}
 	return b.String()
+}
+
+func finalFollowUpUserStories(finding IssueStackFinalFinding) []string {
+	if finalFindingHasUserStory(finding.UserStories) {
+		return finding.UserStories
+	}
+	return []string{fmt.Sprintf("As a release owner, I want %s resolved, so that the integrated feature branch can be production-ready.", strings.TrimSpace(finding.Title))}
+}
+
+func finalFollowUpAcceptanceCriteria(finding IssueStackFinalFinding) []string {
+	if finalFindingHasAcceptanceCriteria(finding.AcceptanceCriteria) {
+		return finding.AcceptanceCriteria
+	}
+	action := firstNonEmptyIntake(finding.RecommendedAction, "the final validation finding is resolved")
+	return []string{
+		action,
+		"Final validation is rerun and no longer reports this finding.",
+	}
 }
 
 func RenderIssueStackFinalPRBody(stack *IssueStack) string {

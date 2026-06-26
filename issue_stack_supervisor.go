@@ -138,7 +138,9 @@ func (s IssueStackSupervisor) reconcileFinalValidation(ctx context.Context, stac
 	ready, reason := IssueStackReadyForFinalValidation(stack)
 	if !ready {
 		if stack.FinalValidation != nil && stack.FinalValidation.Phase != IssueStackFinalPhaseProductionReady && stack.FinalValidation.Phase != IssueStackFinalPhaseBlocked {
-			stack.FinalValidation.Phase = IssueStackFinalPhaseChildNodes
+			if stack.FinalValidation.Phase != IssueStackFinalPhaseFollowUp {
+				stack.FinalValidation.Phase = IssueStackFinalPhaseChildNodes
+			}
 			stack.FinalValidation.UpdatedAt = now
 			stack.appendAudit(IssueStackAuditFinalValidation, "", "", stack.Status, "waiting for child nodes: "+reason, now)
 		}
