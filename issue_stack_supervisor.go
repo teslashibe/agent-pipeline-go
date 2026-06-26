@@ -619,6 +619,25 @@ func (s IssueStackSupervisor) createFollowUpIssues(ctx context.Context, stack *I
 			continue
 		}
 		repo := firstNonEmptyIntake(plan.Repo, stack.Repo)
+		if s.GitHub != nil {
+			issue, err := s.GitHub.FindIssueByBodySignature(ctx, repo, signature)
+			if err != nil {
+				return NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: reconcile follow-up issue failed", err)
+			}
+			if issue != nil && (issue.Number > 0 || strings.TrimSpace(firstNonEmptyIntake(issue.HTMLURL, issue.URL)) != "") {
+				record := followUpRecordFromIssue(signature, repo, plan.Title, issue, now)
+				upsertIssueStackFollowUp(stack, record, now)
+				stack.appendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "recovered follow-up issue for "+signature, now)
+				report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHardeningTicket, SupervisorRecoveryNoAction, repo, record.IssueNumber, "", 0, "recovered follow-up issue for "+signature, now))
+				if err := s.persistSideEffect(stack); err != nil {
+					return err
+				}
+				if err := s.ensureFollowUpNode(stack, &record, signature, now); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		upsertIssueStackFollowUp(stack, IssueStackFollowUpIssue{
 			Signature: signature,
 			Repo:      repo,
