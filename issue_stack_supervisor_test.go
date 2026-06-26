@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -370,6 +371,164 @@ func TestIssueStackSupervisorRequiresPipelineReviewVerdictForMerge(t *testing.T)
 	}
 }
 
+func TestIssueStackSupervisorPreparesFinalBranchBeforeMergeEvaluation(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(stack)
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": completedPipelineState("pipe-88", 88, 10, now),
+	}}
+	gh := &fakeIssueStackGitHub{
+		prs:    map[int]*IssueStackPREvidence{10: issueStackPassingPR(10, stack.FeatureBranch)},
+		merges: map[int]*IssueStackMergeEvidence{10: {Merged: true, SHA: "merge-10", PRNumber: 10}},
+	}
+	preparer := &fakeFinalBranchPreparer{}
+	supervisor := issueStackSupervisorForTest(store, states, &fakePipelineStarter{}, gh, now)
+	supervisor.FinalBranchPreparer = preparer
+	gh.onGetPREvidence = func() {
+		if len(store.writes) == 0 || !issueStackAuditBodyContains(store.writes[0], IssueStackAuditBranchVerified, "final validation branch prepared") {
+			t.Fatalf("final branch preparation was not persisted before merge evaluation: writes=%d", len(store.writes))
+		}
+	}
+
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !reflect.DeepEqual(preparer.branches, []string{stack.FeatureBranch}) {
+		t.Fatalf("prepared branches = %#v", preparer.branches)
+	}
+	if len(gh.mergeCalls) != 1 {
+		t.Fatalf("merge calls = %#v, want merge after final branch prep", gh.mergeCalls)
+	}
+}
+
+func TestIssueStackSupervisorCreateFollowUpIssuesPersistsAfterIssueCreation(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	gh := &fakeIssueStackGitHub{}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+	plan := HardeningTicketPlan{
+		Repo: "teslashibe/agent-pipeline-go", Title: "Follow up", Body: "body",
+		Signature: "sig-1", Labels: []string{"agent:follow-up"}, Needed: true,
+	}
+	report := &SupervisorReport{}
+
+	if err := supervisor.createFollowUpIssues(context.Background(), stack, []HardeningTicketPlan{plan}, report, now); err != nil {
+		t.Fatalf("createFollowUpIssues: %v", err)
+	}
+	if len(gh.createCalls) != 1 {
+		t.Fatalf("create calls = %#v", gh.createCalls)
+	}
+	if len(store.writes) < 2 {
+		t.Fatalf("store writes = %d, want pending reservation, issue mapping, and node insertion writes", len(store.writes))
+	}
+	first := store.writes[0]
+	if len(first.FollowUpIssues) != 1 || first.FollowUpIssues[0].Signature != "sig-1" || first.FollowUpIssues[0].IssueNumber != 0 {
+		t.Fatalf("first persisted pending follow-up = %#v", first.FollowUpIssues)
+	}
+	mapped := store.writes[1]
+	if len(mapped.FollowUpIssues) != 1 || mapped.FollowUpIssues[0].IssueNumber != 200 {
+		t.Fatalf("second persisted follow-up = %#v", mapped.FollowUpIssues)
+	}
+	if node := issueStackNodeByID(mapped, "teslashibe/agent-pipeline-go#200"); node != nil {
+		t.Fatalf("issue mapping snapshot already has node: %#v", node)
+	}
+	last := store.writes[len(store.writes)-1]
+	if node := issueStackNodeByID(last, "teslashibe/agent-pipeline-go#200"); node == nil {
+		t.Fatalf("last persisted snapshot missing follow-up node: %#v", last.Nodes)
+	}
+}
+
+func TestIssueStackSupervisorCreateFollowUpIssuesCompletesPersistedMappingWithoutDuplicate(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	stack.FollowUpIssues = []IssueStackFollowUpIssue{{
+		Signature: "sig-1", Repo: "teslashibe/agent-pipeline-go", IssueNumber: 200,
+		URL: "https://github.com/teslashibe/agent-pipeline-go/issues/200", CreatedAt: now, UpdatedAt: now,
+	}}
+	store := newMemoryIssueStackStore(stack)
+	gh := &fakeIssueStackGitHub{}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+	plan := HardeningTicketPlan{Repo: stack.Repo, Title: "Follow up", Body: "body", Signature: "sig-1", Needed: true}
+	report := &SupervisorReport{}
+
+	if err := supervisor.createFollowUpIssues(context.Background(), stack, []HardeningTicketPlan{plan}, report, now); err != nil {
+		t.Fatalf("createFollowUpIssues: %v", err)
+	}
+	if len(gh.createCalls) != 0 {
+		t.Fatalf("create calls = %#v, want none", gh.createCalls)
+	}
+	if len(store.writes) != 1 {
+		t.Fatalf("store writes = %d, want node completion write", len(store.writes))
+	}
+	if node := issueStackNodeByID(store.writes[0], "teslashibe/agent-pipeline-go#200"); node == nil {
+		t.Fatalf("persisted state missing recovered follow-up node: %#v", store.writes[0].Nodes)
+	}
+}
+
+func TestIssueStackSupervisorCreateFollowUpIssuesRecoversPendingSignatureWithoutDuplicate(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	stack.FollowUpIssues = []IssueStackFollowUpIssue{{
+		Signature: "sig-1", Repo: "teslashibe/agent-pipeline-go", Title: "Follow up",
+		CreatedAt: now, UpdatedAt: now,
+	}}
+	store := newMemoryIssueStackStore(stack)
+	gh := &fakeIssueStackGitHub{issuesBySignature: map[string]*Issue{
+		"sig-1": {Number: 201, Title: "Follow up", Body: "Final validation finding signature: `sig-1`", URL: "https://github.com/teslashibe/agent-pipeline-go/issues/201"},
+	}}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+	plan := HardeningTicketPlan{Repo: stack.Repo, Title: "Follow up", Body: "body", Signature: "sig-1", Needed: true}
+	report := &SupervisorReport{}
+
+	if err := supervisor.createFollowUpIssues(context.Background(), stack, []HardeningTicketPlan{plan}, report, now); err != nil {
+		t.Fatalf("createFollowUpIssues: %v", err)
+	}
+	if len(gh.createCalls) != 0 {
+		t.Fatalf("create calls = %#v, want none for recovered pending signature", gh.createCalls)
+	}
+	if !reflect.DeepEqual(gh.findCalls, []string{"teslashibe/agent-pipeline-go:sig-1"}) {
+		t.Fatalf("find calls = %#v", gh.findCalls)
+	}
+	last := store.writes[len(store.writes)-1]
+	if follow := issueStackFollowUpBySignature(last, "sig-1"); follow == nil || follow.IssueNumber != 201 || follow.NodeID != "teslashibe/agent-pipeline-go#201" {
+		t.Fatalf("recovered follow-up = %#v", follow)
+	}
+	if node := issueStackNodeByID(last, "teslashibe/agent-pipeline-go#201"); node == nil {
+		t.Fatalf("persisted state missing recovered node: %#v", last.Nodes)
+	}
+}
+
+func TestIssueStackSupervisorCreatesFollowUpForFinalQAFindingSignature(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(stack)
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": completedPipelineState("pipe-88", 88, 10, now),
+	}}
+	states.states["pipe-88"].QARuntime = &QARuntimeState{Reports: []QARuntimeReport{{
+		ID: "backend-1", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportFailed, Summary: "backend failed", CompletedAt: now,
+		Findings: []QARuntimeFinding{{Severity: "critical", Title: "go test failed", Component: "backend", Blocking: true}},
+	}}}
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{10: issueStackPassingPR(10, stack.FeatureBranch)}}
+	supervisor := issueStackSupervisorForTest(store, states, &fakePipelineStarter{}, gh, now)
+	stack.Supervisor.AllowSupervisorAutoApproval = true
+
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(gh.createCalls) != 1 {
+		t.Fatalf("create calls = %#v, want one follow-up for QA finding", gh.createCalls)
+	}
+	last := store.writes[len(store.writes)-1]
+	if len(last.FollowUpIssues) == 0 || !strings.Contains(last.FollowUpIssues[0].Signature, "final_validation") {
+		t.Fatalf("follow-up issues = %#v", last.FollowUpIssues)
+	}
+}
+
 func issueStackSupervisorFixture(t *testing.T, now time.Time) *IssueStack {
 	t.Helper()
 	stack, err := NewIssueStack(issueStackInputFixture(), now)
@@ -414,7 +573,8 @@ func markNodeRunning(t *testing.T, stack *IssueStack, nodeID, pipelineID string,
 }
 
 type memoryIssueStackStore struct {
-	state *IssueStack
+	state  *IssueStack
+	writes []*IssueStack
 }
 
 func newMemoryIssueStackStore(state *IssueStack) *memoryIssueStackStore {
@@ -423,6 +583,7 @@ func newMemoryIssueStackStore(state *IssueStack) *memoryIssueStackStore {
 
 func (s *memoryIssueStackStore) WriteState(state *IssueStack) error {
 	s.state = cloneIssueStack(state)
+	s.writes = append(s.writes, cloneIssueStack(state))
 	return nil
 }
 
@@ -441,6 +602,7 @@ func cloneIssueStack(state *IssueStack) *IssueStack {
 	cp.Nodes = append([]IssueStackNode(nil), state.Nodes...)
 	cp.Edges = append([]IssueStackEdge(nil), state.Edges...)
 	cp.AuditEvents = append([]IssueStackAuditEvent(nil), state.AuditEvents...)
+	cp.FollowUpIssues = append([]IssueStackFollowUpIssue(nil), state.FollowUpIssues...)
 	return &cp
 }
 
@@ -462,13 +624,53 @@ func (f *fakeIssueStackBranchManager) EnsureFeatureBranch(_ context.Context, rep
 	return nil
 }
 
+type fakeFinalBranchPreparer struct {
+	branches []string
+}
+
+func (f *fakeFinalBranchPreparer) PrepareFinalBranch(_ context.Context, featureBranch string) error {
+	f.branches = append(f.branches, featureBranch)
+	return nil
+}
+
 type fakeIssueStackGitHub struct {
-	prs        map[int]*IssueStackPREvidence
-	merges     map[int]*IssueStackMergeEvidence
-	mergeCalls []int
+	prs               map[int]*IssueStackPREvidence
+	merges            map[int]*IssueStackMergeEvidence
+	issuesBySignature map[string]*Issue
+	mergeCalls        []int
+	createCalls       []issueCreateCall
+	findCalls         []string
+	onGetPREvidence   func()
+}
+
+type issueCreateCall struct {
+	repo   string
+	title  string
+	body   string
+	labels []string
+}
+
+func (f *fakeIssueStackGitHub) CreateIssue(_ context.Context, repo, title, body string, labels []string) (*Issue, error) {
+	f.createCalls = append(f.createCalls, issueCreateCall{repo: repo, title: title, body: body, labels: append([]string(nil), labels...)})
+	number := 199 + len(f.createCalls)
+	return &Issue{
+		Number: number, Title: title, Body: body,
+		URL: fmt.Sprintf("https://github.com/%s/issues/%d", repo, number),
+	}, nil
+}
+
+func (f *fakeIssueStackGitHub) FindIssueByBodySignature(_ context.Context, repo, signature string) (*Issue, error) {
+	f.findCalls = append(f.findCalls, repo+":"+signature)
+	if f.issuesBySignature == nil {
+		return nil, nil
+	}
+	return f.issuesBySignature[signature], nil
 }
 
 func (f *fakeIssueStackGitHub) GetPullRequestEvidence(_ context.Context, _ string, number int) (*IssueStackPREvidence, error) {
+	if f.onGetPREvidence != nil {
+		f.onGetPREvidence()
+	}
 	if f.prs == nil {
 		return nil, nil
 	}
@@ -505,4 +707,13 @@ func auditCount(stack *IssueStack, action string) int {
 		}
 	}
 	return count
+}
+
+func issueStackAuditBodyContains(stack *IssueStack, action, body string) bool {
+	for _, event := range stack.AuditEvents {
+		if event.Action == action && strings.Contains(event.Body, body) {
+			return true
+		}
+	}
+	return false
 }
