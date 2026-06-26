@@ -371,6 +371,33 @@ func TestIssueStackSupervisorRequiresPipelineReviewVerdictForMerge(t *testing.T)
 	}
 }
 
+func TestIssueStackSupervisorPreparesFinalBranchBeforeMergeEvaluation(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(stack)
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": completedPipelineState("pipe-88", 88, 10, now),
+	}}
+	gh := &fakeIssueStackGitHub{
+		prs:    map[int]*IssueStackPREvidence{10: issueStackPassingPR(10, stack.FeatureBranch)},
+		merges: map[int]*IssueStackMergeEvidence{10: {Merged: true, SHA: "merge-10", PRNumber: 10}},
+	}
+	preparer := &fakeFinalBranchPreparer{}
+	supervisor := issueStackSupervisorForTest(store, states, &fakePipelineStarter{}, gh, now)
+	supervisor.FinalBranchPreparer = preparer
+
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !reflect.DeepEqual(preparer.branches, []string{stack.FeatureBranch}) {
+		t.Fatalf("prepared branches = %#v", preparer.branches)
+	}
+	if len(gh.mergeCalls) != 1 {
+		t.Fatalf("merge calls = %#v, want merge after final branch prep", gh.mergeCalls)
+	}
+}
+
 func TestIssueStackSupervisorCreateFollowUpIssuesPersistsAfterIssueCreation(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
@@ -390,14 +417,18 @@ func TestIssueStackSupervisorCreateFollowUpIssuesPersistsAfterIssueCreation(t *t
 		t.Fatalf("create calls = %#v", gh.createCalls)
 	}
 	if len(store.writes) < 2 {
-		t.Fatalf("store writes = %d, want at least issue mapping and node insertion writes", len(store.writes))
+		t.Fatalf("store writes = %d, want pending reservation, issue mapping, and node insertion writes", len(store.writes))
 	}
 	first := store.writes[0]
-	if len(first.FollowUpIssues) != 1 || first.FollowUpIssues[0].Signature != "sig-1" || first.FollowUpIssues[0].IssueNumber != 200 {
-		t.Fatalf("first persisted follow-up = %#v", first.FollowUpIssues)
+	if len(first.FollowUpIssues) != 1 || first.FollowUpIssues[0].Signature != "sig-1" || first.FollowUpIssues[0].IssueNumber != 0 {
+		t.Fatalf("first persisted pending follow-up = %#v", first.FollowUpIssues)
 	}
-	if node := issueStackNodeByID(first, "teslashibe/agent-pipeline-go#200"); node != nil {
-		t.Fatalf("first persisted snapshot already has node: %#v", node)
+	mapped := store.writes[1]
+	if len(mapped.FollowUpIssues) != 1 || mapped.FollowUpIssues[0].IssueNumber != 200 {
+		t.Fatalf("second persisted follow-up = %#v", mapped.FollowUpIssues)
+	}
+	if node := issueStackNodeByID(mapped, "teslashibe/agent-pipeline-go#200"); node != nil {
+		t.Fatalf("issue mapping snapshot already has node: %#v", node)
 	}
 	last := store.writes[len(store.writes)-1]
 	if node := issueStackNodeByID(last, "teslashibe/agent-pipeline-go#200"); node == nil {
@@ -405,7 +436,7 @@ func TestIssueStackSupervisorCreateFollowUpIssuesPersistsAfterIssueCreation(t *t
 	}
 }
 
-func TestIssueStackSupervisorCreateFollowUpIssuesSkipsPersistedSignature(t *testing.T) {
+func TestIssueStackSupervisorCreateFollowUpIssuesCompletesPersistedMappingWithoutDuplicate(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
 	stack.FollowUpIssues = []IssueStackFollowUpIssue{{
@@ -424,8 +455,66 @@ func TestIssueStackSupervisorCreateFollowUpIssuesSkipsPersistedSignature(t *test
 	if len(gh.createCalls) != 0 {
 		t.Fatalf("create calls = %#v, want none", gh.createCalls)
 	}
+	if len(store.writes) != 1 {
+		t.Fatalf("store writes = %d, want node completion write", len(store.writes))
+	}
+	if node := issueStackNodeByID(store.writes[0], "teslashibe/agent-pipeline-go#200"); node == nil {
+		t.Fatalf("persisted state missing recovered follow-up node: %#v", store.writes[0].Nodes)
+	}
+}
+
+func TestIssueStackSupervisorCreateFollowUpIssuesDoesNotDuplicatePendingSignature(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	stack.FollowUpIssues = []IssueStackFollowUpIssue{{
+		Signature: "sig-1", Repo: "teslashibe/agent-pipeline-go", Title: "Follow up",
+		CreatedAt: now, UpdatedAt: now,
+	}}
+	store := newMemoryIssueStackStore(stack)
+	gh := &fakeIssueStackGitHub{}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+	plan := HardeningTicketPlan{Repo: stack.Repo, Title: "Follow up", Body: "body", Signature: "sig-1", Needed: true}
+	report := &SupervisorReport{}
+
+	if err := supervisor.createFollowUpIssues(context.Background(), stack, []HardeningTicketPlan{plan}, report, now); err != nil {
+		t.Fatalf("createFollowUpIssues: %v", err)
+	}
+	if len(gh.createCalls) != 0 {
+		t.Fatalf("create calls = %#v, want none for pending signature", gh.createCalls)
+	}
 	if len(store.writes) != 0 {
-		t.Fatalf("store writes = %d, want none for existing signature", len(store.writes))
+		t.Fatalf("store writes = %d, want none for pending signature", len(store.writes))
+	}
+	if len(report.Decisions) == 0 || report.Decisions[0].Action != SupervisorRecoveryRequestHumanInput {
+		t.Fatalf("decisions = %#v, want reconciliation decision", report.Decisions)
+	}
+}
+
+func TestIssueStackSupervisorCreatesFollowUpForFinalQAFindingSignature(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(stack)
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": completedPipelineState("pipe-88", 88, 10, now),
+	}}
+	states.states["pipe-88"].QARuntime = &QARuntimeState{Reports: []QARuntimeReport{{
+		ID: "backend-1", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportFailed, Summary: "backend failed", CompletedAt: now,
+		Findings: []QARuntimeFinding{{Severity: "critical", Title: "go test failed", Component: "backend", Blocking: true}},
+	}}}
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{10: issueStackPassingPR(10, stack.FeatureBranch)}}
+	supervisor := issueStackSupervisorForTest(store, states, &fakePipelineStarter{}, gh, now)
+	stack.Supervisor.AllowSupervisorAutoApproval = true
+
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(gh.createCalls) != 1 {
+		t.Fatalf("create calls = %#v, want one follow-up for QA finding", gh.createCalls)
+	}
+	last := store.writes[len(store.writes)-1]
+	if len(last.FollowUpIssues) == 0 || !strings.Contains(last.FollowUpIssues[0].Signature, "final_validation") {
+		t.Fatalf("follow-up issues = %#v", last.FollowUpIssues)
 	}
 }
 
@@ -521,6 +610,15 @@ type fakeIssueStackBranchManager struct {
 
 func (f *fakeIssueStackBranchManager) EnsureFeatureBranch(_ context.Context, repo, baseBranch, featureBranch string) error {
 	f.calls = append(f.calls, repo+":"+baseBranch+":"+featureBranch)
+	return nil
+}
+
+type fakeFinalBranchPreparer struct {
+	branches []string
+}
+
+func (f *fakeFinalBranchPreparer) PrepareFinalBranch(_ context.Context, featureBranch string) error {
+	f.branches = append(f.branches, featureBranch)
 	return nil
 }
 
