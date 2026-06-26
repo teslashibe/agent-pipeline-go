@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 )
@@ -333,7 +334,6 @@ func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNod
 		if ev.LinkedIssue > 0 {
 			in.LinkedIssue = ev.LinkedIssue
 		}
-		in.Approved = in.Approved || ev.Approved
 		in.ChangedFiles = append([]string{}, ev.ChangedFiles...)
 	}
 	return in
@@ -344,7 +344,7 @@ func (s IssueStackSupervisor) startRunnable(ctx context.Context, stack *IssueSta
 		s.persistBlocked(stack, "", "issue stack supervisor: pipeline starter is required", now)
 		return
 	}
-	for _, runnable := range NextRunnable(stack, now) {
+	for _, runnable := range issueStackRunnableNodes(stack) {
 		node := issueStackNodeByIDMutable(stack, runnable.ID)
 		if node == nil || node.Status != IssueStackNodePending {
 			continue
@@ -376,6 +376,37 @@ func (s IssueStackSupervisor) startRunnable(ctx context.Context, stack *IssueSta
 		stack.appendAudit(IssueStackAuditStart, node.ID, "", node.Status, key+" started child pipeline targeting "+stack.FeatureBranch, now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionQueueStart, "start_pipeline", node.Repo, node.IssueNumber, node.PipelineID, 0, "dependency-unblocked node started", now))
 	}
+}
+
+func issueStackRunnableNodes(stack *IssueStack) []IssueStackNode {
+	if stack == nil {
+		return nil
+	}
+	nodes := make(map[string]IssueStackNode, len(stack.Nodes))
+	for _, node := range stack.Nodes {
+		nodes[node.ID] = node
+	}
+	runnable := make([]IssueStackNode, 0, len(stack.Nodes))
+	for _, node := range stack.Nodes {
+		if node.Status != IssueStackNodePending {
+			continue
+		}
+		blocked := false
+		for _, depID := range node.Dependencies {
+			dep, ok := nodes[depID]
+			if !ok || issueStackDependencyBlockReason(dep, stack.FeatureBranch) != "" {
+				blocked = true
+				break
+			}
+		}
+		if !blocked {
+			runnable = append(runnable, node)
+		}
+	}
+	sort.Slice(runnable, func(i, j int) bool {
+		return runnable[i].ID < runnable[j].ID
+	})
+	return runnable
 }
 
 func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *IssueStackNode) PipelineConfig {

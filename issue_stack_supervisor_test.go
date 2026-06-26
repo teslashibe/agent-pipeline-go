@@ -252,6 +252,64 @@ func TestIssueStackSupervisorMergeGateBlockIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestIssueStackSupervisorGitHubApprovalEvidenceDoesNotBypassPipelineApproval(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(stack)
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": completedPipelineState("pipe-88", 88, 10, now),
+	}}
+	states.states["pipe-88"].Approval = nil
+	pr := issueStackPassingPR(10, stack.FeatureBranch)
+	pr.Approved = true
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{10: pr}}
+	supervisor := issueStackSupervisorForTest(store, states, &fakePipelineStarter{}, gh, now)
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	node := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#88")
+	if node == nil || node.Status == IssueStackNodeCompleted || node.Merged {
+		t.Fatalf("node = %#v", node)
+	}
+	if len(gh.mergeCalls) != 0 {
+		t.Fatalf("merge calls = %#v", gh.mergeCalls)
+	}
+	if node.BlockingReason == "" || !strings.Contains(node.BlockingReason, "approval") {
+		t.Fatalf("node blocking reason = %q", node.BlockingReason)
+	}
+}
+
+func TestIssueStackSupervisorNoopReconcileDoesNotAppendAudit(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	starter := &fakePipelineStarter{ids: []string{"pipe-88"}}
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{}}
+	supervisor := issueStackSupervisorForTest(store, states, starter, &fakeIssueStackGitHub{}, now)
+
+	first, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	firstAuditCount := len(first.State.AuditEvents)
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	third, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("third Reconcile: %v", err)
+	}
+	if len(third.State.AuditEvents) != firstAuditCount {
+		t.Fatalf("audit count after no-op reconciles = %d, want %d; events=%#v", len(third.State.AuditEvents), firstAuditCount, third.State.AuditEvents)
+	}
+	if len(starter.configs) != 1 {
+		t.Fatalf("started configs = %d, want 1", len(starter.configs))
+	}
+}
+
 func TestIssueStackSupervisorAlreadyMergedWrongBranchDoesNotUnblockDependent(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
