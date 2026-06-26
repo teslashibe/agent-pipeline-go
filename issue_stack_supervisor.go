@@ -59,6 +59,7 @@ type IssueStackSupervisor struct {
 	PipelineStore             PipelineStateReader
 	Starter                   PipelineStarter
 	WorkerStarter             IssueStackWorkerStarter
+	WorkerAlive               func(int) bool
 	Now                       func() time.Time
 	Timeout                   time.Duration
 	StaleAfter                time.Duration
@@ -192,11 +193,23 @@ func (s IssueStackSupervisor) recoverRuns(ctx context.Context, stack *IssueStack
 			continue
 		}
 		fc := ClassifySupervisorFailure(st, SupervisorConfig{Repo: stack.Repo, Now: now, StaleAfter: s.staleAfter(), ExpectedBaseBranch: stack.FeatureBranch})
+		if fc.RecoveryAction == "" && st.Status == PipelineStatusRunning && st.WorkerPID > 0 && !s.workerAlive(st.WorkerPID) {
+			fc = FailureClassification{
+				Repo: st.Repo, Issue: st.Issue, PipelineID: st.ID, Stage: st.Stage,
+				FailureClass: SupervisorFailureStaleWorker, RecoveryAction: SupervisorRecoveryRetryWorker,
+				Reason: "recorded worker is not alive", HardeningEligible: true,
+			}
+			fc.Signature = failureSignature(fc)
+		}
 		if fc.RecoveryAction == "" {
 			continue
 		}
 		switch fc.RecoveryAction {
 		case SupervisorRecoveryResumeWorker:
+			if !safeIssueStackPausedResume(st) {
+				s.blockNode(stack, node.ID, firstNonEmptyIntake(st.Error, "paused pipeline requires human input"), report, now)
+				continue
+			}
 			key := auditKey(IssueStackAuditResume, node.ID, node.PipelineID)
 			if s.hasAudit(stack, IssueStackAuditResume, node.ID, key) {
 				s.auditOnce(stack, IssueStackAuditSkipped, node.ID, auditKey(IssueStackAuditSkipped, node.ID, key), "resume already requested", now)
@@ -244,13 +257,8 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
 			continue
 		}
-		if evidence != nil && evidence.Merged {
-			merged := true
-			_ = SetIssueStackNodeStatus(stack, node.ID, IssueStackNodeUpdate{
-				Status: IssueStackNodeCompleted, PRNumber: node.PRNumber, PRURL: firstNonEmptyIntake(node.PRURL, evidence.URL),
-				Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: firstNonEmptyIntake(evidence.MergeSHA, "merged"),
-			}, now)
-			s.auditOnce(stack, IssueStackAuditMerge, node.ID, auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber)), "PR already merged into feature branch", now)
+		if evidence == nil {
+			s.recordMergeGate(stack, node, false, "PR evidence is missing", report, now)
 			continue
 		}
 		gateInput := s.prGateInput(stack, node, st, evidence, now)
@@ -258,6 +266,16 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 		report.PRGates = append(report.PRGates, gate)
 		if !gate.Eligible {
 			s.recordMergeGate(stack, node, false, strings.Join(gate.BlockingReasons, "; "), report, now)
+			continue
+		}
+		s.recordMergeGate(stack, node, true, "PR passed supervisor merge gates", report, now)
+		if evidence != nil && evidence.Merged {
+			merged := true
+			_ = SetIssueStackNodeStatus(stack, node.ID, IssueStackNodeUpdate{
+				Status: IssueStackNodeCompleted, PRNumber: node.PRNumber, PRURL: firstNonEmptyIntake(node.PRURL, evidence.URL),
+				Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: firstNonEmptyIntake(evidence.MergeSHA, "merged"),
+			}, now)
+			s.auditOnce(stack, IssueStackAuditMerge, node.ID, auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber)), "PR already merged into feature branch", now)
 			continue
 		}
 		key := auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber))
@@ -291,8 +309,8 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNode, st *PipelineState, ev *IssueStackPREvidence, now time.Time) PRGateInput {
 	in := PRGateInput{
 		Repo: node.Repo, Number: node.PRNumber, ExpectedBaseBranch: stack.FeatureBranch,
-		BaseBranch: stack.FeatureBranch, CIStatus: "passed", LocalVerificationStatus: "passed",
-		LinkedIssue: node.IssueNumber, BranchFresh: true,
+		BaseBranch: "", CIStatus: "", LocalVerificationStatus: "passed",
+		LinkedIssue: node.IssueNumber, BranchFresh: false,
 		ReviewPresent: st.Review != nil, ReviewAllMet: st.Review != nil && st.Review.AllMet,
 		Approved: stack.Supervisor.AllowSupervisorAutoApproval || (st.Approval != nil && st.Approval.Status == PipelineApprovalApproved),
 	}
@@ -308,15 +326,13 @@ func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNod
 		in.LocalVerificationStatus = strings.Join(qa.BlockingReasons, "; ")
 	}
 	if ev != nil {
-		in.BaseBranch = firstNonEmptyIntake(ev.BaseBranch, in.BaseBranch)
+		in.BaseBranch = ev.BaseBranch
 		in.CIStatus = firstNonEmptyIntake(ev.CIStatus, in.CIStatus)
 		in.LocalVerificationStatus = firstNonEmptyIntake(ev.LocalVerificationStatus, in.LocalVerificationStatus)
 		in.BranchFresh = ev.BranchFresh
 		if ev.LinkedIssue > 0 {
 			in.LinkedIssue = ev.LinkedIssue
 		}
-		in.ReviewPresent = in.ReviewPresent || ev.ReviewPresent
-		in.ReviewAllMet = in.ReviewAllMet || ev.ReviewAllMet
 		in.Approved = in.Approved || ev.Approved
 		in.ChangedFiles = append([]string{}, ev.ChangedFiles...)
 	}
@@ -453,14 +469,16 @@ func (s IssueStackSupervisor) persistBlocked(stack *IssueStack, nodeID, reason s
 
 func (s IssueStackSupervisor) recordMergeGate(stack *IssueStack, node *IssueStackNode, eligible bool, reason string, report *SupervisorReport, now time.Time) {
 	state := "blocked"
+	action := SupervisorRecoveryRequestHumanInput
 	if eligible {
 		state = "passed"
+		action = SupervisorRecoveryNoAction
 	}
 	node.MergeState = state
 	node.BlockingReason = strings.TrimSpace(reason)
 	node.UpdatedAt = now
 	s.auditOnce(stack, IssueStackAuditMergeGate, node.ID, auditKey(IssueStackAuditMergeGate, node.ID, fmt.Sprintf("%d:%s", node.PRNumber, reason)), reason, now)
-	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionMergeGate, SupervisorRecoveryRequestHumanInput, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, reason, now))
+	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionMergeGate, action, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, reason, now))
 }
 
 func (s IssueStackSupervisor) result(stack *IssueStack, report SupervisorReport, message string) IssueStackReconcileResult {
@@ -513,6 +531,28 @@ func (s IssueStackSupervisor) staleAfter() time.Duration {
 		return s.StaleAfter
 	}
 	return defaultIssueStackStaleAfter
+}
+
+func (s IssueStackSupervisor) workerAlive(pid int) bool {
+	if s.WorkerAlive != nil {
+		return s.WorkerAlive(pid)
+	}
+	return WorkerAlive(pid)
+}
+
+func safeIssueStackPausedResume(st *PipelineState) bool {
+	if st == nil || st.Status != PipelineStatusPaused {
+		return false
+	}
+	text := strings.ToLower(strings.Join([]string{st.Error, st.Stage}, " "))
+	if strings.Contains(text, "manual") || strings.Contains(text, "human") ||
+		strings.Contains(text, "approval") || strings.Contains(text, "changes requested") ||
+		strings.Contains(text, "provider output") {
+		return false
+	}
+	return strings.Contains(text, "rate limit") || strings.Contains(text, "rate-limit") ||
+		strings.Contains(text, "rate_limited") || strings.Contains(text, "too many requests") ||
+		strings.Contains(text, "quota")
 }
 
 func auditKey(parts ...string) string {
