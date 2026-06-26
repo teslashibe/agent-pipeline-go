@@ -515,7 +515,7 @@ func normalizedPRCheckState(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "":
 		return ""
-	case "success", "successful", "passed", "pass", "completed":
+	case "success", "successful", "passed", "pass":
 		return "passed"
 	case "failure", "failed", "fail", "error", "errored", "cancelled", "canceled", "timed_out", "action_required", "startup_failure", "skipped", "neutral":
 		return "failed"

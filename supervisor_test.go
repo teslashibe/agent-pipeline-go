@@ -135,6 +135,9 @@ func TestParseIssueStackPREvidenceRequiresPositiveCheckEvidence(t *testing.T) {
 		{name: "unknown check", update: func(in *IssueStackPREvidence) {
 			in.StatusCheckRollup = &IssueStackPRStatusCheckRollup{State: "MYSTERY"}
 		}, wantCI: "unknown"},
+		{name: "completed without success conclusion", update: func(in *IssueStackPREvidence) {
+			in.StatusCheckRollup = &IssueStackPRStatusCheckRollup{Status: "COMPLETED"}
+		}, wantCI: "unknown"},
 		{name: "passing checks", update: func(in *IssueStackPREvidence) {
 			in.StatusCheckRollup = &IssueStackPRStatusCheckRollup{State: "SUCCESS", Contexts: []IssueStackPRStatusCheck{{Conclusion: "SUCCESS"}}}
 		}, wantCI: "passed"},
