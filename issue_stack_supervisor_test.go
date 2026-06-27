@@ -495,6 +495,32 @@ func TestIssueStackSupervisorNoopReconcileDoesNotAppendAudit(t *testing.T) {
 	}
 }
 
+func TestIssueStackSupervisorClearsStaleDependencyBlockWhenDependencyMerged(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	merged := true
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status: IssueStackNodeCompleted, Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: "merge-88",
+	}, now); err != nil {
+		t.Fatalf("mark dependency complete: %v", err)
+	}
+	dependent := issueStackNodeByIDMutable(stack, "teslashibe/agent-pipeline-go#89")
+	if dependent == nil {
+		t.Fatal("missing dependent")
+	}
+	dependent.Status = IssueStackNodeBlocked
+	dependent.BlockingReason = "dependency teslashibe/agent-pipeline-go#88 blocked: old review blocker"
+
+	report := &SupervisorReport{}
+	IssueStackSupervisor{}.unblockRecoveredDependents(stack, report, now.Add(time.Minute))
+	if dependent.Status != IssueStackNodePending || dependent.BlockingReason != "" {
+		t.Fatalf("dependent = %#v", dependent)
+	}
+	if len(report.Decisions) != 1 || report.Decisions[0].Action != SupervisorRecoveryNoAction {
+		t.Fatalf("decisions = %#v", report.Decisions)
+	}
+}
+
 func TestIssueStackSupervisorAlreadyMergedWrongBranchDoesNotUnblockDependent(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)

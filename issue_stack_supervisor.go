@@ -713,7 +713,7 @@ func (s IssueStackSupervisor) unblockRecoveredDependents(stack *IssueStack, repo
 	}
 	for i := range stack.Nodes {
 		node := &stack.Nodes[i]
-		if node.Status != IssueStackNodeBlocked || !dependencyBlockedReason(node.BlockingReason) {
+		if node.Status != IssueStackNodeBlocked || !staleDependencyBlockCandidate(node) {
 			continue
 		}
 		ready := true
@@ -744,6 +744,14 @@ func (s IssueStackSupervisor) unblockRecoveredDependents(stack *IssueStack, repo
 func dependencyBlockedReason(reason string) bool {
 	reason = strings.ToLower(strings.TrimSpace(reason))
 	return strings.HasPrefix(reason, "dependency ") && strings.Contains(reason, " blocked:")
+}
+
+func staleDependencyBlockCandidate(node *IssueStackNode) bool {
+	if node == nil {
+		return false
+	}
+	reason := strings.ToLower(strings.TrimSpace(strings.Join([]string{node.BlockingReason, node.Error}, " ")))
+	return strings.HasPrefix(reason, "dependency ") && (strings.Contains(reason, " blocked:") || strings.Contains(reason, " status is ") || strings.Contains(reason, " is not merged") || strings.Contains(reason, " merged into "))
 }
 
 func (s IssueStackSupervisor) blockNode(stack *IssueStack, nodeID, reason string, report *SupervisorReport, now time.Time) {
