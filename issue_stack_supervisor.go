@@ -496,15 +496,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 			s.recordMergeGate(stack, node, false, "PR evidence is missing", report, now)
 			continue
 		}
-		gateInput := s.prGateInput(stack, node, st, evidence, now)
-		gate := EvaluatePRMergeGate(gateInput, SupervisorConfig{ExpectedBaseBranch: stack.FeatureBranch, Now: now, QARuntimePolicy: stack.Supervisor.QARuntimePolicy})
-		report.PRGates = append(report.PRGates, gate)
-		if !gate.Eligible {
-			s.recordMergeGate(stack, node, false, strings.Join(gate.BlockingReasons, "; "), report, now)
-			continue
-		}
-		s.recordMergeGate(stack, node, true, "PR passed supervisor merge gates", report, now)
-		if evidence != nil && evidence.Merged {
+		if evidence.Merged && strings.TrimSpace(evidence.BaseBranch) == stack.FeatureBranch {
 			merged := true
 			_ = SetIssueStackNodeStatus(stack, node.ID, IssueStackNodeUpdate{
 				Status: IssueStackNodeCompleted, PRNumber: node.PRNumber, PRURL: firstNonEmptyIntake(node.PRURL, evidence.URL),
@@ -513,6 +505,14 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 			s.auditOnce(stack, IssueStackAuditMerge, node.ID, auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber)), "PR already merged into feature branch", now)
 			continue
 		}
+		gateInput := s.prGateInput(stack, node, st, evidence, now)
+		gate := EvaluatePRMergeGate(gateInput, SupervisorConfig{ExpectedBaseBranch: stack.FeatureBranch, Now: now, QARuntimePolicy: stack.Supervisor.QARuntimePolicy})
+		report.PRGates = append(report.PRGates, gate)
+		if !gate.Eligible {
+			s.recordMergeGate(stack, node, false, strings.Join(gate.BlockingReasons, "; "), report, now)
+			continue
+		}
+		s.recordMergeGate(stack, node, true, "PR passed supervisor merge gates", report, now)
 		key := auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber))
 		if s.hasAudit(stack, IssueStackAuditMerge, node.ID, key) {
 			s.auditOnce(stack, IssueStackAuditSkipped, node.ID, auditKey(IssueStackAuditSkipped, node.ID, key), "merge already requested", now)

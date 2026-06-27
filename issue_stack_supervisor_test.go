@@ -94,6 +94,33 @@ func TestIssueStackSupervisorCompletedPipelineIgnoresStaleProviderOutputFailure(
 	}
 }
 
+func TestIssueStackSupervisorMarksAlreadyMergedPRCompleteBeforeBranchFreshnessGate(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	starter := &fakePipelineStarter{ids: []string{"pipe-88", "pipe-89"}}
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{}}
+	pr := issueStackPassingPR(10, stack.FeatureBranch)
+	pr.Merged = true
+	pr.MergeSHA = "merge-10"
+	pr.BranchFresh = false
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{10: pr}}
+	supervisor := issueStackSupervisorForTest(store, states, starter, gh, now)
+
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	states.states["pipe-88"] = completedPipelineState("pipe-88", 88, 10, now.Add(time.Minute))
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	firstNode := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#88")
+	if firstNode == nil || firstNode.Status != IssueStackNodeCompleted || !firstNode.Merged || firstNode.MergeState != "merge-10" {
+		t.Fatalf("first node = %#v", firstNode)
+	}
+}
+
 func TestIssueStackSupervisorDependencyBlockDoesNotStartDependent(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
