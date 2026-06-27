@@ -8,34 +8,46 @@ A provider-agnostic autonomous dev pipeline (plan → code → review/fix → PR
 drives Claude Code, Codex, Gemini, or OpenCode through the `codegen-go` `Agent`
 interface, exposed via a single multi-provider MCP server.
 
-## Source of truth
+## Current workflow
 
-- **Build specs live in [`docs/specs/`](./docs/specs).** Each file is a complete,
-  self-contained issue with numbered steps, code sketches, verified CLI flags,
-  a test plan, and acceptance criteria. Implement exactly one spec per PR.
-- The tracking **epic** issue links all four specs and the intended order.
+- The original build specs in [`docs/specs/`](./docs/specs) are historical
+  traceability, not the universal source of truth for current work.
+- The single-issue pipeline remains valid for isolated issues.
+- The v1.2.0 stack runner exists under `cmd/agent-stack` and is the preferred
+  path for related issues, issue DAGs, feature-branch stacks, final validation,
+  and release handoff.
+- For live pipeline operation, read the project Cursor skill at
+  [`.cursor/skills/agent-pipeline-supervisor/SKILL.md`](./.cursor/skills/agent-pipeline-supervisor/SKILL.md).
+- For full operator commands and recovery details, read
+  [`docs/issue-stack-supervisor-runbook.md`](./docs/issue-stack-supervisor-runbook.md).
 
-## Build order
+## Operational guardrails
 
-1. Specs `01`–`03` add Codex/Gemini/OpenCode presets to the **`codegen-go`** repo.
-2. Spec `04` builds **this** repo on top of a tagged `codegen-go` that includes 1–3.
-
-Do not start `04` until `codegen-go` exposes `NewCodex`, `NewGemini`,
-`NewOpenCode`.
+- Keep `AGENT_STATE_DIR` outside `AGENT_REPO_DIR`.
+- Use a clean checkout for `AGENT_REPO_DIR`.
+- Use a unique feature branch that is not checked out by another worktree.
+- Build `agent-stack` and `agent-mcp-worker` before local stack operation.
+- Reconcile issue stacks repeatedly; `agent-stack reconcile` is tick-based.
+- Do not bypass supervisor approval or merge policy unless the user explicitly
+  authorizes it for the current run.
+- Treat `manual_review` as requiring evidence-based human recovery, not success.
 
 ## Conventions
 
 - Module: `github.com/teslashibe/agent-pipeline-go`, Go 1.25.x.
-- Library package name: `pipeline`. Binaries under `cmd/agent-mcp` and
-  `cmd/agent-mcp-worker`.
+- Library package name: `pipeline`. Binaries include `cmd/agent-mcp`,
+  `cmd/agent-mcp-worker`, `cmd/agent-stack`, `cmd/agent-slack-server`, and
+  read-only dashboard/QA lanes.
 - Keep the library testable: put side effects (`git`, `gh`, agent exec) behind
   small interfaces or overridable function vars so tests can fake them — mirror
   `codegen-go`'s `var claudeBinary` fake-binary pattern.
 - CI (`go build ./... && go vet ./... && go test ./...`) must be green **without**
   any provider login or network access.
-- Env vars use the `AGENT_*` prefix (see spec `04`).
+- Env vars use the `AGENT_*` prefix.
 
 ## Definition of done (per PR)
 
-Every acceptance-criteria checkbox in the spec is satisfied, tests are added and
-green, and the PR description notes any required follow-up to `codegen-go`.
+Every acceptance-criteria checkbox in the issue is satisfied, validation is
+green, and the PR description notes any follow-up or residual risk. For stack
+work, child PRs merge into the feature branch first; final validation and the
+final PR happen only after the integrated feature branch is ready.
