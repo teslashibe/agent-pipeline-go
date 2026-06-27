@@ -95,7 +95,8 @@ type PipelineState struct {
 	PRNumber int    `json:"pr_number,omitempty"`
 	PRURL    string `json:"pr_url,omitempty"`
 
-	Review *ReviewVerdict `json:"review,omitempty"`
+	Review        *ReviewVerdict       `json:"review,omitempty"`
+	ReviewHistory []ReviewHistoryEntry `json:"review_history,omitempty"`
 
 	ReviewRawOutput string                   `json:"review_raw_output,omitempty"`
 	ReviewOutput    *ReviewOutputDiagnostics `json:"review_output,omitempty"`
@@ -196,11 +197,12 @@ type HandoffDiagnostics struct {
 
 // ReviewVerdict is the structured output we ask the review agent to emit.
 type ReviewVerdict struct {
-	AllMet         bool           `json:"all_met"`
-	Summary        string         `json:"summary"`
-	Acceptance     []ACAssessment `json:"acceptance_criteria"`
-	BlockingIssues []string       `json:"blocking_issues"`
-	Suggestions    []string       `json:"suggestions"`
+	AllMet                  bool                    `json:"all_met"`
+	Summary                 string                  `json:"summary"`
+	Acceptance              []ACAssessment          `json:"acceptance_criteria"`
+	BlockingIssues          []string                `json:"blocking_issues"`
+	BlockingClassifications []ReviewIssueAssessment `json:"blocking_issue_assessments,omitempty"`
+	Suggestions             []string                `json:"suggestions"`
 }
 
 // ACAssessment is the review agent's verdict on one acceptance criterion.
@@ -208,6 +210,36 @@ type ACAssessment struct {
 	Criterion string `json:"criterion"`
 	Met       bool   `json:"met"`
 	Reason    string `json:"reason"`
+}
+
+// ReviewIssueAssessment explains whether a blocker is a regression or newly
+// discovered narrower subcase. It is optional for compatibility with older
+// review agents, but new prompts require it.
+type ReviewIssueAssessment struct {
+	Issue          string `json:"issue"`
+	Classification string `json:"classification"`
+	Reason         string `json:"reason,omitempty"`
+}
+
+// ReviewHistoryEntry records one review iteration and how its findings moved
+// relative to the previous verdict.
+type ReviewHistoryEntry struct {
+	Iteration               int                     `json:"iteration"`
+	AllMet                  bool                    `json:"all_met"`
+	Summary                 string                  `json:"summary,omitempty"`
+	Acceptance              []ACAssessment          `json:"acceptance_criteria,omitempty"`
+	BlockingIssues          []string                `json:"blocking_issues,omitempty"`
+	BlockingClassifications []ReviewIssueAssessment `json:"blocking_issue_assessments,omitempty"`
+	Delta                   ReviewDelta             `json:"delta,omitempty"`
+	ReviewedAt              time.Time               `json:"reviewed_at"`
+}
+
+type ReviewDelta struct {
+	Fixed           []string `json:"fixed,omitempty"`
+	StillFailing    []string `json:"still_failing,omitempty"`
+	NewlyDiscovered []string `json:"newly_discovered,omitempty"`
+	Regressed       []string `json:"regressed,omitempty"`
+	Superseded      []string `json:"superseded,omitempty"`
 }
 
 // pipelineStore holds in-flight and completed pipelines by ID.
@@ -704,7 +736,10 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			return
 		}
 
-		reviewPrompt := buildReviewPrompt(cfg.Repo, issue, plan, diff, iter)
+		store.mu.RLock()
+		reviewHistory := append([]ReviewHistoryEntry(nil), state.ReviewHistory...)
+		store.mu.RUnlock()
+		reviewPrompt := buildReviewPrompt(cfg.Repo, issue, plan, diff, reviewHistory, iter)
 		reviewPrompt = injectRules(reviewPrompt, cfg, "review")
 		reviewResult, err := runStage(ctx, cfg, store, state.ID, "review", wt.Path, reviewPrompt)
 		if err != nil {
@@ -743,16 +778,18 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		}
 		store.mu.Lock()
 		state.Review = verdict
+		reviewedAt := time.Now()
+		appendReviewHistory(state, verdict, iter, reviewedAt)
 		if reviewResult != nil {
 			state.ReviewRawOutput, _ = truncateReviewOutput(reviewResult.Output, reviewRawCombinedLimit)
 			if reviewResult.ReviewOutput != nil {
 				state.ReviewOutput = reviewResult.ReviewOutput
 			}
 		}
-		state.Checks = summarizePipelineChecks(verdict, time.Now())
-		state.MergeEligibility = EvaluatePipelineMergeEligibility(state, time.Now())
-		recordPipelineEvent(state, PipelineEventReviewVerdict, verdict.Summary, time.Now())
-		recordPipelineEvent(state, PipelineEventChecksCompleted, state.Checks.Status, time.Now())
+		state.Checks = summarizePipelineChecks(verdict, reviewedAt)
+		state.MergeEligibility = EvaluatePipelineMergeEligibility(state, reviewedAt)
+		recordPipelineEvent(state, PipelineEventReviewVerdict, verdict.Summary, reviewedAt)
+		recordPipelineEvent(state, PipelineEventChecksCompleted, state.Checks.Status, reviewedAt)
 		store.mu.Unlock()
 		persist()
 
@@ -782,7 +819,10 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 
 		// Fix agent on the same branch.
 		setStage("fix")
-		fixPrompt := buildFixPrompt(cfg.Repo, issue, plan, diff, verdict, iter)
+		store.mu.RLock()
+		fixReviewHistory := append([]ReviewHistoryEntry(nil), state.ReviewHistory...)
+		store.mu.RUnlock()
+		fixPrompt := buildFixPrompt(cfg.Repo, issue, plan, diff, verdict, fixReviewHistory, iter)
 		fixPrompt = injectRules(fixPrompt, cfg, "fix")
 		if _, err := runStage(ctx, cfg, store, state.ID, "fix", wt.Path, fixPrompt); err != nil {
 			if cancelled() {
@@ -826,6 +866,178 @@ func summarizePipelineChecks(verdict *ReviewVerdict, now time.Time) *PipelineChe
 		EvaluatedAt:    now,
 		BlockingReason: reason,
 	}
+}
+
+func appendReviewHistory(state *PipelineState, verdict *ReviewVerdict, iteration int, reviewedAt time.Time) {
+	if state == nil || verdict == nil {
+		return
+	}
+	entry := ReviewHistoryEntry{
+		Iteration:               iteration,
+		AllMet:                  verdict.AllMet,
+		Summary:                 verdict.Summary,
+		Acceptance:              append([]ACAssessment(nil), verdict.Acceptance...),
+		BlockingIssues:          cleanStringList(verdict.BlockingIssues),
+		BlockingClassifications: append([]ReviewIssueAssessment(nil), verdict.BlockingClassifications...),
+		ReviewedAt:              reviewedAt,
+	}
+	if len(state.ReviewHistory) > 0 {
+		entry.Delta = computeReviewDelta(state.ReviewHistory[len(state.ReviewHistory)-1], entry)
+	} else {
+		entry.Delta = ReviewDelta{NewlyDiscovered: append([]string(nil), entry.BlockingIssues...)}
+	}
+	state.ReviewHistory = append(state.ReviewHistory, entry)
+}
+
+func computeReviewDelta(prev, current ReviewHistoryEntry) ReviewDelta {
+	prevSet := stringSet(prev.BlockingIssues)
+	currentSet := stringSet(current.BlockingIssues)
+	delta := ReviewDelta{}
+	for _, issue := range prev.BlockingIssues {
+		if _, ok := currentSet[normalizeReviewIssue(issue)]; !ok {
+			delta.Fixed = append(delta.Fixed, issue)
+		}
+	}
+	for _, issue := range current.BlockingIssues {
+		key := normalizeReviewIssue(issue)
+		if _, ok := prevSet[key]; ok {
+			delta.StillFailing = append(delta.StillFailing, issue)
+			continue
+		}
+		if reviewIssueClassified(current.BlockingClassifications, issue, "regression") {
+			delta.Regressed = append(delta.Regressed, issue)
+		} else if reviewIssueClassified(current.BlockingClassifications, issue, "superseded") {
+			delta.Superseded = append(delta.Superseded, issue)
+		} else {
+			delta.NewlyDiscovered = append(delta.NewlyDiscovered, issue)
+		}
+	}
+	return delta
+}
+
+func cleanStringList(items []string) []string {
+	out := make([]string, 0, len(items))
+	seen := map[string]struct{}{}
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		key := normalizeReviewIssue(item)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, item)
+	}
+	return out
+}
+
+func cleanReviewIssueAssessments(items []ReviewIssueAssessment) []ReviewIssueAssessment {
+	out := make([]ReviewIssueAssessment, 0, len(items))
+	for _, item := range items {
+		issue := strings.TrimSpace(item.Issue)
+		classification := strings.TrimSpace(item.Classification)
+		if issue == "" || classification == "" {
+			continue
+		}
+		out = append(out, ReviewIssueAssessment{
+			Issue:          issue,
+			Classification: classification,
+			Reason:         strings.TrimSpace(item.Reason),
+		})
+	}
+	return out
+}
+
+func stringSet(items []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		if key := normalizeReviewIssue(item); key != "" {
+			out[key] = struct{}{}
+		}
+	}
+	return out
+}
+
+func normalizeReviewIssue(issue string) string {
+	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(issue))), " ")
+}
+
+func reviewIssueClassified(items []ReviewIssueAssessment, issue, class string) bool {
+	issueKey := normalizeReviewIssue(issue)
+	class = strings.ToLower(strings.TrimSpace(class))
+	for _, item := range items {
+		if normalizeReviewIssue(item.Issue) == issueKey && strings.EqualFold(strings.TrimSpace(item.Classification), class) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatReviewHistoryForPrompt(history []ReviewHistoryEntry) string {
+	if len(history) == 0 {
+		return "(none yet)"
+	}
+	const maxEntries = 4
+	if len(history) > maxEntries {
+		history = history[len(history)-maxEntries:]
+	}
+	var b strings.Builder
+	for _, entry := range history {
+		status := "not passed"
+		if entry.AllMet {
+			status = "passed"
+		}
+		fmt.Fprintf(&b, "- iteration %d: %s; %s\n", entry.Iteration, status, strings.TrimSpace(entry.Summary))
+		writeReviewDeltaLine(&b, "fixed", entry.Delta.Fixed)
+		writeReviewDeltaLine(&b, "still_failing", entry.Delta.StillFailing)
+		writeReviewDeltaLine(&b, "newly_discovered", entry.Delta.NewlyDiscovered)
+		writeReviewDeltaLine(&b, "regressed", entry.Delta.Regressed)
+		if len(entry.BlockingIssues) > 0 {
+			writeReviewDeltaLine(&b, "current_blockers", entry.BlockingIssues)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatReviewConvergenceForPrompt(history []ReviewHistoryEntry) string {
+	if len(history) == 0 {
+		return "No review history yet."
+	}
+	latest := history[len(history)-1]
+	if latest.AllMet {
+		return "Latest review passed all acceptance criteria."
+	}
+	parts := []string{}
+	if len(latest.Delta.Fixed) > 0 {
+		parts = append(parts, fmt.Sprintf("%d fixed", len(latest.Delta.Fixed)))
+	}
+	if len(latest.Delta.StillFailing) > 0 {
+		parts = append(parts, fmt.Sprintf("%d still failing", len(latest.Delta.StillFailing)))
+	}
+	if len(latest.Delta.NewlyDiscovered) > 0 {
+		parts = append(parts, fmt.Sprintf("%d newly discovered", len(latest.Delta.NewlyDiscovered)))
+	}
+	if len(latest.Delta.Regressed) > 0 {
+		parts = append(parts, fmt.Sprintf("%d regressed", len(latest.Delta.Regressed)))
+	}
+	if len(parts) == 0 {
+		parts = append(parts, fmt.Sprintf("%d current blockers", len(latest.BlockingIssues)))
+	}
+	return "Latest review delta: " + strings.Join(parts, ", ") + "."
+}
+
+func writeReviewDeltaLine(b *strings.Builder, label string, items []string) {
+	items = cleanStringList(items)
+	if len(items) == 0 {
+		return
+	}
+	const maxItems = 6
+	if len(items) > maxItems {
+		items = append(append([]string(nil), items[:maxItems]...), fmt.Sprintf("... %d more", len(items)-maxItems))
+	}
+	fmt.Fprintf(b, "  %s: %s\n", label, strings.Join(items, " | "))
 }
 
 func recordReviewOutputFailure(state *PipelineState, res *StageResult, err error) {
@@ -1252,7 +1464,8 @@ CONSTRAINTS:
 - Stay on the current branch; do not create or switch branches.`, issue.Number, repo, issue.Title, issue.Body, plan)
 }
 
-func buildReviewPrompt(repo string, issue *Issue, plan string, diff string, iteration int) string {
+func buildReviewPrompt(repo string, issue *Issue, plan string, diff string, history []ReviewHistoryEntry, iteration int) string {
+	historyText := formatReviewHistoryForPrompt(history)
 	return fmt.Sprintf(`You are reviewing a pull request for GitHub issue #%d in the repository %s.
 
 ISSUE TITLE: %s
@@ -1266,10 +1479,15 @@ IMPLEMENTATION PLAN (the acceptance criteria the code must satisfy):
 PULL REQUEST DIFF (review iteration %d):
 %s
 
+PREVIOUS REVIEW HISTORY:
+%s
+
 Your task:
 1. Check each acceptance criterion from the plan against the diff.
 2. Identify any blocking issues (things that must be fixed before merge).
-3. Provide non-blocking suggestions separately.
+3. For each blocking issue, classify it as one of: still_failing, newly_discovered, regression, superseded.
+4. If a finding was not present in the previous iteration, explicitly say whether it is a regression or a narrower subcase/newly discovered failure.
+5. Provide non-blocking suggestions separately.
 
 STRICT CONSTRAINTS:
 - This is review only. Do NOT modify, create, or delete any files.
@@ -1284,15 +1502,20 @@ OUTPUT FORMAT (your entire final reply must be a single JSON object, nothing els
     {"criterion": "<AC text>", "met": <true|false>, "reason": "<why met or not>"}
   ],
   "blocking_issues": ["<issue 1>", "<issue 2>"],
+  "blocking_issue_assessments": [
+    {"issue": "<same text as blocking_issues entry>", "classification": "still_failing|newly_discovered|regression|superseded", "reason": "<why this classification applies>"}
+  ],
   "suggestions": ["<optional non-blocking suggestion>"]
 }
 
-Set "all_met" to true ONLY if every acceptance criterion is fully met by the diff.`, issue.Number, repo, issue.Title, issue.Body, plan, iteration, diff)
+Set "all_met" to true ONLY if every acceptance criterion is fully met by the diff.`, issue.Number, repo, issue.Title, issue.Body, plan, iteration, diff, historyText)
 }
 
-func buildFixPrompt(repo string, issue *Issue, plan string, diff string, verdict *ReviewVerdict, iteration int) string {
+func buildFixPrompt(repo string, issue *Issue, plan string, diff string, verdict *ReviewVerdict, history []ReviewHistoryEntry, iteration int) string {
 	blockingJSON, _ := json.MarshalIndent(verdict.BlockingIssues, "", "  ")
 	acJSON, _ := json.MarshalIndent(verdict.Acceptance, "", "  ")
+	historyText := formatReviewHistoryForPrompt(history)
+	convergenceText := formatReviewConvergenceForPrompt(history)
 	return fmt.Sprintf(`You are fixing review findings for GitHub issue #%d in the repository %s.
 
 ISSUE TITLE: %s
@@ -1313,11 +1536,18 @@ ACCEPTANCE CRITERIA ASSESSMENT:
 BLOCKING ISSUES TO FIX:
 %s
 
+REVIEW HISTORY AND CONVERGENCE:
+%s
+
+UNRESOLVED FIX GUIDANCE:
+%s
+
 You are working in the same git worktree on the same branch. Your task:
 1. Address EVERY blocking issue listed above.
 2. Ensure every acceptance criterion not yet met becomes met.
 3. Do not introduce regressions.
-4. Commit your fixes to the current branch and push.
+4. Preserve items that were already fixed in previous iterations.
+5. Commit your fixes to the current branch and push.
 
 CRITICAL GIT REQUIREMENTS (the pipeline depends on these):
 - You MUST commit: git add -A && git commit -m "<message>"
@@ -1327,7 +1557,7 @@ CRITICAL GIT REQUIREMENTS (the pipeline depends on these):
 
 CONSTRAINTS:
 - Do NOT open a pull request.
-- Stay on the current branch; do not create or switch branches.`, issue.Number, repo, issue.Title, plan, diff, iteration, verdict.AllMet, verdict.Summary, acJSON, blockingJSON)
+- Stay on the current branch; do not create or switch branches.`, issue.Number, repo, issue.Title, plan, diff, iteration, verdict.AllMet, verdict.Summary, acJSON, blockingJSON, historyText, convergenceText)
 }
 
 const (
@@ -1590,6 +1820,18 @@ func buildReviewIterationComment(v *ReviewVerdict, iteration int) string {
 	if len(v.Suggestions) > 0 {
 		suggestions = fmt.Sprintf("\n\n### Suggestions\n- %s", strings.Join(v.Suggestions, "\n- "))
 	}
+	classifications := ""
+	if len(v.BlockingClassifications) > 0 {
+		lines := make([]string, 0, len(v.BlockingClassifications))
+		for _, item := range v.BlockingClassifications {
+			reason := strings.TrimSpace(item.Reason)
+			if reason != "" {
+				reason = " - " + reason
+			}
+			lines = append(lines, fmt.Sprintf("- **%s**: %s%s", item.Classification, item.Issue, reason))
+		}
+		classifications = fmt.Sprintf("\n\n### Blocker Classification\n%s", strings.Join(lines, "\n"))
+	}
 	next := ""
 	if !v.AllMet {
 		next = fmt.Sprintf("\n\nFix agent will address the blocking issues; review iteration %d will follow.", iteration+1)
@@ -1605,8 +1847,8 @@ func buildReviewIterationComment(v *ReviewVerdict, iteration int) string {
 %s
 
 ### Blocking Issues
-- %s%s%s`,
-		iteration, status, v.Summary, strings.Join(acLines, "\n"), blocking, suggestions, next)
+- %s%s%s%s`,
+		iteration, status, v.Summary, strings.Join(acLines, "\n"), blocking, classifications, suggestions, next)
 }
 
 // parseReviewVerdictResult prefers structured output and falls back to
@@ -1887,11 +2129,12 @@ func decodeReviewVerdictObject(data []byte) (*ReviewVerdict, error) {
 		return nil, fmt.Errorf("expected JSON object for ReviewVerdict, got %s", jsonValueKind(s))
 	}
 	var raw struct {
-		AllMet         *bool             `json:"all_met"`
-		Summary        *string           `json:"summary"`
-		Acceptance     []json.RawMessage `json:"acceptance_criteria"`
-		BlockingIssues []string          `json:"blocking_issues"`
-		Suggestions    []string          `json:"suggestions"`
+		AllMet                  *bool                   `json:"all_met"`
+		Summary                 *string                 `json:"summary"`
+		Acceptance              []json.RawMessage       `json:"acceptance_criteria"`
+		BlockingIssues          []string                `json:"blocking_issues"`
+		BlockingClassifications []ReviewIssueAssessment `json:"blocking_issue_assessments"`
+		Suggestions             []string                `json:"suggestions"`
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(s), &fields); err != nil {
@@ -1916,11 +2159,12 @@ func decodeReviewVerdictObject(data []byte) (*ReviewVerdict, error) {
 		return nil, fmt.Errorf("missing required field suggestions")
 	}
 	v := &ReviewVerdict{
-		AllMet:         *raw.AllMet,
-		Summary:        strings.TrimSpace(*raw.Summary),
-		Acceptance:     []ACAssessment{},
-		BlockingIssues: raw.BlockingIssues,
-		Suggestions:    raw.Suggestions,
+		AllMet:                  *raw.AllMet,
+		Summary:                 strings.TrimSpace(*raw.Summary),
+		Acceptance:              []ACAssessment{},
+		BlockingIssues:          cleanStringList(raw.BlockingIssues),
+		BlockingClassifications: cleanReviewIssueAssessments(raw.BlockingClassifications),
+		Suggestions:             cleanStringList(raw.Suggestions),
 	}
 	for i, item := range raw.Acceptance {
 		var ac struct {
