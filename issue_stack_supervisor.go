@@ -145,7 +145,12 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		s.finalValidationFollowUpPlans(stack, now)...,
 	)
 	if err := s.createFollowUpIssues(ctx, stack, report.HardeningTickets, &report, now); err != nil {
-		return IssueStackReconcileResult{}, err
+		// Follow-up issue creation is a best-effort side effect. A GitHub
+		// failure here must not abort the tick or drop recovered node state
+		// (e.g. a node just marked complete after a manual-validation merge).
+		// Reserved signatures are already persisted and are idempotently
+		// retried on the next reconcile, so record the failure and continue.
+		s.recordFollowUpFailure(stack, err, &report, now)
 	}
 	s.propagateBlockedDependents(stack, &report, now)
 	if !isTerminalIssueStackStatus(stack.Status) {
@@ -835,6 +840,29 @@ func (s IssueStackSupervisor) createFollowUpIssues(ctx context.Context, stack *I
 	return nil
 }
 
+// nodeManuallyValidated reports whether the operator manually validated and
+// merged a node's PR via the manual-merge recovery path. Findings on such
+// nodes are considered accepted, so the supervisor stops re-filing follow-ups.
+func (s IssueStackSupervisor) nodeManuallyValidated(stack *IssueStack, nodeID string) bool {
+	return s.hasAudit(stack, IssueStackAuditManualMergeRecovery, nodeID, "")
+}
+
+// recordFollowUpFailure downgrades a follow-up issue creation error to a
+// non-fatal, operator-visible signal. The reconcile tick continues so that
+// recovered node state is persisted and the failure is retried idempotently.
+func (s IssueStackSupervisor) recordFollowUpFailure(stack *IssueStack, err error, report *SupervisorReport, now time.Time) {
+	if err == nil {
+		return
+	}
+	reason := "follow-up issue creation failed; will retry on next reconcile: " + err.Error()
+	key := auditKey(IssueStackAuditFollowUpIssue, "", "creation-failed")
+	s.auditOnce(stack, IssueStackAuditFollowUpIssue, "", key, reason, now)
+	report.Decisions = append(report.Decisions, SupervisorDecision{
+		Type: SupervisorDecisionHumanInput, Action: SupervisorRecoveryRequestHumanInput,
+		Repo: stack.Repo, Severity: "warning", Reason: reason, CreatedAt: now,
+	})
+}
+
 func (s IssueStackSupervisor) reconcilePendingFollowUpIssue(ctx context.Context, stack *IssueStack, existing *IssueStackFollowUpIssue, plan HardeningTicketPlan, report *SupervisorReport, now time.Time) error {
 	signature := strings.TrimSpace(plan.Signature)
 	repo := firstNonEmptyIntake(existing.Repo, plan.Repo, stack.Repo)
@@ -951,6 +979,13 @@ func (s IssueStackSupervisor) finalValidationFollowUpPlans(stack *IssueStack, no
 	}
 	for _, node := range stack.Nodes {
 		if strings.TrimSpace(node.PipelineID) == "" {
+			continue
+		}
+		if s.nodeManuallyValidated(stack, node.ID) {
+			// The operator manually validated this node's PR and admin-merged it
+			// into the feature branch, so its prior review/QA findings are
+			// resolved. Re-filing follow-up issues for them would block the stack
+			// on findings the operator already accepted.
 			continue
 		}
 		st, ok := s.PipelineStore.ReadState(node.PipelineID)
