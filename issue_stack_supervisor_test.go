@@ -126,6 +126,82 @@ func TestIssueStackSupervisorFailedUpstreamBlocksDependent(t *testing.T) {
 	}
 }
 
+func TestIssueStackSupervisorRecoversBlockedManualReviewNodeAfterManualMerge(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	starter := &fakePipelineStarter{ids: []string{"pipe-88", "pipe-89"}}
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{}}
+	gh := &fakeIssueStackGitHub{}
+	supervisor := issueStackSupervisorForTest(store, states, starter, gh, now)
+
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	states.states["pipe-88"] = &PipelineState{
+		ID: "pipe-88", Repo: stack.Repo, Issue: 88, Status: PipelineStatusManualReview,
+		Stage: "review", FailureKind: PipelineFailureProviderOutput, Error: "provider output malformed",
+		PRNumber: 10, PRURL: "https://github.com/teslashibe/agent-pipeline-go/pull/10", UpdatedAt: now.Add(time.Minute),
+	}
+	blocked, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if node := issueStackNodeByID(blocked.State, "teslashibe/agent-pipeline-go#89"); node == nil || node.Status != IssueStackNodeBlocked {
+		t.Fatalf("dependent before recovery = %#v", node)
+	}
+
+	pr := issueStackPassingPR(10, stack.FeatureBranch)
+	pr.Merged = true
+	pr.MergeSHA = "manual-merge-10"
+	gh.prs = map[int]*IssueStackPREvidence{10: pr}
+	recovered, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("third Reconcile: %v", err)
+	}
+	firstNode := issueStackNodeByID(recovered.State, "teslashibe/agent-pipeline-go#88")
+	secondNode := issueStackNodeByID(recovered.State, "teslashibe/agent-pipeline-go#89")
+	if firstNode == nil || firstNode.Status != IssueStackNodeCompleted || !firstNode.Merged || firstNode.MergedBranch != stack.FeatureBranch || firstNode.MergeState != "manual-merge-10" {
+		t.Fatalf("first node after recovery = %#v", firstNode)
+	}
+	if secondNode == nil || secondNode.Status != IssueStackNodeRunning || secondNode.BlockingReason != "" {
+		t.Fatalf("dependent after recovery = %#v", secondNode)
+	}
+	if len(gh.mergeCalls) != 0 {
+		t.Fatalf("manual recovery called merge: %#v", gh.mergeCalls)
+	}
+	if !issueStackHasAudit(recovered.State, IssueStackAuditManualMergeRecovery) || !issueStackAuditBodyContains(recovered.State, IssueStackAuditManualMergeRecovery, "manually validated PR already merged") {
+		t.Fatalf("manual recovery audit missing: %#v", recovered.State.AuditEvents)
+	}
+}
+
+func TestIssueStackSupervisorRecoversFailedProviderOutputNodeAfterManualMerge(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	failedAt := now.Add(time.Minute)
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status: IssueStackNodeFailed, PRNumber: 10, PRURL: "https://github.com/teslashibe/agent-pipeline-go/pull/10",
+		Error: "manual-review/provider-output failure requires human input", BlockingReason: "manual-review/provider-output failure requires human input",
+	}, failedAt); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+	pr := issueStackPassingPR(10, stack.FeatureBranch)
+	pr.Merged = true
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{10: pr}}
+	store := newMemoryIssueStackStore(stack)
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	node := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#88")
+	if node == nil || node.Status != IssueStackNodeCompleted || !node.Merged {
+		t.Fatalf("node after recovery = %#v", node)
+	}
+}
+
 func TestIssueStackSupervisorPausedResumeIsIdempotent(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
@@ -339,6 +415,89 @@ func TestIssueStackSupervisorAlreadyMergedWrongBranchDoesNotUnblockDependent(t *
 	}
 	if len(starter.configs) != 0 || len(gh.mergeCalls) != 0 {
 		t.Fatalf("starter configs=%#v merge calls=%#v", starter.configs, gh.mergeCalls)
+	}
+}
+
+func TestIssueStackSupervisorManualMergeRecoveryRequiresFeatureBranch(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status: IssueStackNodeBlocked, PRNumber: 10, BlockingReason: "manual-review/provider-output failure requires human input",
+	}, now); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+	pr := issueStackPassingPR(10, "main")
+	pr.Merged = true
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{10: pr}}
+	supervisor := issueStackSupervisorForTest(newMemoryIssueStackStore(stack), &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	node := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#88")
+	if node == nil || node.Status == IssueStackNodeCompleted || node.Merged {
+		t.Fatalf("node = %#v", node)
+	}
+	if len(gh.mergeCalls) != 0 {
+		t.Fatalf("merge calls = %#v", gh.mergeCalls)
+	}
+	if node.BlockingReason == "" || !strings.Contains(node.BlockingReason, "base branch") {
+		t.Fatalf("blocking reason = %q", node.BlockingReason)
+	}
+}
+
+func TestIssueStackSupervisorManualMergeRecoveryRequiresLinkedIssueEvidence(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status: IssueStackNodeBlocked, PRNumber: 10, BlockingReason: "manual-review/provider-output failure requires human input",
+	}, now); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+	pr := issueStackPassingPR(10, stack.FeatureBranch)
+	pr.Merged = true
+	pr.LinkedIssue = 0
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{10: pr}}
+	supervisor := issueStackSupervisorForTest(newMemoryIssueStackStore(stack), &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	node := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#88")
+	if node == nil || node.Status == IssueStackNodeCompleted || node.Merged {
+		t.Fatalf("node = %#v", node)
+	}
+	if node.BlockingReason == "" || !strings.Contains(node.BlockingReason, "linked") {
+		t.Fatalf("blocking reason = %q", node.BlockingReason)
+	}
+}
+
+func TestIssueStackSupervisorManualMergeRecoveryRequiresRemainingGates(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status: IssueStackNodeBlocked, PRNumber: 10, BlockingReason: "manual-review/provider-output failure requires human input",
+	}, now); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+	pr := issueStackPassingPR(10, stack.FeatureBranch)
+	pr.Merged = true
+	pr.CIStatus = "failed"
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{10: pr}}
+	supervisor := issueStackSupervisorForTest(newMemoryIssueStackStore(stack), &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	node := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#88")
+	if node == nil || node.Status == IssueStackNodeCompleted || node.Merged {
+		t.Fatalf("node = %#v", node)
+	}
+	if node.BlockingReason == "" || !strings.Contains(node.BlockingReason, "failed") {
+		t.Fatalf("blocking reason = %q", node.BlockingReason)
 	}
 }
 
