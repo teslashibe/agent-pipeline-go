@@ -41,6 +41,7 @@ const (
 	IssueStackAuditBlock               = "block"
 	IssueStackAuditMergeGate           = "merge_gate"
 	IssueStackAuditMerge               = "merge"
+	IssueStackAuditManualMergeRecovery = "manual_merge_recovery"
 	IssueStackAuditFollowUpIssue       = "follow_up_issue"
 	IssueStackAuditSkipped             = "skipped"
 	IssueStackAuditFinalValidation     = "final_validation"
