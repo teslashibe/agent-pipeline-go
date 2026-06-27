@@ -338,6 +338,8 @@ func ClassifySupervisorFailure(st *PipelineState, cfg SupervisorConfig) FailureC
 	}
 	fc := FailureClassification{Repo: st.Repo, Issue: st.Issue, PipelineID: st.ID, Stage: st.Stage}
 	switch {
+	case (st.Status == PipelineStatusCompleted || st.Status == PipelineStatusRecovered) && st.Review != nil && st.Review.AllMet:
+		return FailureClassification{}
 	case st.Status == PipelineStatusRunning && cfg.Now.Sub(st.UpdatedAt) > cfg.StaleAfter:
 		fc.FailureClass = SupervisorFailureStaleWorker
 		fc.RecoveryAction = SupervisorRecoveryRetryWorker

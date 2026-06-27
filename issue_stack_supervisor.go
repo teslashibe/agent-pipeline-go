@@ -264,16 +264,6 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 			Status: st.Status, Stage: st.Stage, PRNumber: st.PRNumber, UpdatedAt: st.UpdatedAt,
 		})
 		switch {
-		case st.Status == PipelineStatusRunning && node.Status == IssueStackNodeBlocked:
-			node.Status = IssueStackNodeRunning
-			node.Error = ""
-			node.BlockingReason = ""
-			node.CompletedAt = nil
-			stack.appendAudit(IssueStackAuditNodeStatusChange, node.ID, "", node.Status, "blocked node refreshed from running child pipeline", now)
-		case st.FailureKind == PipelineFailureProviderOutput || st.Status == PipelineStatusManualReview:
-			s.blockNode(stack, node.ID, "manual-review/provider-output failure requires human input", report, now)
-		case st.Status == PipelineStatusFailed || st.Status == PipelineStatusCancelled:
-			s.blockNode(stack, node.ID, firstNonEmptyIntake(st.Error, st.Status, "pipeline failed"), report, now)
 		case st.Status == PipelineStatusCompleted || st.Status == PipelineStatusRecovered:
 			if node.PRNumber <= 0 {
 				node.MergeState = "blocked"
@@ -284,6 +274,16 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 				node.Error = ""
 				node.BlockingReason = ""
 			}
+		case st.Status == PipelineStatusRunning && node.Status == IssueStackNodeBlocked:
+			node.Status = IssueStackNodeRunning
+			node.Error = ""
+			node.BlockingReason = ""
+			node.CompletedAt = nil
+			stack.appendAudit(IssueStackAuditNodeStatusChange, node.ID, "", node.Status, "blocked node refreshed from running child pipeline", now)
+		case st.FailureKind == PipelineFailureProviderOutput || st.Status == PipelineStatusManualReview:
+			s.blockNode(stack, node.ID, "manual-review/provider-output failure requires human input", report, now)
+		case st.Status == PipelineStatusFailed || st.Status == PipelineStatusCancelled:
+			s.blockNode(stack, node.ID, firstNonEmptyIntake(st.Error, st.Status, "pipeline failed"), report, now)
 		}
 	}
 }
@@ -408,8 +408,13 @@ func (s IssueStackSupervisor) manualMergeRecoveryCandidate(stack *IssueStack, no
 		return false
 	}
 	if s.PipelineStore != nil && strings.TrimSpace(node.PipelineID) != "" {
-		if st, ok := s.PipelineStore.ReadState(node.PipelineID); ok && manualMergeRecoveryPipelineState(st) {
-			return true
+		if st, ok := s.PipelineStore.ReadState(node.PipelineID); ok {
+			if (st.Status == PipelineStatusCompleted || st.Status == PipelineStatusRecovered) && st.Review != nil && st.Review.AllMet {
+				return false
+			}
+			if manualMergeRecoveryPipelineState(st) {
+				return true
+			}
 		}
 	}
 	text := strings.ToLower(strings.Join([]string{node.BlockingReason, node.Error, node.MergeState}, " "))
@@ -418,6 +423,9 @@ func (s IssueStackSupervisor) manualMergeRecoveryCandidate(stack *IssueStack, no
 
 func manualMergeRecoveryPipelineState(st *PipelineState) bool {
 	if st == nil {
+		return false
+	}
+	if (st.Status == PipelineStatusCompleted || st.Status == PipelineStatusRecovered) && st.Review != nil && st.Review.AllMet {
 		return false
 	}
 	if st.FailureKind == PipelineFailureProviderOutput || st.Status == PipelineStatusManualReview {

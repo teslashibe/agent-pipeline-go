@@ -778,6 +778,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		}
 		store.mu.Lock()
 		state.Review = verdict
+		clearReviewFailureDiagnostics(state)
 		reviewedAt := time.Now()
 		appendReviewHistory(state, verdict, iter, reviewedAt)
 		if reviewResult != nil {
@@ -865,6 +866,18 @@ func summarizePipelineChecks(verdict *ReviewVerdict, now time.Time) *PipelineChe
 		Failed:         true,
 		EvaluatedAt:    now,
 		BlockingReason: reason,
+	}
+}
+
+func clearReviewFailureDiagnostics(state *PipelineState) {
+	if state == nil {
+		return
+	}
+	if state.FailureKind == PipelineFailureProviderOutput {
+		state.FailureKind = ""
+	}
+	if state.ReviewOutput != nil && state.ReviewOutput.FailureKind == PipelineFailureProviderOutput {
+		state.ReviewOutput = nil
 	}
 }
 

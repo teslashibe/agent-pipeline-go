@@ -65,6 +65,35 @@ func TestIssueStackSupervisorHappyPathTargetsFeatureBranchAndStartsDependentAfte
 	}
 }
 
+func TestIssueStackSupervisorCompletedPipelineIgnoresStaleProviderOutputFailure(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	starter := &fakePipelineStarter{ids: []string{"pipe-88", "pipe-89"}}
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{}}
+	gh := &fakeIssueStackGitHub{
+		prs:    map[int]*IssueStackPREvidence{10: issueStackPassingPR(10, stack.FeatureBranch)},
+		merges: map[int]*IssueStackMergeEvidence{10: {Merged: true, SHA: "merge-10", PRNumber: 10}},
+	}
+	supervisor := issueStackSupervisorForTest(store, states, starter, gh, now)
+
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	state := completedPipelineState("pipe-88", 88, 10, now.Add(time.Minute))
+	state.FailureKind = PipelineFailureProviderOutput
+	state.ReviewOutput = &ReviewOutputDiagnostics{FailureKind: PipelineFailureProviderOutput, Status: PipelineStatusManualReview}
+	states.states["pipe-88"] = state
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	firstNode := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#88")
+	if firstNode == nil || firstNode.Status != IssueStackNodeCompleted || !firstNode.Merged {
+		t.Fatalf("first node = %#v", firstNode)
+	}
+}
+
 func TestIssueStackSupervisorDependencyBlockDoesNotStartDependent(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)

@@ -94,6 +94,23 @@ func TestAppendReviewHistoryComputesDeltas(t *testing.T) {
 	}
 }
 
+func TestClearReviewFailureDiagnosticsClearsStaleProviderOutput(t *testing.T) {
+	t.Parallel()
+
+	state := &PipelineState{
+		FailureKind: PipelineFailureProviderOutput,
+		ReviewOutput: &ReviewOutputDiagnostics{
+			FailureKind: PipelineFailureProviderOutput,
+			Status:      PipelineStatusManualReview,
+			LastError:   "old malformed output",
+		},
+	}
+	clearReviewFailureDiagnostics(state)
+	if state.FailureKind != "" || state.ReviewOutput != nil {
+		t.Fatalf("state = %#v", state)
+	}
+}
+
 func nowForReviewHistoryTest() time.Time {
 	return time.Date(2026, 6, 27, 12, 0, 0, 0, time.UTC)
 }
