@@ -343,6 +343,8 @@ func ClassifySupervisorFailure(st *PipelineState, cfg SupervisorConfig) FailureC
 		fc.RecoveryAction = SupervisorRecoveryRetryWorker
 		fc.HardeningEligible = true
 		fc.Reason = "pipeline has not updated within stale threshold"
+	case st.Status == PipelineStatusRunning:
+		return FailureClassification{}
 	case st.Status == PipelineStatusPaused:
 		fc.FailureClass = SupervisorFailureUnknown
 		fc.RecoveryAction = SupervisorRecoveryResumeWorker

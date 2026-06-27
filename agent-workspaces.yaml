@@ -20,7 +20,7 @@ workspaces:
     pipeline:
       provider: codex
       base_branch: main
-      max_review_iterations: 3
+      max_review_iterations: 5
     release:
       auto_release: false
       require_approval: true
@@ -50,7 +50,7 @@ workspaces:
     pipeline:
       provider: codex
       base_branch: main
-      max_review_iterations: 3
+      max_review_iterations: 5
     release:
       auto_release: false
       require_approval: true

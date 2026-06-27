@@ -126,6 +126,58 @@ func TestIssueStackSupervisorFailedUpstreamBlocksDependent(t *testing.T) {
 	}
 }
 
+func TestIssueStackSupervisorRefreshesBlockedNodeWithRunningPipeline(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status:         IssueStackNodeBlocked,
+		PRNumber:       10,
+		BlockingReason: "review findings require another fix pass",
+		Error:          "review findings require another fix pass",
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+	store := newMemoryIssueStackStore(stack)
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": {
+			ID: "pipe-88", Repo: stack.Repo, Issue: 88, Status: PipelineStatusRunning,
+			Stage: "fix", Iteration: 2, PRNumber: 10, UpdatedAt: now.Add(2 * time.Minute),
+		},
+	}}
+	gh := &fakeIssueStackGitHub{
+		prs:    map[int]*IssueStackPREvidence{10: issueStackPassingPR(10, stack.FeatureBranch)},
+		merges: map[int]*IssueStackMergeEvidence{10: {Merged: true, SHA: "merge-10", PRNumber: 10}},
+	}
+	supervisor := issueStackSupervisorForTest(store, states, &fakePipelineStarter{}, gh, now)
+
+	refreshed, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	firstNode := issueStackNodeByID(refreshed.State, "teslashibe/agent-pipeline-go#88")
+	if firstNode == nil || firstNode.Status != IssueStackNodeRunning || firstNode.BlockingReason != "" || firstNode.Error != "" {
+		t.Fatalf("first node after running refresh = %#v", firstNode)
+	}
+	if !issueStackAuditBodyContains(refreshed.State, IssueStackAuditNodeStatusChange, "blocked node refreshed from running child pipeline") {
+		t.Fatalf("refresh audit missing: %#v", refreshed.State.AuditEvents)
+	}
+
+	states.states["pipe-88"] = completedPipelineState("pipe-88", 88, 10, now.Add(3*time.Minute))
+	merged, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	firstNode = issueStackNodeByID(merged.State, "teslashibe/agent-pipeline-go#88")
+	secondNode := issueStackNodeByID(merged.State, "teslashibe/agent-pipeline-go#89")
+	if firstNode == nil || firstNode.Status != IssueStackNodeCompleted || !firstNode.Merged || firstNode.MergedBranch != stack.FeatureBranch {
+		t.Fatalf("first node after merge = %#v", firstNode)
+	}
+	if secondNode == nil || secondNode.Status != IssueStackNodeRunning {
+		t.Fatalf("dependent after merge = %#v", secondNode)
+	}
+}
+
 func TestIssueStackSupervisorRecoversBlockedManualReviewNodeAfterManualMerge(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)

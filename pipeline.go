@@ -424,7 +424,7 @@ func defaultConfig(cfg *PipelineConfig) {
 	}
 	cfg.Provider = normalizeProvider(cfg.Provider)
 	if cfg.MaxReviewIterations <= 0 {
-		cfg.MaxReviewIterations = 3
+		cfg.MaxReviewIterations = 5
 	}
 	if cfg.StageTimeout <= 0 {
 		cfg.StageTimeout = 60 * time.Minute

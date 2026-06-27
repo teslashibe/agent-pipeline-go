@@ -85,6 +85,19 @@ func TestClassifySupervisorFailureChoosesRecoveryActions(t *testing.T) {
 	}
 }
 
+func TestClassifySupervisorFailureIgnoresActiveRunningCheckFailures(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 22, 12, 0, 0, 0, time.UTC)
+	got := ClassifySupervisorFailure(&PipelineState{
+		ID: "p-running", Repo: "o/r", Issue: 5, Status: PipelineStatusRunning, Stage: "fix",
+		UpdatedAt: now.Add(-time.Minute),
+		Checks:    &PipelineCheckSummary{Status: "failed", Failed: true, BlockingReason: "review findings require another fix pass"},
+	}, SupervisorConfig{Now: now, StaleAfter: 30 * time.Minute})
+	if got != (FailureClassification{}) {
+		t.Fatalf("classification = %#v, want no failure while pipeline is still running", got)
+	}
+}
+
 func TestEvaluatePRMergeGateBlocksUnsafePRs(t *testing.T) {
 	t.Parallel()
 	gate := EvaluatePRMergeGate(PRGateInput{

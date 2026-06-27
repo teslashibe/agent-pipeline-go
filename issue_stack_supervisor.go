@@ -245,7 +245,7 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 	}
 	for i := range stack.Nodes {
 		node := &stack.Nodes[i]
-		if strings.TrimSpace(node.PipelineID) == "" || node.Status == IssueStackNodeCompleted || node.Status == IssueStackNodeFailed || node.Status == IssueStackNodeBlocked {
+		if strings.TrimSpace(node.PipelineID) == "" || node.Status == IssueStackNodeCompleted || node.Status == IssueStackNodeFailed {
 			continue
 		}
 		st, ok := s.PipelineStore.ReadState(node.PipelineID)
@@ -264,6 +264,12 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 			Status: st.Status, Stage: st.Stage, PRNumber: st.PRNumber, UpdatedAt: st.UpdatedAt,
 		})
 		switch {
+		case st.Status == PipelineStatusRunning && node.Status == IssueStackNodeBlocked:
+			node.Status = IssueStackNodeRunning
+			node.Error = ""
+			node.BlockingReason = ""
+			node.CompletedAt = nil
+			stack.appendAudit(IssueStackAuditNodeStatusChange, node.ID, "", node.Status, "blocked node refreshed from running child pipeline", now)
 		case st.FailureKind == PipelineFailureProviderOutput || st.Status == PipelineStatusManualReview:
 			s.blockNode(stack, node.ID, "manual-review/provider-output failure requires human input", report, now)
 		case st.Status == PipelineStatusFailed || st.Status == PipelineStatusCancelled:
