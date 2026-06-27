@@ -521,6 +521,40 @@ func TestIssueStackSupervisorClearsStaleDependencyBlockWhenDependencyMerged(t *t
 	}
 }
 
+func TestIssueStackSupervisorRevivesBlockedStackAfterDependencyBlockClears(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	stack.Status = IssueStackStatusBlocked
+	merged := true
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status: IssueStackNodeCompleted, Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: "merge-88",
+	}, now); err != nil {
+		t.Fatalf("mark dependency complete: %v", err)
+	}
+	dependent := issueStackNodeByIDMutable(stack, "teslashibe/agent-pipeline-go#89")
+	if dependent == nil {
+		t.Fatal("missing dependent")
+	}
+	dependent.Status = IssueStackNodeBlocked
+	dependent.BlockingReason = "dependency teslashibe/agent-pipeline-go#88 blocked: old review blocker"
+	store := newMemoryIssueStackStore(stack)
+	starter := &fakePipelineStarter{ids: []string{"pipe-89"}}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{}, starter, &fakeIssueStackGitHub{}, now)
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	updated := result.State
+	if updated.Status != IssueStackStatusRunning {
+		t.Fatalf("stack status = %s", updated.Status)
+	}
+	dependent = issueStackNodeByIDMutable(updated, "teslashibe/agent-pipeline-go#89")
+	if dependent == nil || dependent.Status != IssueStackNodeRunning || dependent.PipelineID != "pipe-89" {
+		t.Fatalf("dependent = %#v", dependent)
+	}
+}
+
 func TestIssueStackSupervisorAlreadyMergedWrongBranchDoesNotUnblockDependent(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)

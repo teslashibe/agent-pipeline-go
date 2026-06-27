@@ -153,6 +153,7 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		s.recordFollowUpFailure(stack, err, &report, now)
 	}
 	s.propagateBlockedDependents(stack, &report, now)
+	updateIssueStackStatus(stack, now)
 	if !isTerminalIssueStackStatus(stack.Status) {
 		if err := s.startRunnable(ctx, stack, &report, now); err != nil {
 			return IssueStackReconcileResult{}, err
