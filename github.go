@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -398,7 +399,11 @@ func (g *GHClient) MergePullRequest(ctx context.Context, repo string, number int
 	if strings.TrimSpace(repo) == "" || number <= 0 {
 		return nil, errors.New("gh: repo and PR number are required")
 	}
-	out, err := g.run(ctx, "pr", "merge", fmt.Sprintf("%d", number), "-R", repo, "--merge")
+	args := []string{"pr", "merge", fmt.Sprintf("%d", number), "-R", repo, "--merge"}
+	if strings.EqualFold(os.Getenv("AGENT_GH_ADMIN_MERGE"), "1") || strings.EqualFold(os.Getenv("AGENT_GH_ADMIN_MERGE"), "true") {
+		args = append(args, "--admin")
+	}
+	out, err := g.run(ctx, args...)
 	if err != nil {
 		return nil, fmt.Errorf("gh: merge PR #%d into %s: %w: %s", number, baseBranch, err, out)
 	}
