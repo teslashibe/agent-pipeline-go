@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	pipeline "github.com/teslashibe/agent-pipeline-go"
 )
@@ -160,7 +162,17 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer, 
 }
 
 func defaultServiceFactory(stateDir string) stackService {
-	return pipeline.IssueStackService{Store: pipeline.NewIssueStackDiskStoreAt(stateDir)}
+	svc := pipeline.IssueStackService{Store: pipeline.NewIssueStackDiskStoreAt(stateDir)}
+	// AGENT_STACK_TIMEOUT_SECONDS overrides the default per-call bound (5s),
+	// which is too tight when a single reconcile tick merges a PR and starts
+	// several child workers (git/gh ops can exceed 5s). Opt-in; unset keeps
+	// the default behavior.
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_TIMEOUT_SECONDS")); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+			svc.Timeout = time.Duration(secs) * time.Second
+		}
+	}
+	return svc
 }
 
 func writeResult(stdout, stderr io.Writer, result any, err error) int {

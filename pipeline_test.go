@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func validReviewVerdictJSON(summary string, allMet bool) string {
@@ -36,6 +37,82 @@ func TestParseReviewVerdictResultStructuredAndFallback(t *testing.T) {
 	if v.AllMet || v.Summary != "fix" {
 		t.Fatalf("fallback verdict = %#v", v)
 	}
+}
+
+func TestParseReviewVerdictAcceptsBlockerClassifications(t *testing.T) {
+	t.Parallel()
+
+	raw := `{
+		"all_met": false,
+		"summary": "one blocker remains",
+		"acceptance_criteria": [{"criterion":"AC 1","met":false,"reason":"edge case remains"}],
+		"blocking_issues": ["AC 1 needs work"],
+		"blocking_issue_assessments": [{"issue":"AC 1 needs work","classification":"newly_discovered","reason":"narrower subcase"}],
+		"suggestions": []
+	}`
+	v, err := parseReviewVerdict(raw)
+	if err != nil {
+		t.Fatalf("parse verdict: %v", err)
+	}
+	if len(v.BlockingClassifications) != 1 || v.BlockingClassifications[0].Classification != "newly_discovered" {
+		t.Fatalf("classifications = %#v", v.BlockingClassifications)
+	}
+}
+
+func TestAppendReviewHistoryComputesDeltas(t *testing.T) {
+	t.Parallel()
+
+	state := &PipelineState{}
+	appendReviewHistory(state, &ReviewVerdict{
+		Summary:        "first",
+		BlockingIssues: []string{"old blocker", "still blocker"},
+	}, 1, nowForReviewHistoryTest())
+	appendReviewHistory(state, &ReviewVerdict{
+		Summary:        "second",
+		BlockingIssues: []string{"still blocker", "new blocker", "regressed blocker"},
+		BlockingClassifications: []ReviewIssueAssessment{{
+			Issue:          "regressed blocker",
+			Classification: "regression",
+		}},
+	}, 2, nowForReviewHistoryTest())
+
+	if len(state.ReviewHistory) != 2 {
+		t.Fatalf("history len = %d", len(state.ReviewHistory))
+	}
+	delta := state.ReviewHistory[1].Delta
+	if got := strings.Join(delta.Fixed, ","); got != "old blocker" {
+		t.Fatalf("fixed = %q", got)
+	}
+	if got := strings.Join(delta.StillFailing, ","); got != "still blocker" {
+		t.Fatalf("still failing = %q", got)
+	}
+	if got := strings.Join(delta.NewlyDiscovered, ","); got != "new blocker" {
+		t.Fatalf("newly discovered = %q", got)
+	}
+	if got := strings.Join(delta.Regressed, ","); got != "regressed blocker" {
+		t.Fatalf("regressed = %q", got)
+	}
+}
+
+func TestClearReviewFailureDiagnosticsClearsStaleProviderOutput(t *testing.T) {
+	t.Parallel()
+
+	state := &PipelineState{
+		FailureKind: PipelineFailureProviderOutput,
+		ReviewOutput: &ReviewOutputDiagnostics{
+			FailureKind: PipelineFailureProviderOutput,
+			Status:      PipelineStatusManualReview,
+			LastError:   "old malformed output",
+		},
+	}
+	clearReviewFailureDiagnostics(state)
+	if state.FailureKind != "" || state.ReviewOutput != nil {
+		t.Fatalf("state = %#v", state)
+	}
+}
+
+func nowForReviewHistoryTest() time.Time {
+	return time.Date(2026, 6, 27, 12, 0, 0, 0, time.UTC)
 }
 
 func TestParseReviewVerdictExtractsProseWrappedJSON(t *testing.T) {

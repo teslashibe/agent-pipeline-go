@@ -153,7 +153,8 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		s.recordFollowUpFailure(stack, err, &report, now)
 	}
 	s.propagateBlockedDependents(stack, &report, now)
-	if !isTerminalIssueStackStatus(stack.Status) {
+	updateIssueStackStatus(stack, now)
+	if stack.Status != IssueStackStatusCompleted && stack.Status != IssueStackStatusFailed && stack.Status != IssueStackStatusCancelled {
 		if err := s.startRunnable(ctx, stack, &report, now); err != nil {
 			return IssueStackReconcileResult{}, err
 		}
@@ -245,7 +246,7 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 	}
 	for i := range stack.Nodes {
 		node := &stack.Nodes[i]
-		if strings.TrimSpace(node.PipelineID) == "" || node.Status == IssueStackNodeCompleted || node.Status == IssueStackNodeFailed || node.Status == IssueStackNodeBlocked {
+		if strings.TrimSpace(node.PipelineID) == "" || node.Status == IssueStackNodeCompleted || node.Status == IssueStackNodeFailed {
 			continue
 		}
 		st, ok := s.PipelineStore.ReadState(node.PipelineID)
@@ -264,10 +265,6 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 			Status: st.Status, Stage: st.Stage, PRNumber: st.PRNumber, UpdatedAt: st.UpdatedAt,
 		})
 		switch {
-		case st.FailureKind == PipelineFailureProviderOutput || st.Status == PipelineStatusManualReview:
-			s.blockNode(stack, node.ID, "manual-review/provider-output failure requires human input", report, now)
-		case st.Status == PipelineStatusFailed || st.Status == PipelineStatusCancelled:
-			s.blockNode(stack, node.ID, firstNonEmptyIntake(st.Error, st.Status, "pipeline failed"), report, now)
 		case st.Status == PipelineStatusCompleted || st.Status == PipelineStatusRecovered:
 			if node.PRNumber <= 0 {
 				node.MergeState = "blocked"
@@ -278,6 +275,16 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 				node.Error = ""
 				node.BlockingReason = ""
 			}
+		case st.Status == PipelineStatusRunning && node.Status == IssueStackNodeBlocked:
+			node.Status = IssueStackNodeRunning
+			node.Error = ""
+			node.BlockingReason = ""
+			node.CompletedAt = nil
+			stack.appendAudit(IssueStackAuditNodeStatusChange, node.ID, "", node.Status, "blocked node refreshed from running child pipeline", now)
+		case st.FailureKind == PipelineFailureProviderOutput || st.Status == PipelineStatusManualReview:
+			s.blockNode(stack, node.ID, "manual-review/provider-output failure requires human input", report, now)
+		case st.Status == PipelineStatusFailed || st.Status == PipelineStatusCancelled:
+			s.blockNode(stack, node.ID, firstNonEmptyIntake(st.Error, st.Status, "pipeline failed"), report, now)
 		}
 	}
 }
@@ -402,8 +409,13 @@ func (s IssueStackSupervisor) manualMergeRecoveryCandidate(stack *IssueStack, no
 		return false
 	}
 	if s.PipelineStore != nil && strings.TrimSpace(node.PipelineID) != "" {
-		if st, ok := s.PipelineStore.ReadState(node.PipelineID); ok && manualMergeRecoveryPipelineState(st) {
-			return true
+		if st, ok := s.PipelineStore.ReadState(node.PipelineID); ok {
+			if (st.Status == PipelineStatusCompleted || st.Status == PipelineStatusRecovered) && st.Review != nil && st.Review.AllMet {
+				return false
+			}
+			if manualMergeRecoveryPipelineState(st) {
+				return true
+			}
 		}
 	}
 	text := strings.ToLower(strings.Join([]string{node.BlockingReason, node.Error, node.MergeState}, " "))
@@ -412,6 +424,9 @@ func (s IssueStackSupervisor) manualMergeRecoveryCandidate(stack *IssueStack, no
 
 func manualMergeRecoveryPipelineState(st *PipelineState) bool {
 	if st == nil {
+		return false
+	}
+	if (st.Status == PipelineStatusCompleted || st.Status == PipelineStatusRecovered) && st.Review != nil && st.Review.AllMet {
 		return false
 	}
 	if st.FailureKind == PipelineFailureProviderOutput || st.Status == PipelineStatusManualReview {
@@ -482,15 +497,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 			s.recordMergeGate(stack, node, false, "PR evidence is missing", report, now)
 			continue
 		}
-		gateInput := s.prGateInput(stack, node, st, evidence, now)
-		gate := EvaluatePRMergeGate(gateInput, SupervisorConfig{ExpectedBaseBranch: stack.FeatureBranch, Now: now, QARuntimePolicy: stack.Supervisor.QARuntimePolicy})
-		report.PRGates = append(report.PRGates, gate)
-		if !gate.Eligible {
-			s.recordMergeGate(stack, node, false, strings.Join(gate.BlockingReasons, "; "), report, now)
-			continue
-		}
-		s.recordMergeGate(stack, node, true, "PR passed supervisor merge gates", report, now)
-		if evidence != nil && evidence.Merged {
+		if evidence.Merged && strings.TrimSpace(evidence.BaseBranch) == stack.FeatureBranch {
 			merged := true
 			_ = SetIssueStackNodeStatus(stack, node.ID, IssueStackNodeUpdate{
 				Status: IssueStackNodeCompleted, PRNumber: node.PRNumber, PRURL: firstNonEmptyIntake(node.PRURL, evidence.URL),
@@ -499,6 +506,14 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 			s.auditOnce(stack, IssueStackAuditMerge, node.ID, auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber)), "PR already merged into feature branch", now)
 			continue
 		}
+		gateInput := s.prGateInput(stack, node, st, evidence, now)
+		gate := EvaluatePRMergeGate(gateInput, SupervisorConfig{ExpectedBaseBranch: stack.FeatureBranch, Now: now, QARuntimePolicy: stack.Supervisor.QARuntimePolicy})
+		report.PRGates = append(report.PRGates, gate)
+		if !gate.Eligible {
+			s.recordMergeGate(stack, node, false, strings.Join(gate.BlockingReasons, "; "), report, now)
+			continue
+		}
+		s.recordMergeGate(stack, node, true, "PR passed supervisor merge gates", report, now)
 		key := auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber))
 		if s.hasAudit(stack, IssueStackAuditMerge, node.ID, key) {
 			s.auditOnce(stack, IssueStackAuditSkipped, node.ID, auditKey(IssueStackAuditSkipped, node.ID, key), "merge already requested", now)
@@ -699,7 +714,7 @@ func (s IssueStackSupervisor) unblockRecoveredDependents(stack *IssueStack, repo
 	}
 	for i := range stack.Nodes {
 		node := &stack.Nodes[i]
-		if node.Status != IssueStackNodeBlocked || !dependencyBlockedReason(node.BlockingReason) {
+		if node.Status != IssueStackNodeBlocked || !staleDependencyBlockCandidate(node) {
 			continue
 		}
 		ready := true
@@ -730,6 +745,14 @@ func (s IssueStackSupervisor) unblockRecoveredDependents(stack *IssueStack, repo
 func dependencyBlockedReason(reason string) bool {
 	reason = strings.ToLower(strings.TrimSpace(reason))
 	return strings.HasPrefix(reason, "dependency ") && strings.Contains(reason, " blocked:")
+}
+
+func staleDependencyBlockCandidate(node *IssueStackNode) bool {
+	if node == nil {
+		return false
+	}
+	reason := strings.ToLower(strings.TrimSpace(strings.Join([]string{node.BlockingReason, node.Error}, " ")))
+	return strings.HasPrefix(reason, "dependency ") && (strings.Contains(reason, " blocked:") || strings.Contains(reason, " status is ") || strings.Contains(reason, " is not merged") || strings.Contains(reason, " merged into "))
 }
 
 func (s IssueStackSupervisor) blockNode(stack *IssueStack, nodeID, reason string, report *SupervisorReport, now time.Time) {
