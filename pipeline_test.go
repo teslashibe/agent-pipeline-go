@@ -1,7 +1,9 @@
 package pipeline
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -105,10 +107,109 @@ func TestClearReviewFailureDiagnosticsClearsStaleProviderOutput(t *testing.T) {
 			LastError:   "old malformed output",
 		},
 	}
-	clearReviewFailureDiagnostics(state)
+	clearReviewFailureDiagnostics(state, nil)
 	if state.FailureKind != "" || state.ReviewOutput != nil {
 		t.Fatalf("state = %#v", state)
 	}
+}
+
+func TestRecordReviewOutputFailureWritesArtifactAndCompactSample(t *testing.T) {
+	t.Parallel()
+
+	disk := NewDiskStoreAt(t.TempDir())
+	state := &PipelineState{ID: "pipe-artifact-1"}
+	fullRaw := strings.Repeat("verbose review prose that is not json ", 2000)
+	res := &StageResult{
+		Output: fullRaw,
+		ReviewOutput: &ReviewOutputDiagnostics{
+			FailureKind:       PipelineFailureProviderOutput,
+			Status:            PipelineStatusManualReview,
+			CombinedRaw:       fullRaw,
+			CombinedTruncated: true,
+			Attempts: []ReviewOutputAttempt{
+				{Name: "initial", Raw: fullRaw, Truncated: true, Error: "not json"},
+				{Name: "strict_retry", Raw: fullRaw, Truncated: true, Error: "not json"},
+			},
+			Recovery: &ReviewRecovery{Strategy: "none", CandidateCount: 0, RejectedReason: "no JSON object"},
+		},
+	}
+
+	recordReviewOutputFailure(state, res, errReviewVerdictForTest(), disk)
+
+	if state.ReviewOutput == nil {
+		t.Fatal("expected review diagnostics")
+	}
+	diag := state.ReviewOutput
+	if diag.RawArtifactPath == "" {
+		t.Fatal("expected raw artifact path")
+	}
+	if diag.CombinedRaw != "" {
+		t.Fatalf("combined raw should be cleared from state, got %d bytes", len(diag.CombinedRaw))
+	}
+	if diag.Sample == "" || len([]rune(diag.Sample)) > reviewRawSampleLimit {
+		t.Fatalf("sample length = %d, want 1..%d", len([]rune(diag.Sample)), reviewRawSampleLimit)
+	}
+	if !diag.SampleTruncated {
+		t.Fatal("expected sample to be truncated")
+	}
+	for _, attempt := range diag.Attempts {
+		if attempt.Raw != "" {
+			t.Fatalf("attempt raw should be cleared from state: %#v", attempt)
+		}
+	}
+	if !strings.Contains(diag.RecoveryHint, "agent_pipeline_resume pipe-artifact-1") {
+		t.Fatalf("recovery hint missing resume command: %q", diag.RecoveryHint)
+	}
+	if !strings.Contains(diag.RecoveryHint, diag.RawArtifactPath) {
+		t.Fatalf("recovery hint missing artifact path: %q", diag.RecoveryHint)
+	}
+	if len([]rune(state.ReviewRawOutput)) > reviewRawSampleLimit {
+		t.Fatalf("state.ReviewRawOutput length = %d, want <= %d", len([]rune(state.ReviewRawOutput)), reviewRawSampleLimit)
+	}
+
+	// The full raw output must be recoverable from the sidecar artifact.
+	data, err := os.ReadFile(diag.RawArtifactPath)
+	if err != nil {
+		t.Fatalf("read artifact: %v", err)
+	}
+	if string(data) != fullRaw {
+		t.Fatalf("artifact content mismatch: got %d bytes, want %d", len(data), len(fullRaw))
+	}
+
+	// Recovery clears diagnostics and removes the sidecar.
+	clearReviewFailureDiagnostics(state, disk)
+	if state.FailureKind != "" || state.ReviewOutput != nil {
+		t.Fatalf("diagnostics not cleared: %#v", state)
+	}
+	if _, err := os.Stat(diag.RawArtifactPath); !os.IsNotExist(err) {
+		t.Fatalf("expected artifact removed, stat err = %v", err)
+	}
+}
+
+func TestRecordReviewOutputFailureNilDiskSkipsArtifact(t *testing.T) {
+	t.Parallel()
+
+	state := &PipelineState{ID: "pipe-nil-disk"}
+	res := &StageResult{Output: "prose only, no json here"}
+
+	recordReviewOutputFailure(state, res, errReviewVerdictForTest(), nil)
+
+	if state.ReviewOutput == nil {
+		t.Fatal("expected review diagnostics")
+	}
+	if state.ReviewOutput.RawArtifactPath != "" {
+		t.Fatalf("expected no artifact path with nil disk, got %q", state.ReviewOutput.RawArtifactPath)
+	}
+	if state.ReviewOutput.Sample == "" {
+		t.Fatal("expected compact sample even without disk")
+	}
+	if !strings.Contains(state.ReviewOutput.RecoveryHint, "agent_pipeline_resume pipe-nil-disk") {
+		t.Fatalf("recovery hint missing resume command: %q", state.ReviewOutput.RecoveryHint)
+	}
+}
+
+func errReviewVerdictForTest() error {
+	return errors.New("could not parse ReviewVerdict JSON object after strict retry")
 }
 
 func nowForReviewHistoryTest() time.Time {
