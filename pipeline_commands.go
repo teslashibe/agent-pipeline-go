@@ -133,9 +133,7 @@ func HandlePipelineCommand(state *PipelineState, input PipelineCommandInput) (Pi
 		state.Error = firstNonEmptyIntake(strings.TrimSpace(input.Body), "paused from Slack")
 		recordPipelineEvent(state, PipelineEventPaused, state.Error, now)
 	case PipelineCommandCancel:
-		state.Status = "cancelled"
-		nowCopy := now
-		state.EndedAt = &nowCopy
+		markPipelineTerminal(state, PipelineStatusCancelled, "", now)
 		state.Error = firstNonEmptyIntake(strings.TrimSpace(input.Body), "cancelled from Slack")
 		recordPipelineEvent(state, PipelineEventCancelled, state.Error, now)
 		result.Cancel = true
@@ -146,10 +144,8 @@ func HandlePipelineCommand(state *PipelineState, input PipelineCommandInput) (Pi
 		recordPipelineEvent(state, PipelineEventStageChanged, "pipeline resume requested from Slack", now)
 		result.Resume = true
 	case PipelineCommandRecover:
-		state.Status = PipelineStatusRecovered
+		markPipelineTerminal(state, PipelineStatusRecovered, "", now)
 		state.Error = firstNonEmptyIntake(strings.TrimSpace(input.Body), "manual recovery recorded")
-		nowCopy := now
-		state.EndedAt = &nowCopy
 		state.Recovery = &PipelineRecovery{
 			Status:      PipelineStatusRecovered,
 			Actor:       input.Actor.GitHubLogin,
@@ -241,7 +237,7 @@ func EvaluatePipelineMergeEligibility(state *PipelineState, now time.Time) *Pipe
 	if state.PRNumber == 0 {
 		eligible = false
 		reason = "PR has not been opened"
-	} else if state.FailureKind == PipelineFailureProviderOutput || state.Status == PipelineStatusManualReview {
+	} else if pipelineNeedsManualReview(state) {
 		eligible = false
 		reason = "manual review required for provider-output failure"
 	} else if state.Review == nil {
