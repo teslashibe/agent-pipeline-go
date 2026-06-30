@@ -25,6 +25,12 @@ type stackService interface {
 
 type serviceFactory func(stateDir string) stackService
 
+type branchValidationService interface {
+	Validate(context.Context, pipeline.BranchValidationRequest) (*pipeline.BranchValidationReport, error)
+}
+
+type branchValidationFactory func(stateDir string) branchValidationService
+
 // cleanupService is the cleanup surface the CLI drives. It is an interface so
 // tests can supply a fake without touching git/gh.
 type cleanupService interface {
@@ -60,10 +66,10 @@ func (l *stringList) Set(value string) error {
 }
 
 func main() {
-	os.Exit(run(context.Background(), os.Args[1:], os.Stdout, os.Stderr, defaultServiceFactory))
+	os.Exit(run(context.Background(), os.Args[1:], os.Stdout, os.Stderr, defaultServiceFactory, defaultBranchValidationFactory))
 }
 
-func run(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory, newValidator branchValidationFactory) int {
 	// No-args and help variants print the workflow-grouped overview to stdout
 	// and exit 0 so a new operator can discover the happy path from --help.
 	if len(args) == 0 {
@@ -94,6 +100,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newServic
 		return runReconcile(ctx, args[1:], stdout, stderr, newService, finalValidateUsage)
 	case "cleanup":
 		return runCleanup(ctx, args[1:], stdout, stderr, newService)
+	case "validate-branch":
+		return runValidateBranch(ctx, args[1:], stdout, stderr, newValidator)
 	case "preflight":
 		return runPreflight(ctx, args[1:], stdout, stderr)
 	default:
@@ -202,6 +210,53 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer, 
 	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
 	result, err := newService(*stateDir).Reconcile(ctx, id)
 	return writeResult(stdout, stderr, result, err)
+}
+
+func runValidateBranch(ctx context.Context, args []string, stdout, stderr io.Writer, newValidator branchValidationFactory) int {
+	fs := flag.NewFlagSet("validate-branch", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var issues stringList
+	var focus stringList
+	var commands stringList
+	repo := fs.String("repo", "", "GitHub repo as owner/name")
+	repoDir := fs.String("repo-dir", "", "local repo checkout to validate")
+	featureBranch := fs.String("feature-branch", "", "feature branch/ref to validate")
+	baseBranch := fs.String("base-branch", "", "base branch/ref for comparison")
+	provider := fs.String("provider", "", "provider")
+	model := fs.String("model", "", "validation model alias")
+	stateDir := fs.String("state-dir", "", "branch validation report directory")
+	stageTimeoutMinutes := fs.Int("stage-timeout-minutes", 0, "validation stage timeout in minutes")
+	fs.Var(&issues, "issue", "issue ref owner/repo#number or number; repeatable")
+	fs.Var(&focus, "focus", "validation focus area; repeatable")
+	fs.Var(&commands, "command", "validation command to run; repeatable")
+	if err := fs.Parse(args); err != nil {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
+		return 2
+	}
+	req := pipeline.BranchValidationRequest{
+		RepoDir:    *repoDir,
+		Repo:       *repo,
+		FeatureRef: *featureBranch,
+		BaseRef:    *baseBranch,
+		Issues:     []string(issues),
+		FocusAreas: []string(focus),
+		Commands:   []string(commands),
+		Provider:   pipeline.Provider(*provider),
+		Model:      *model,
+		StateDir:   *stateDir,
+	}
+	if *stageTimeoutMinutes > 0 {
+		req.StageTimeout = time.Duration(*stageTimeoutMinutes) * time.Minute
+	}
+	report, err := newValidator(*stateDir).Validate(ctx, req)
+	return writeResult(stdout, stderr, report, err)
+}
+
+func defaultBranchValidationFactory(stateDir string) branchValidationService {
+	return pipeline.BranchValidationService{
+		GitHub: pipeline.NewGH(""),
+		Store:  pipeline.NewBranchValidationDiskStoreAt(stateDir),
+	}
 }
 
 func defaultServiceFactory(stateDir string) stackService {

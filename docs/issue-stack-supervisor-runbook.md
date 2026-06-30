@@ -377,6 +377,37 @@ Final PR body should include:
 - Residual risks.
 - Supervisor audit summary.
 
+## On-Demand Final Branch Validation
+
+The stack's built-in final loop is coupled to the DAG. For an on-demand,
+issue-list-driven gate you can run before any merge/tag/release, use the
+standalone validator:
+
+```bash
+agent-stack validate-branch \
+  --repo teslashibe/agent-pipeline-go \
+  --repo-dir "$AGENT_REPO_DIR" \
+  --feature-branch <feature-ref> \
+  --base-branch main \
+  --issue <owner/repo#number> [--issue <number> ...] \
+  --focus <area> --command "<validation command>" \
+  --state-dir "$AGENT_STATE_DIR/branch-validation"
+```
+
+The equivalent MCP tool is `agent_branch_validate`. The validator:
+
+- Runs adversarial and read-only — it makes no commits and edits no files.
+- Resolves the feature ref to a commit SHA and refuses to validate `main` after a
+  revert/merge unless `main` is the requested feature ref (drift guard).
+- Gathers each issue's title/body/acceptance criteria and audits the branch.
+- Returns a report that **starts with** `PASS`, `PASS WITH RISKS`, or `FAIL`,
+  with blocking findings (issue/file/risk/suggested fix), commands run, and an
+  issue-by-issue acceptance checklist.
+- Surfaces the report back to the caller (CLI stdout / MCP result) and persists a
+  copy under the state dir.
+
+Use it as the final gate before the final PR, merge, tag, or release handoff.
+
 ## Auto-Approval Policy
 
 Do not bypass approval unless the user explicitly authorizes admin or auto-approval for the current run.

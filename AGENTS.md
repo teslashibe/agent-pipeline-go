@@ -28,6 +28,10 @@ boundary.
 - The v1.2.0 stack runner exists under `cmd/agent-stack` and is the preferred
   path for related issues, issue DAGs, feature-branch stacks, final validation,
   and release handoff.
+- For an on-demand final gate, `agent-stack validate-branch` (and the
+  `agent_branch_validate` MCP tool) runs an adversarial, read-only validation of
+  a feature branch against a list of GitHub issues and returns a
+  `PASS`/`PASS WITH RISKS`/`FAIL` report before merge/tag/release.
 - For live pipeline operation, read the project Cursor skill at
   [`.cursor/skills/agent-pipeline-supervisor/SKILL.md`](./.cursor/skills/agent-pipeline-supervisor/SKILL.md).
 - For full operator commands and recovery details, read

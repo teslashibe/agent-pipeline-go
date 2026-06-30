@@ -109,6 +109,7 @@ recovery.
 | `agent_pipeline_cancel` | Cancel the detached worker process group. |
 | `agent_pipeline_resume` | Resume a paused or failed pipeline. |
 | `agent_supervisor_run` | Dry-run supervisor queue, recovery, hardening, and merge-gate decisions. |
+| `agent_branch_validate` | Adversarial, read-only final validation of a feature branch against its GitHub issues; returns a PASS/PASS WITH RISKS/FAIL report. |
 | `agent_backend_test_run` | Run the backend QA/runtime lane and optionally persist the report on a pipeline state. |
 | `agent_live_harness_run` | Run the live harness QA/runtime lane in fixture, sandbox, or live mode and optionally persist the report on a pipeline state. |
 | `agent_ui_review_run` | Run the UI review QA/runtime lane for dashboard and Slack-facing surfaces and optionally persist the report on a pipeline state. |
@@ -118,6 +119,53 @@ recovery.
 | `agent_auth_logout` | Run provider logout where supported. |
 
 Provider defaults come from `AGENT_DEFAULT_PROVIDER` and fall back to `claude`.
+
+## Final branch validation
+
+Run a final, adversarial, read-only validation of an integrated feature branch
+as the last gate before merge, tag, or release. This is especially useful after
+DAG orchestration where many child PRs land on one integration branch. The
+validator gathers each issue's title/body/acceptance criteria, audits the feature
+ref against them (migrations, runtime, UX, removed surfaces, security/tool
+exposure), runs requested validation commands, and returns a structured report
+that **starts with** `PASS`, `PASS WITH RISKS`, or `FAIL`. It never commits or
+edits files, and it refuses to validate `main` after a revert/merge unless `main`
+is the requested feature ref.
+
+CLI:
+
+```bash
+agent-stack validate-branch \
+  --repo teslashibe/agent-pipeline-go \
+  --repo-dir /path/to/agent-pipeline-go \
+  --feature-branch feature/smore-app-first \
+  --base-branch main \
+  --issue teslashibe/agent-pipeline-go#86 \
+  --issue 90 \
+  --focus migrations --focus security \
+  --command "go test ./..." \
+  --provider codex \
+  --state-dir /path/to/state/branch-validation
+```
+
+MCP (`agent_branch_validate`):
+
+```json
+{
+  "repo": "teslashibe/agent-pipeline-go",
+  "repo_dir": "/path/to/agent-pipeline-go",
+  "feature_branch": "feature/smore-app-first",
+  "base_branch": "main",
+  "issues": "teslashibe/agent-pipeline-go#86,90",
+  "focus_areas": "migrations,security",
+  "commands": "go test ./..."
+}
+```
+
+The report (returned to the caller and persisted under the state dir) includes
+the verdict, summary, blocking findings with impacted issue(s)/file(s)/risk/
+suggested fix, the validation commands run with results, and an issue-by-issue
+acceptance checklist.
 
 ## Backend QA/runtime lane
 
