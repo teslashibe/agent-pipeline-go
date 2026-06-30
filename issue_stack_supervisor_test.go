@@ -180,6 +180,11 @@ func TestIssueStackSupervisorFailedUpstreamBlocksDependent(t *testing.T) {
 	if secondNode == nil || secondNode.Status != IssueStackNodeBlocked || !strings.Contains(secondNode.BlockingReason, firstNode.ID) {
 		t.Fatalf("second node = %#v", secondNode)
 	}
+	// Propagated blocks keep BlockingReason and Error in sync so operators see one
+	// consistent reason regardless of which path blocked the node.
+	if secondNode.Error != secondNode.BlockingReason {
+		t.Fatalf("propagated block error %q != blocking reason %q", secondNode.Error, secondNode.BlockingReason)
+	}
 }
 
 func TestIssueStackSupervisorRefreshesBlockedNodeWithRunningPipeline(t *testing.T) {

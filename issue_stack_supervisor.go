@@ -265,7 +265,7 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 			Status: st.Status, Stage: st.Stage, PRNumber: st.PRNumber, UpdatedAt: st.UpdatedAt,
 		})
 		switch {
-		case st.Status == PipelineStatusCompleted || st.Status == PipelineStatusRecovered:
+		case pipelineIsTerminalSuccess(st):
 			if node.PRNumber <= 0 {
 				node.MergeState = "blocked"
 				node.BlockingReason = "completed pipeline has no PR number"
@@ -281,7 +281,7 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 			node.BlockingReason = ""
 			node.CompletedAt = nil
 			stack.appendAudit(IssueStackAuditNodeStatusChange, node.ID, "", node.Status, "blocked node refreshed from running child pipeline", now)
-		case st.FailureKind == PipelineFailureProviderOutput || st.Status == PipelineStatusManualReview:
+		case pipelineNeedsManualReview(st):
 			s.blockNode(stack, node.ID, "manual-review/provider-output failure requires human input", report, now)
 		case st.Status == PipelineStatusFailed || st.Status == PipelineStatusCancelled:
 			s.blockNode(stack, node.ID, firstNonEmptyIntake(st.Error, st.Status, "pipeline failed"), report, now)
@@ -426,10 +426,10 @@ func manualMergeRecoveryPipelineState(st *PipelineState) bool {
 	if st == nil {
 		return false
 	}
-	if (st.Status == PipelineStatusCompleted || st.Status == PipelineStatusRecovered) && st.Review != nil && st.Review.AllMet {
+	if pipelineIsTerminalSuccess(st) && st.Review != nil && st.Review.AllMet {
 		return false
 	}
-	if st.FailureKind == PipelineFailureProviderOutput || st.Status == PipelineStatusManualReview {
+	if pipelineNeedsManualReview(st) {
 		return true
 	}
 	text := strings.ToLower(strings.Join([]string{st.Status, st.Stage, st.Error, st.FailureKind}, " "))
@@ -485,7 +485,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 			continue
 		}
 		st, ok := s.PipelineStore.ReadState(node.PipelineID)
-		if !ok || st == nil || (st.Status != PipelineStatusCompleted && st.Status != PipelineStatusRecovered) {
+		if !ok || st == nil || !pipelineIsTerminalSuccess(st) {
 			continue
 		}
 		evidence, err := s.GitHub.GetPullRequestEvidence(ctx, node.Repo, node.PRNumber)
@@ -693,9 +693,7 @@ func (s IssueStackSupervisor) propagateBlockedDependents(stack *IssueStack, repo
 					continue
 				}
 				message := fmt.Sprintf("dependency %s blocked: %s", dep, reason)
-				node.Status = IssueStackNodeBlocked
-				node.BlockingReason = message
-				node.UpdatedAt = now
+				setNodeBlocked(node, message, now)
 				failed[node.ID] = message
 				changed = true
 				stack.appendAudit(IssueStackAuditBlock, node.ID, dep, node.Status, message, now)
@@ -763,10 +761,7 @@ func (s IssueStackSupervisor) blockNode(stack *IssueStack, nodeID, reason string
 	if node.Status == IssueStackNodeBlocked || node.Status == IssueStackNodeFailed {
 		return
 	}
-	node.Status = IssueStackNodeBlocked
-	node.BlockingReason = strings.TrimSpace(reason)
-	node.Error = strings.TrimSpace(reason)
-	node.UpdatedAt = now
+	setNodeBlocked(node, reason, now)
 	completed := now
 	node.CompletedAt = &completed
 	stack.UpdatedAt = now
@@ -779,8 +774,7 @@ func (s IssueStackSupervisor) blockNode(stack *IssueStack, nodeID, reason string
 func (s IssueStackSupervisor) persistBlocked(stack *IssueStack, nodeID, reason string, now time.Time) {
 	if nodeID != "" {
 		if node := issueStackNodeByIDMutable(stack, nodeID); node != nil {
-			node.Status = IssueStackNodeBlocked
-			node.BlockingReason = reason
+			setNodeBlocked(node, reason, now)
 		}
 	}
 	stack.Status = IssueStackStatusBlocked
