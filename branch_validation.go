@@ -412,9 +412,11 @@ func parseBranchValidationReport(raw string, now time.Time) *BranchValidationRep
 		return report
 	}
 
-	verdict, ok := leadingBranchValidationVerdict(trimmed)
+	block, verdict, ok := lastBranchValidationReportBlock(trimmed)
 	if ok {
 		report.Verdict = verdict
+	} else {
+		block = trimmed
 	}
 
 	var parsed struct {
@@ -423,7 +425,7 @@ func parseBranchValidationReport(raw string, now time.Time) *BranchValidationRep
 		Commands    []BranchValidationCommandResult `json:"commands"`
 		ACChecklist []BranchValidationACItem        `json:"ac_checklist"`
 	}
-	for _, candidate := range extractJSONObjects(trimmed) {
+	for _, candidate := range extractJSONObjects(block) {
 		if err := json.Unmarshal([]byte(candidate), &parsed); err != nil {
 			continue
 		}
@@ -442,11 +444,28 @@ func parseBranchValidationReport(raw string, now time.Time) *BranchValidationRep
 	}
 
 	if !ok {
-		report.Summary = "validator output did not start with a PASS/PASS WITH RISKS/FAIL verdict"
+		report.Summary = "validator output did not contain a PASS/PASS WITH RISKS/FAIL verdict report"
 	} else {
 		report.Summary = "validator returned a verdict without a parseable JSON report body"
 	}
 	return report
+}
+
+func lastBranchValidationReportBlock(trimmed string) (string, string, bool) {
+	lines := strings.Split(trimmed, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		verdict, ok := leadingBranchValidationVerdict(line)
+		if !ok || !branchValidationVerdictLineOnly(line, verdict) {
+			continue
+		}
+		return strings.Join(lines[i+1:], "\n"), verdict, true
+	}
+	return "", "", false
+}
+
+func branchValidationVerdictLineOnly(line, verdict string) bool {
+	return strings.EqualFold(strings.TrimSpace(line), verdict)
 }
 
 func leadingBranchValidationVerdict(trimmed string) (string, bool) {

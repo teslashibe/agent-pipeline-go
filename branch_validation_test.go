@@ -338,3 +338,37 @@ func TestFormatBranchValidationReportStartsWithVerdict(t *testing.T) {
 		t.Fatalf("decoded verdict = %q", decoded.Verdict)
 	}
 }
+
+func TestParseBranchValidationReportUsesLastVerdictBlock(t *testing.T) {
+	raw := `OUTPUT CONTRACT:
+FAIL
+{
+  "summary": "template example",
+  "findings": [
+    {"severity":"critical|high|medium|low","issues":["owner/repo#123"],"files":["path/to/file.go"],"risk":"exact risk this blocks or threatens","suggested_fix":"specific suggested fix"}
+  ]
+}
+tokens used
+150,015
+PASS WITH RISKS
+{
+  "summary": "Validated feature at b81a262b14f74bac633526f89f25bf3140d3682f",
+  "findings": [
+    {"severity":"low","issues":["teslashibe/agent-pipeline-go#113"],"files":["go.mod"],"risk":"commands could not execute in read-only sandbox","suggested_fix":"run commands in writable CI"}
+  ],
+  "commands": [
+    {"command":"go test ./...","status":"fail","output":"operation not permitted"}
+  ],
+  "ac_checklist": []
+}`
+	report := parseBranchValidationReport(raw, time.Now())
+	if report.Verdict != BranchValidationPassWithRisks {
+		t.Fatalf("verdict = %q, want PASS WITH RISKS", report.Verdict)
+	}
+	if report.Summary != "Validated feature at b81a262b14f74bac633526f89f25bf3140d3682f" {
+		t.Fatalf("summary = %q", report.Summary)
+	}
+	if len(report.Findings) != 1 || report.Findings[0].Risk != "commands could not execute in read-only sandbox" {
+		t.Fatalf("findings = %#v", report.Findings)
+	}
+}
