@@ -4,6 +4,54 @@ This runbook covers the operational paths for running `agent-pipeline-go` from a
 
 For agent-facing quick guidance, use `.cursor/skills/agent-pipeline-supervisor/SKILL.md`.
 
+## CLI Quick Reference (happy path)
+
+`agent-stack` is the preferred operator entrypoint (see
+[`docs/cli-first-architecture.md`](./cli-first-architecture.md)). The primary
+workflow runs entirely through the CLI — no MCP tool is required. MCP and the
+read-only dashboard are optional, removable adapters. `agent-stack` launches
+detached child workers via `agent-mcp-worker`.
+
+Run `agent-stack help` (or `agent-stack <command> -h`) for grouped, copy-pasteable
+examples. The happy path, end to end:
+
+```bash
+# 0. Check the environment before a run.
+agent-stack preflight -state-dir "$AGENT_STATE_DIR/stacks"
+
+# 1. Submit (alias: start) the issue(s)/DAG and feature branch.
+agent-stack submit \
+  -repo owner/name -base-branch main -feature-branch feature/x \
+  -state-dir "$AGENT_STATE_DIR/stacks" \
+  -issue owner/name#1 -issue owner/name#2 \
+  -depends owner/name#2:owner/name#1
+
+# 2. Reconcile in a loop (tick-based) and watch status.
+while true; do
+  agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+  agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+  sleep 30
+done
+
+# 3. If a node is blocked / in manual review, get read-only recovery guidance.
+agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+
+# 4. Final validation runs inside reconcile once children merge into the
+#    feature branch. `final-validate` is an alias of reconcile for clarity.
+agent-stack final-validate -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+
+# 5. Cancel if needed.
+agent-stack cancel -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> -reason "..."
+
+# 6. Clean up once the stack is terminal (completed/cancelled/blocked/failed).
+agent-stack cleanup -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>          # dry run
+agent-stack cleanup -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> -remove  # perform
+```
+
+Errors print a structured `{"ok":false,"code":...,"error":...,"hint":...}` object
+on stderr. The `hint` field points at remediation for the common failure modes
+(missing state, missing auth, dirty repo, branch checked out elsewhere).
+
 ## Prerequisites
 
 - A clean checkout for `AGENT_REPO_DIR`.
@@ -40,6 +88,53 @@ go test ./...
 go vet ./...
 go build ./...
 ```
+
+## Providers (Claude vs Codex)
+
+Claude and Codex are first-class provider paths, not interchangeable enum
+values. Select with `-provider <name>`. Gemini and OpenCode remain selectable
+presets but are not the hardening focus.
+
+| | Claude (`claude`) | Codex (`codex`) |
+|---|---|---|
+| codegen type | `claude-code` | `codex` |
+| Read-only stages (plan, review) | restricted to `Read`, `Grep`, `Glob` tools | `read-only` sandbox |
+| Write stages (code, fix) | full tool access | `workspace-write` sandbox |
+| Binary on PATH | `claude` | `codex` |
+| Auth check | `claude auth status` | `codex login status` |
+| Auth login | `claude auth login` | `codex login` |
+
+Defaults differ by entrypoint, so state the choice explicitly:
+
+- `agent-stack` (issue stacks) defaults to **codex**
+  (`DefaultIssueStackProvider`). Omitting `-provider` selects codex.
+- The single-issue MCP path defaults to **claude** (falls back to
+  `AGENT_DEFAULT_PROVIDER`, then `claude`).
+
+Always pass `-provider` explicitly when the choice matters.
+
+`agent-stack` uses Go's `flag` package, which accepts both single-dash
+(`-repo`) and double-dash (`--repo`) for the same flag; the two are equivalent.
+
+## Provider Smoke Check
+
+Confirm the selected provider binary is installed and authenticated before a run
+by adding `--check-provider` to preflight:
+
+```bash
+agent-stack preflight \
+  --repo teslashibe/agent-pipeline-go \
+  --feature-branch feature/my-stack \
+  --provider codex \
+  --check-provider
+```
+
+The `provider` check is `pass` when the binary is on PATH and authenticated,
+`fail` when the binary is missing or the CLI is not logged in, and `skip` when
+`--check-provider` is omitted. Recovery: install the provider CLI (`claude` or
+`codex`) and run its auth flow (`claude auth login` / `codex login`). To smoke
+check both providers, run preflight twice with `--provider claude` and
+`--provider codex`.
 
 ## Preflight
 
@@ -107,9 +202,10 @@ Minimum required config values are:
 - `worktree_parent`
 - `pipeline_id`
 
-Watch state through the MCP status tool or directly:
+Watch state with `agent-stack status` (preferred) or directly on disk; the MCP status tool is an optional adapter:
 
 ```bash
+agent-stack status -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 ls "$AGENT_STATE_DIR"
 cat "$AGENT_STATE_DIR/<pipeline-id>.json"
 ```
@@ -120,7 +216,7 @@ Resume a paused or interrupted worker:
 bin/agent-mcp-worker -pipeline <pipeline-id> -resume
 ```
 
-Cancel through the MCP tool when available, or terminate the persisted worker PID from the state file when operating manually.
+Cancel a stack run through `agent-stack cancel`. For a bare single-issue worker, terminate the persisted worker PID from the state file when operating manually. The MCP cancel tool is an optional adapter, not required for the primary workflow.
 
 ## Slack-Triggered Pipeline
 
@@ -226,6 +322,12 @@ bin/agent-mcp-worker -pipeline <pipeline-id>
 
 Manual review is a stop sign, not approval.
 
+Start with read-only guidance, which highlights blocked/failed/running nodes and prints the resume command for each:
+
+```bash
+agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+```
+
 Use this checklist:
 
 - Read the pipeline state and raw review diagnostics.
@@ -321,11 +423,22 @@ When auto-approval is authorized, still require evidence for:
 
 ## Cleanup
 
-After merge or cancellation:
+After merge or cancellation, confirm the stack is terminal and review what would be removed:
 
 ```bash
-bin/agent-stack status -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+agent-stack status  -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+agent-stack cleanup -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>   # dry run
 git -C "$AGENT_REPO_DIR" worktree list
+```
+
+`agent-stack cleanup` refuses to act unless the stack is terminal
+(completed/cancelled/blocked/failed), so it will not remove state while a
+worker or validation loop is still active. When ready, perform the removal,
+optionally targeting a specific worktree path from `git worktree list`:
+
+```bash
+agent-stack cleanup -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> -remove \
+  -worktree <path-from-worktree-list>
 ```
 
 Remove only worktrees and state directories that belong to the completed run and are no longer needed for audit.

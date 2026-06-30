@@ -958,31 +958,10 @@ func updateIssueStackStatus(stack *IssueStack, now time.Time) {
 	}
 	switch {
 	case allCompleted:
-		if stack.FinalValidation != nil {
-			switch stack.FinalValidation.Phase {
-			case IssueStackFinalPhaseProductionReady:
-				stack.Status = IssueStackStatusCompleted
-				stack.BlockingReason = ""
-				if stack.CompletedAt == nil {
-					completed := now
-					stack.CompletedAt = &completed
-				}
-			case IssueStackFinalPhaseBlocked:
-				stack.Status = IssueStackStatusBlocked
-				stack.BlockingReason = firstNonEmptyIntake(stack.BlockingReason, "final validation requires human input")
-			default:
-				stack.Status = IssueStackStatusRunning
-				stack.BlockingReason = ""
-				stack.CompletedAt = nil
-			}
-		} else {
-			stack.Status = IssueStackStatusCompleted
-			stack.BlockingReason = ""
-			if stack.CompletedAt == nil {
-				completed := now
-				stack.CompletedAt = &completed
-			}
-		}
+		// All child nodes are done; the final-validation phase decides the stack
+		// status. applyFinalValidationPhase is the single authority for that
+		// mapping, shared with ReconcileFinalValidation so the two never diverge.
+		applyFinalValidationPhase(stack, now)
 	case hasFailed:
 		stack.Status = IssueStackStatusFailed
 		stack.BlockingReason = reason

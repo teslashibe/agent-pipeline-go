@@ -2,7 +2,8 @@
 
 > One autonomous **plan → code → review/fix → PR** pipeline, driving **any**
 > coding-agent CLI — Claude Code, OpenAI Codex, Google Gemini, or OpenCode —
-> behind a single Go interface and a single MCP server.
+> behind a single Go interface. **Git/GitHub + the `agent-stack` CLI + the
+> Cursor skill are the primary path; the MCP server is an optional adapter.**
 
 This is the "refactor, not replicate" successor to
 [`claude-go`](../claude-go): the same pipeline shape, but provider-agnostic. It
@@ -10,10 +11,10 @@ drives backends through [`codegen-go`](../codegen-go)'s `Agent` interface and
 selects the provider per call.
 
 ```
-single multi-provider MCP server   (provider chosen per-call)
+agent-stack CLI  +  Cursor/Claude/Codex skill   (primary operator entrypoints)
         │
 agent-pipeline-go   plan→code→review/fix→PR, worktree, gh, rules, state, resume
-        │  depends on codegen.Agent
+        │  depends on codegen.Agent          (optional MCP adapter: cmd/agent-mcp)
 codegen-go   →   ClaudeCode | Codex | Gemini | OpenCode presets
 ```
 
@@ -38,7 +39,16 @@ optional; Slack deferred).
 | Gemini | `gemini` | `gemini -p` | `--approval-mode plan` | `--approval-mode yolo` |
 | OpenCode | `opencode` | `opencode run` | no-skip + prompt | `--dangerously-skip-permissions` |
 
-## MCP tools
+## MCP tools (optional adapter)
+
+> **Optional, removable adapter — not the primary path.** The primary operator
+> entrypoints are the `agent-stack` CLI and the Cursor skill
+> ([`.cursor/skills/agent-pipeline-supervisor/SKILL.md`](./.cursor/skills/agent-pipeline-supervisor/SKILL.md)).
+> The MCP server exposes the same core library over MCP and can be absent
+> without affecting the CLI or library. See
+> [`docs/mcp-audit.md`](./docs/mcp-audit.md) for the per-tool audit, the
+> CLI/skill replacement mapping, the explicit non-goals, and the CI-enforced
+> isolation boundary.
 
 `cmd/agent-mcp` exposes one provider-neutral server:
 

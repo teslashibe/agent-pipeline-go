@@ -518,12 +518,9 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	}
 	fail := func(stage, msg string) {
 		store.mu.Lock()
-		state.Status = PipelineStatusFailed
-		state.Stage = stage
-		state.Error = msg
 		now := time.Now()
-		state.EndedAt = &now
-		state.UpdatedAt = now
+		markPipelineTerminal(state, PipelineStatusFailed, stage, now)
+		state.Error = msg
 		recordPipelineEvent(state, PipelineEventFailed, msg, now)
 		store.mu.Unlock()
 		persist()
@@ -535,30 +532,24 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	}
 	pause := func(stage, msg string) {
 		store.mu.Lock()
-		state.PreviousStatus = state.Status
-		state.Status = PipelineStatusPaused
-		state.Stage = stage
+		now := time.Now()
+		markPipelineNonTerminal(state, PipelineStatusPaused, stage, now) // paused is not terminal
 		state.Error = msg
-		state.UpdatedAt = time.Now()
-		state.EndedAt = nil // paused is not terminal
-		recordPipelineEvent(state, PipelineEventPaused, msg, state.UpdatedAt)
+		recordPipelineEvent(state, PipelineEventPaused, msg, now)
 		store.mu.Unlock()
 		persist()
 		log.Printf("pipeline %s paused at %s: %s (resume with agent_pipeline_resume)", state.ID, stage, msg)
 	}
 	manualReviewGate := func(msg string, res *StageResult) {
 		store.mu.Lock()
+		now := time.Now()
 		state.PreviousStatus = state.Status
-		state.Status = PipelineStatusManualReview
-		state.Stage = "manual_review"
+		markPipelineTerminal(state, PipelineStatusManualReview, "manual_review", now)
 		state.FailureKind = PipelineFailureProviderOutput
 		state.Error = msg
 		if res != nil {
 			recordReviewOutputFailure(state, res, errors.New(msg), disk)
 		}
-		now := time.Now()
-		state.EndedAt = &now
-		state.UpdatedAt = now
 		blockingReason := "review provider output could not be parsed; manual review required"
 		if state.ReviewOutput != nil {
 			if hint := strings.TrimSpace(state.ReviewOutput.RecoveryHint); hint != "" {
@@ -579,11 +570,8 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	}
 	finish := func() {
 		store.mu.Lock()
-		state.Status = PipelineStatusCompleted
-		state.Stage = "done"
 		now := time.Now()
-		state.EndedAt = &now
-		state.UpdatedAt = now
+		markPipelineTerminal(state, PipelineStatusCompleted, "done", now)
 		recordPipelineEvent(state, PipelineEventCompleted, "pipeline completed", now)
 		store.mu.Unlock()
 		persist()
@@ -596,10 +584,9 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	cancelled := func() bool {
 		if ctx.Err() != nil {
 			store.mu.Lock()
-			state.Status = PipelineStatusCancelled
 			now := time.Now()
-			state.EndedAt = &now
-			state.UpdatedAt = now
+			// Preserve the stage the run was cancelled at by passing "".
+			markPipelineTerminal(state, PipelineStatusCancelled, "", now)
 			recordPipelineEvent(state, PipelineEventCancelled, "pipeline cancelled", now)
 			store.mu.Unlock()
 			persist()
@@ -894,6 +881,14 @@ func summarizePipelineChecks(verdict *ReviewVerdict, now time.Time) *PipelineChe
 	}
 }
 
+// clearReviewFailureDiagnostics is the single place stale provider-output
+// diagnostics are cleared. Invariant: the provider-output FailureKind and its
+// ReviewOutput diagnostics are set together (recordReviewOutputFailure) and cleared
+// together here. Every transition that supersedes a provider-output failure — a
+// successful review verdict that yields a real ReviewVerdict — routes through this
+// helper so a recovered/unblocked run never carries a misleading leftover failure.
+// (Manual recovery via the recover command deliberately preserves the diagnostics
+// as evidence and therefore does not call this.)
 func clearReviewFailureDiagnostics(state *PipelineState, disk *DiskStore) {
 	if state == nil {
 		return
