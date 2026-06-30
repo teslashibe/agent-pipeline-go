@@ -41,6 +41,53 @@ go vet ./...
 go build ./...
 ```
 
+## Providers (Claude vs Codex)
+
+Claude and Codex are first-class provider paths, not interchangeable enum
+values. Select with `-provider <name>`. Gemini and OpenCode remain selectable
+presets but are not the hardening focus.
+
+| | Claude (`claude`) | Codex (`codex`) |
+|---|---|---|
+| codegen type | `claude-code` | `codex` |
+| Read-only stages (plan, review) | restricted to `Read`, `Grep`, `Glob` tools | `read-only` sandbox |
+| Write stages (code, fix) | full tool access | `workspace-write` sandbox |
+| Binary on PATH | `claude` | `codex` |
+| Auth check | `claude auth status` | `codex login status` |
+| Auth login | `claude auth login` | `codex login` |
+
+Defaults differ by entrypoint, so state the choice explicitly:
+
+- `agent-stack` (issue stacks) defaults to **codex**
+  (`DefaultIssueStackProvider`). Omitting `-provider` selects codex.
+- The single-issue MCP path defaults to **claude** (falls back to
+  `AGENT_DEFAULT_PROVIDER`, then `claude`).
+
+Always pass `-provider` explicitly when the choice matters.
+
+`agent-stack` uses Go's `flag` package, which accepts both single-dash
+(`-repo`) and double-dash (`--repo`) for the same flag; the two are equivalent.
+
+## Provider Smoke Check
+
+Confirm the selected provider binary is installed and authenticated before a run
+by adding `--check-provider` to preflight:
+
+```bash
+agent-stack preflight \
+  --repo teslashibe/agent-pipeline-go \
+  --feature-branch feature/my-stack \
+  --provider codex \
+  --check-provider
+```
+
+The `provider` check is `pass` when the binary is on PATH and authenticated,
+`fail` when the binary is missing or the CLI is not logged in, and `skip` when
+`--check-provider` is omitted. Recovery: install the provider CLI (`claude` or
+`codex`) and run its auth flow (`claude auth login` / `codex login`). To smoke
+check both providers, run preflight twice with `--provider claude` and
+`--provider codex`.
+
 ## Preflight
 
 Before submitting or reconciling a stack, run the preflight command to catch
