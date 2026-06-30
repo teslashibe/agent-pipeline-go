@@ -229,9 +229,8 @@ func runValidateBranch(ctx context.Context, args []string, stdout, stderr io.Wri
 	fs.Var(&issues, "issue", "issue ref owner/repo#number or number; repeatable")
 	fs.Var(&focus, "focus", "validation focus area; repeatable")
 	fs.Var(&commands, "command", "validation command to run; repeatable")
-	if err := fs.Parse(args); err != nil {
-		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
-		return 2
+	if handled, code := parseSubcommandFlags(fs, args, validateBranchUsage, stdout, stderr); handled {
+		return code
 	}
 	req := pipeline.BranchValidationRequest{
 		RepoDir:    *repoDir,

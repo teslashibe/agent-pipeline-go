@@ -31,7 +31,7 @@ it cannot be defeated by a build-tagged source file.
 
 ## Per-tool classification
 
-The MCP server registers 19 tools in `registerTools`
+The MCP server registers 18 tools in `registerTools`
 (`cmd/agent-mcp/main.go`). Each is classified as:
 
 - **Replaced by CLI** — an `agent-stack` command covers the workflow.
@@ -46,6 +46,7 @@ The MCP server registers 19 tools in `registerTools`
 | `agent_pipeline_cancel` | Replaced by CLI | `agent-stack cancel` | Cancels the run / detached worker group. |
 | `agent_pipeline_resume` | Replaced by CLI | `agent-stack reconcile` | Reconcile is tick-based and re-drives paused/failed work. |
 | `agent_supervisor_run` | Replaced by CLI + skill | `agent-stack reconcile` / `agent-stack preflight`; [supervisor runbook](./issue-stack-supervisor-runbook.md) | Dry-run decision engine; reconcile/preflight + the skill drive live operation. |
+| `agent_branch_validate` | Replaced by CLI | `agent-stack validate-branch` | Adversarial final PR/main audit; MCP remains an optional adapter for the same core validation service. |
 | `agent_pipeline_list` | Optional adapter | — | No `agent-stack` list command yet; read-only state listing. **Non-goal** for this issue (see below). |
 | `agent_run` | Optional adapter | — | One-shot provider exec in a directory; no CLI equivalent. **Non-goal**. |
 | `agent_pipeline_command` | Optional adapter (Slack-coupled) | — | Shares audited command path with Slack actions; Slack is **Deferred**. |
@@ -59,8 +60,8 @@ The MCP server registers 19 tools in `registerTools`
 | `agent_auth_login` | Optional adapter | — | Provider login; no CLI equivalent. **Non-goal**. |
 | `agent_auth_logout` | Optional adapter | — | Provider logout; no CLI equivalent. **Non-goal**. |
 
-> Tool count: 16 rows above plus the three `agent_auth_*` rows are counted
-> individually = 19 registered tools, matching `registerTools`.
+> Tool count: 15 non-auth rows plus the three `agent_auth_*` rows are counted
+> individually = 18 registered tools, matching `registerTools`.
 
 ## Non-goals (workflows kept only behind the MCP adapter)
 

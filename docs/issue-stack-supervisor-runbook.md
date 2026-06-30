@@ -434,24 +434,46 @@ When auto-approval is authorized, still require evidence for:
 
 ## Cleanup
 
-After merge or cancellation, confirm the stack is terminal and review what would be removed:
+After merge or cancellation, first confirm no worker, reconcile loop, Slack
+orchestration, or final validation loop is still active. Cleanup is a safe dry
+run by default and reports what it would remove:
 
 ```bash
-agent-stack status  -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
-agent-stack cleanup -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>   # dry run
+agent-stack status -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+agent-stack cleanup \
+  -repo-dir "$AGENT_REPO_DIR" \
+  -state-dir "$AGENT_STATE_DIR" \
+  -stack-state-dir "$AGENT_STATE_DIR/stacks"
 git -C "$AGENT_REPO_DIR" worktree list
 ```
 
-`agent-stack cleanup` refuses to act unless the stack is terminal
-(completed/cancelled/blocked/failed), so it will not remove state while a
-worker or validation loop is still active. When ready, perform the removal,
-optionally targeting a specific worktree path from `git worktree list`:
+When the dry-run output is correct, perform local cleanup with explicit intent:
 
 ```bash
-agent-stack cleanup -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> -remove \
-  -worktree <path-from-worktree-list>
+agent-stack cleanup \
+  -repo-dir "$AGENT_REPO_DIR" \
+  -state-dir "$AGENT_STATE_DIR" \
+  -stack-state-dir "$AGENT_STATE_DIR/stacks" \
+  -execute \
+  -prune-state
 ```
 
-Remove only worktrees and state directories that belong to the completed run and are no longer needed for audit.
+Remote branch deletion is intentionally a second, louder confirmation. Only use
+it after verifying the local dry run and confirming the branches are no longer
+needed for audit:
 
-Do not remove state while a worker, Slack orchestration, or final validation loop is still active.
+```bash
+agent-stack cleanup \
+  -repo teslashibe/agent-pipeline-go \
+  -repo-dir "$AGENT_REPO_DIR" \
+  -state-dir "$AGENT_STATE_DIR" \
+  -stack-state-dir "$AGENT_STATE_DIR/stacks" \
+  -execute \
+  -include-remote \
+  -confirm-remote
+```
+
+Use `-force` only after inspecting dirty, unmanaged, or unmerged candidates in
+the cleanup report. The command does not take a per-stack `-stack-id`, `-remove`,
+or `-worktree` flag; it scopes cleanup from the repo, branch/worktree metadata,
+and terminal pipeline/stack state.

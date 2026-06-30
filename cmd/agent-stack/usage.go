@@ -219,3 +219,27 @@ FLAGS:
 EXAMPLE:
   agent-stack preflight -repo owner/name -repo-dir "$AGENT_REPO_DIR" -state-dir "$AGENT_STATE_DIR" -feature-branch feature/x
 `
+
+const validateBranchUsage = `agent-stack validate-branch — adversarial final feature-branch validation.
+
+Validate branch runs a read-only provider audit against the resolved feature
+commit, compares it with the base branch and the supplied GitHub issues, runs
+requested evidence commands, and prints a verdict-first report: PASS, PASS WITH
+RISKS, or FAIL followed by structured JSON.
+
+FLAGS:
+  -repo                   GitHub repo as owner/name
+  -repo-dir               local repo checkout to validate
+  -feature-branch         feature branch/ref to validate
+  -base-branch            base branch/ref for comparison
+  -issue                  issue ref owner/repo#number or number; repeatable
+  -focus                  validation focus area; repeatable
+  -command                validation command to run; repeatable
+  -provider               provider preset (codex recommended for PR Main Audit)
+  -model                  validation model alias
+  -state-dir              branch validation report directory
+  -stage-timeout-minutes  validation stage timeout in minutes
+
+EXAMPLE:
+  agent-stack validate-branch -repo owner/name -repo-dir "$AGENT_REPO_DIR" -feature-branch feature/x -base-branch main -provider codex -issue owner/name#123 -command "go test ./..."
+`
