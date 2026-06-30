@@ -223,22 +223,21 @@ func truncateReviewOutput(s string, max int) (string, bool) {
 }
 
 func buildStrictReviewRetryPrompt(raw string, parseErr error) string {
-	raw, _ = truncateReviewOutput(raw, 8000)
-	return fmt.Sprintf(`The previous review response was not a valid ReviewVerdict JSON object.
+	// Echo only a tiny prefix of the prior output for context. Embedding the
+	// full prose dump made the model more likely to repeat it; a short sample
+	// is enough to identify the failed response.
+	prefix, _ := truncateReviewOutput(raw, reviewStrictRetryPrefixLimit)
+	return fmt.Sprintf(`STOP. Output exactly one top-level JSON object. No markdown, no code fences, no prose, no transcript.
 
-Parse error:
+Your previous response could not be parsed (%s). It started with:
 %s
 
-Previous response:
-%s
-
-Retry now with exactly one top-level JSON object and nothing else:
-- Do not return an array, string, number, boolean, or null.
-- Do not wrap the object in markdown fences or prose.
-- Use exactly these top-level fields: all_met, summary, acceptance_criteria, blocking_issues, suggestions.
-- Include all required fields. Use an empty array only when the field is required and there are no items.
-- Set all_met to true ONLY if every acceptance criterion is fully met.
-`, parseErr, raw)
+Reply with ONLY the JSON object:
+- First character must be { and last character must be }.
+- No array, string, number, boolean, or null at the top level.
+- Top-level fields, exactly: all_met, summary, acceptance_criteria, blocking_issues, suggestions.
+- Include every field; use [] for a required list with no items.
+- Set all_met to true ONLY if every acceptance criterion is fully met.`, parseErr, prefix)
 }
 
 func runAgentStageOnce(ctx context.Context, cfg PipelineConfig, agent codegen.Agent, stage, workDir, prompt string, opts ...codegen.RunOption) (*StageResult, error) {
