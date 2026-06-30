@@ -6,7 +6,11 @@ Guidance for autonomous agents working in this repo.
 
 A provider-agnostic autonomous dev pipeline (plan → code → review/fix → PR) that
 drives Claude Code, Codex, Gemini, or OpenCode through the `codegen-go` `Agent`
-interface, exposed via a single multi-provider MCP server.
+interface. The primary path is Git/GitHub + the `agent-stack` CLI + the Cursor
+skill. The MCP server (`cmd/agent-mcp`) is an **optional, removable adapter**
+around the same core library, not the primary entrypoint — see
+[`docs/mcp-audit.md`](./docs/mcp-audit.md) for the per-tool audit and isolation
+boundary.
 
 ## Current workflow
 
