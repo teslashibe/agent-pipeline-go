@@ -10,8 +10,8 @@ Use this skill when the user asks to run issues through the pipeline, supervise 
 ## Choose Path
 
 - Single issue: run or resume the normal pipeline worker.
-- Slack-triggered issue: use the Slack intake/handoff flow and inspect `AGENT_INTAKE_STATE_DIR` plus `AGENT_STATE_DIR`.
 - Multi-issue DAG: use `agent-stack`.
+- Slack-triggered issue (deferred): Slack is a deferred future adapter (see `docs/cli-first-architecture.md`), not part of the primary CLI/Git path. Only when operating the optional Slack flow, use the Slack intake/handoff path and inspect `AGENT_INTAKE_STATE_DIR` plus `AGENT_STATE_DIR`.
 - Existing PR: inspect CI, review verdict, linked issue, merge base, and target branch before acting.
 - Manual-review or review-limit: recover only after independent evidence shows the PR is acceptable or a concrete follow-up exists.
 
@@ -46,7 +46,7 @@ Verify `gh auth status`, the provider CLI auth, and a clean git tree before star
 ## Single-Issue Flow
 
 1. Confirm issue scope and acceptance criteria.
-2. Start the pipeline through the MCP tool, Slack handoff, or a prepared worker config.
+2. Start the pipeline through the MCP tool or a prepared worker config. (A Slack handoff can also start it, but Slack is a deferred future adapter — see Choose Path.)
 3. Watch `agent_pipeline_status` or the state file.
 4. If paused or stale, resume with `agent-mcp-worker -pipeline <id> -resume`.
 5. Merge only after CI, local verification, and review gates pass.
