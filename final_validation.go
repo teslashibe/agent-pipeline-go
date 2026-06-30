@@ -76,8 +76,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	}
 	if fv.FinalPR != nil && fv.FinalPR.Number > 0 && fv.FinalPR.Ready {
 		fv.Phase = IssueStackFinalPhaseProductionReady
-		stack.Status = IssueStackStatusCompleted
-		stack.BlockingReason = ""
+		applyFinalValidationPhase(stack, now)
 		return nil
 	}
 
@@ -103,8 +102,8 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	recordFinalValidationQAEvidence(fv, qaReports, qaSummary)
 	if !qaSummary.Eligible {
 		fv.Phase = IssueStackFinalPhaseBlocked
-		stack.Status = IssueStackStatusBlocked
 		stack.BlockingReason = strings.Join(qaSummary.BlockingReasons, "; ")
+		applyFinalValidationPhase(stack, now)
 		report.Decisions = append(report.Decisions, SupervisorDecision{
 			Type: SupervisorDecisionQARuntimeGate, Action: SupervisorRecoveryRequestHumanInput,
 			Repo: stack.Repo, Severity: "info", Reason: stack.BlockingReason, CreatedAt: now,
@@ -127,8 +126,8 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 
 	if finalValidationHasBlockingHumanFindings(fv) {
 		fv.Phase = IssueStackFinalPhaseBlocked
-		stack.Status = IssueStackStatusBlocked
 		stack.BlockingReason = "final validation requires human input"
+		applyFinalValidationPhase(stack, now)
 		report.Decisions = append(report.Decisions, SupervisorDecision{
 			Type: SupervisorDecisionHumanInput, Action: SupervisorRecoveryRequestHumanInput,
 			Repo: stack.Repo, Severity: "info", Reason: stack.BlockingReason, CreatedAt: now,
@@ -143,8 +142,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	}
 	if created > 0 {
 		fv.Phase = IssueStackFinalPhaseFollowUp
-		stack.Status = IssueStackStatusRunning
-		stack.BlockingReason = ""
+		applyFinalValidationPhase(stack, now)
 		report.Decisions = append(report.Decisions, SupervisorDecision{
 			Type: SupervisorDecisionQueueStart, Action: "create_final_follow_up",
 			Repo: stack.Repo, Severity: "info", Reason: fmt.Sprintf("created %d final validation follow-up issue(s)", created), CreatedAt: now,
@@ -153,13 +151,13 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	}
 	if finalValidationHasOpenConcreteFindings(fv) {
 		fv.Phase = IssueStackFinalPhaseFollowUp
-		stack.Status = IssueStackStatusRunning
+		applyFinalValidationPhase(stack, now)
 		return nil
 	}
 	if finalValidationReviewBlocksRelease(fv) {
 		fv.Phase = IssueStackFinalPhaseBlocked
-		stack.Status = IssueStackStatusBlocked
 		stack.BlockingReason = "Codex final validation was not clean and did not provide accepted residual risks or resolved follow-up findings"
+		applyFinalValidationPhase(stack, now)
 		report.Decisions = append(report.Decisions, SupervisorDecision{
 			Type: SupervisorDecisionHumanInput, Action: SupervisorRecoveryRequestHumanInput,
 			Repo: stack.Repo, Severity: "info", Reason: stack.BlockingReason, CreatedAt: now,
@@ -175,9 +173,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	fv.Phase = IssueStackFinalPhaseProductionReady
 	completed := now
 	fv.CompletedAt = &completed
-	stack.Status = IssueStackStatusCompleted
-	stack.BlockingReason = ""
-	stack.CompletedAt = &completed
+	applyFinalValidationPhase(stack, now)
 	stack.UpdatedAt = now
 	stack.appendAudit(IssueStackAuditFinalPR, "", "", fv.Phase, fmt.Sprintf("final PR ready: #%d %s", pr.Number, pr.URL), now)
 	return nil
