@@ -56,10 +56,11 @@ Build the CLI and worker, set the env vars from the
 `agent-stack`. The canonical happy path is:
 
 ```bash
-# 0. Validate Git/env setup (optionally smoke-check the provider).
+# 0. Validate Git/env setup. preflight reads AGENT_REPO_DIR, AGENT_STATE_DIR,
+#    AGENT_WORKTREE_PARENT, and AGENT_WORKER_BIN from the environment; the flags
+#    below just override the repo/state paths.
 agent-stack preflight \
-  -repo owner/name -base-branch main -feature-branch feature/x \
-  -state-dir "$AGENT_STATE_DIR/stacks" -provider codex --check-provider
+  -repo-dir "$AGENT_REPO_DIR" -state-dir "$AGENT_STATE_DIR/stacks"
 
 # 1. Submit (alias: start) the issue(s)/DAG and feature branch.
 agent-stack submit \
