@@ -86,6 +86,23 @@ bin/agent-stack status -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 - If not valid, file or run a concrete follow-up against the same feature branch.
 - Do not edit failed model output to make it look successful.
 
+## Cleanup
+
+- Reclaim stale agent worktrees, completed branches, and terminal state with
+  `agent-stack cleanup`. It is dry-run by default and conservative.
+- Always inspect the dry-run first:
+  `bin/agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -base-branch main`.
+- Execute local cleanup with `-execute`; add `-prune-state` to remove terminal
+  pipeline/stack state whose worktree/branch are gone.
+- Cleanup skips dirty worktrees, unmerged/unknown branches, and worktrees/branches
+  owned by active runs. Use `-force` only after reviewing the dry-run; it can
+  destroy unrelated work.
+- Remote deletion is opt-in and irreversible: `-include-remote -confirm-remote`
+  with `-repo owner/name`. Never delete remote refs by default.
+- Do not run `-execute`/`-prune-state` while a worker, Slack orchestration, or
+  final validation loop is active.
+- See the runbook Cleanup section for full examples.
+
 ## Final Handoff
 
 - Ensure every stack node is completed and merged into the feature branch.

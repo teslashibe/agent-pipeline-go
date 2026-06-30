@@ -24,6 +24,22 @@ type stackService interface {
 
 type serviceFactory func(stateDir string) stackService
 
+// cleanupService is the cleanup surface the CLI drives. It is an interface so
+// tests can supply a fake without touching git/gh.
+type cleanupService interface {
+	Cleanup(context.Context, pipeline.CleanupOptions) (pipeline.CleanupResult, error)
+}
+
+// newCleanupService builds the cleanup service. It is a package var so tests can
+// override it with a fake (mirroring the overridable git/gh function vars).
+var newCleanupService = func() cleanupService { return pipelineCleanupService{} }
+
+type pipelineCleanupService struct{}
+
+func (pipelineCleanupService) Cleanup(ctx context.Context, opts pipeline.CleanupOptions) (pipeline.CleanupResult, error) {
+	return pipeline.Cleanup(ctx, opts)
+}
+
 type stringList []string
 
 type cliError struct {
@@ -61,6 +77,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newServic
 		return runAcceptResidual(ctx, args[1:], stdout, stderr, newService)
 	case "reconcile":
 		return runReconcile(ctx, args[1:], stdout, stderr, newService)
+	case "cleanup":
+		return runCleanup(ctx, args[1:], stdout, stderr)
 	default:
 		writeError(stderr, pipeline.IssueStackErrorValidationFailed, fmt.Sprintf("unknown command %q", args[0]))
 		return 2
@@ -158,6 +176,46 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer, 
 	}
 	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
 	result, err := newService(*stateDir).Reconcile(ctx, id)
+	return writeResult(stdout, stderr, result, err)
+}
+
+func runCleanup(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cleanup", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	repo := fs.String("repo", "", "GitHub repo as owner/name (required for remote deletion)")
+	repoDir := fs.String("repo-dir", "", "local repo checkout to clean")
+	baseBranch := fs.String("base-branch", "main", "integration branch for merged-branch detection")
+	stateDir := fs.String("state-dir", "", "pipeline state directory")
+	stackStateDir := fs.String("stack-state-dir", "", "issue-stack state directory")
+	execute := fs.Bool("execute", false, "perform deletions (default is dry-run preview)")
+	force := fs.Bool("force", false, "allow removing dirty worktrees and unmanaged/unmerged branches")
+	includeRemote := fs.Bool("include-remote", false, "also delete matching remote branches (requires -confirm-remote)")
+	confirmRemote := fs.Bool("confirm-remote", false, "explicit confirmation gate for remote deletion")
+	pruneState := fs.Bool("prune-state", false, "prune terminal pipeline/stack state whose worktree and branch are gone")
+	if err := fs.Parse(args); err != nil {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
+		return 2
+	}
+	if strings.TrimSpace(*repoDir) == "" {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, "-repo-dir is required")
+		return 2
+	}
+	if *includeRemote && !*confirmRemote {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, "-include-remote requires -confirm-remote")
+		return 2
+	}
+	result, err := newCleanupService().Cleanup(ctx, pipeline.CleanupOptions{
+		RepoDir:       *repoDir,
+		Repo:          *repo,
+		BaseBranch:    *baseBranch,
+		StateDir:      *stateDir,
+		StackStateDir: *stackStateDir,
+		DryRun:        !*execute,
+		Force:         *force,
+		IncludeRemote: *includeRemote,
+		ConfirmRemote: *confirmRemote,
+		PruneState:    *pruneState,
+	})
 	return writeResult(stdout, stderr, result, err)
 }
 

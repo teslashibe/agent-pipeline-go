@@ -64,6 +64,91 @@ func (f *fakeStackService) Reconcile(_ context.Context, id string) (pipeline.Iss
 	return pipeline.IssueStackReconcileResult{OK: true, StackID: id, Status: pipeline.IssueStackStatusPending, Implemented: false, Message: "active reconcile is not yet implemented"}, nil
 }
 
+type fakeCleanupService struct {
+	opts pipeline.CleanupOptions
+	err  error
+}
+
+func (f *fakeCleanupService) Cleanup(_ context.Context, opts pipeline.CleanupOptions) (pipeline.CleanupResult, error) {
+	f.opts = opts
+	if f.err != nil {
+		return pipeline.CleanupResult{}, f.err
+	}
+	return pipeline.CleanupResult{OK: true, DryRun: opts.DryRun, BaseBranch: opts.BaseBranch}, nil
+}
+
+func withFakeCleanup(t *testing.T, fake cleanupService) {
+	t.Helper()
+	orig := newCleanupService
+	newCleanupService = func() cleanupService { return fake }
+	t.Cleanup(func() { newCleanupService = orig })
+}
+
+func TestRunCleanupDefaultsToDryRun(t *testing.T) {
+	fake := &fakeCleanupService{}
+	withFakeCleanup(t, fake)
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"cleanup",
+		"--repo-dir", "/tmp/repo",
+		"--repo", "owner/name",
+		"--base-branch", "develop",
+	}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} })
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	if !fake.opts.DryRun {
+		t.Fatalf("expected dry-run default, opts=%#v", fake.opts)
+	}
+	if fake.opts.RepoDir != "/tmp/repo" || fake.opts.Repo != "owner/name" || fake.opts.BaseBranch != "develop" {
+		t.Fatalf("opts = %#v", fake.opts)
+	}
+	if !strings.Contains(stdout.String(), `"ok": true`) || !strings.Contains(stdout.String(), `"dry_run": true`) {
+		t.Fatalf("stdout = %s", stdout.String())
+	}
+}
+
+func TestRunCleanupExecuteFlag(t *testing.T) {
+	fake := &fakeCleanupService{}
+	withFakeCleanup(t, fake)
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"cleanup", "--repo-dir", "/tmp/repo", "--execute", "--prune-state", "--force",
+	}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} })
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	if fake.opts.DryRun {
+		t.Fatal("expected DryRun=false with --execute")
+	}
+	if !fake.opts.PruneState || !fake.opts.Force {
+		t.Fatalf("opts = %#v", fake.opts)
+	}
+}
+
+func TestRunCleanupValidatesFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "missing repo-dir", args: []string{"cleanup"}},
+		{name: "include-remote without confirm", args: []string{"cleanup", "--repo-dir", "/tmp/repo", "--include-remote"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeCleanupService{}
+			withFakeCleanup(t, fake)
+			var stdout, stderr bytes.Buffer
+			code := run(context.Background(), tc.args, &stdout, &stderr, func(string) stackService { return &fakeStackService{} })
+			if code != 2 {
+				t.Fatalf("exit = %d, want 2; stderr=%s", code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), string(pipeline.IssueStackErrorValidationFailed)) {
+				t.Fatalf("stderr = %s", stderr.String())
+			}
+		})
+	}
+}
+
 func TestRunSubmitParsesRepeatedFlagsAndWritesJSON(t *testing.T) {
 	fake := &fakeStackService{}
 	var stdout, stderr bytes.Buffer

@@ -256,13 +256,66 @@ When auto-approval is authorized, still require evidence for:
 
 ## Cleanup
 
-After merge or cancellation:
+After merge or cancellation, use `agent-stack cleanup` to reclaim stale
+agent-managed worktrees, completed local branches, and terminal state. Cleanup
+is **conservative by default**: it previews (dry-run) and never deletes dirty
+worktrees, unmanaged/unmerged branches, or remote refs without explicit intent.
+
+A worktree or branch is treated as *agent-managed* when its name matches the
+`agent-<provider>-<issue>-<unix>` pattern (or the repo-prefixed worktree form)
+**or** it is referenced by a terminal pipeline/stack state. Anything else is
+*protected* and only removed under `-force`.
+
+### Inspect first (default dry-run)
 
 ```bash
-bin/agent-stack status -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
-git -C "$AGENT_REPO_DIR" worktree list
+bin/agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -base-branch main
 ```
 
-Remove only worktrees and state directories that belong to the completed run and are no longer needed for audit.
+The JSON output lists every delete candidate (`worktrees`, `branches`) and every
+`skipped` item with a reason, plus `pipeline_state`/`stack_state` summaries
+(terminal vs. active counts and prune candidates). Nothing is deleted.
 
-Do not remove state while a worker, Slack orchestration, or final validation loop is still active.
+### Execute local cleanup
+
+```bash
+bin/agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -base-branch main -execute
+```
+
+This removes managed, clean worktrees and managed branches already merged into
+the base. Dirty worktrees and unmerged/unknown branches are still skipped.
+
+### Prune terminal state
+
+```bash
+bin/agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -execute -prune-state
+```
+
+`-prune-state` deletes terminal (`completed`/`failed`/`cancelled`/`recovered`)
+pipeline and stack state files **only** when their worktree/branch are gone or
+also being cleaned, and never when a worker PID is still alive.
+
+### Remote branch cleanup (explicit, irreversible)
+
+Remote deletion requires both flags and a `-repo`:
+
+```bash
+bin/agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -repo owner/name \
+  -execute -include-remote -confirm-remote
+```
+
+`-include-remote` without `-confirm-remote` is rejected. Remote deletion mirrors
+only the local branches selected for removal.
+
+### Override safety (use with care)
+
+```bash
+bin/agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -execute -force
+```
+
+`-force` allows removing dirty worktrees and unmanaged/unmerged branches. Review
+the dry-run output first; `-force` can destroy unrelated user work.
+
+Do not run `-execute`/`-prune-state` while a worker, Slack orchestration, or
+final validation loop is still active. Cleanup skips worktrees/branches owned by
+active (non-terminal) runs, but pruning state for an in-flight run is unsafe.

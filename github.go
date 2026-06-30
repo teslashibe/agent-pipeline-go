@@ -414,6 +414,27 @@ func (g *GHClient) MergePullRequest(ctx context.Context, repo string, number int
 	return evidence, nil
 }
 
+// DeleteRemoteBranch deletes a branch ref on the remote via the GitHub API.
+// It is irreversible and must only be called after explicit operator intent
+// (see cleanup's -include-remote/-confirm-remote gating). A 422 "Reference does
+// not exist" is treated as success so cleanup is idempotent.
+func (g *GHClient) DeleteRemoteBranch(ctx context.Context, repo, branch string) error {
+	repo = strings.TrimSpace(repo)
+	branch = strings.TrimSpace(branch)
+	if repo == "" || branch == "" {
+		return errors.New("gh: repo and branch are required")
+	}
+	out, err := g.run(ctx, "api", "-X", "DELETE", fmt.Sprintf("repos/%s/git/refs/heads/%s", repo, branch))
+	if err != nil {
+		lowered := strings.ToLower(out + " " + err.Error())
+		if strings.Contains(lowered, "reference does not exist") || strings.Contains(lowered, "not found") {
+			return nil
+		}
+		return fmt.Errorf("gh: delete remote branch %s: %w: %s", branch, err, out)
+	}
+	return nil
+}
+
 // LatestTag returns the newest release tag known to GitHub. An empty result is
 // valid and lets the release service start semver at v0.0.1.
 func (g *GHClient) LatestTag(ctx context.Context, repo string) (string, error) {

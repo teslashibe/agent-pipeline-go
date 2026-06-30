@@ -95,6 +95,125 @@ func (w *Worktree) Remove(ctx context.Context) error {
 	return nil
 }
 
+// WorktreeInfo describes one git worktree as reported by
+// `git worktree list --porcelain`.
+type WorktreeInfo struct {
+	Path     string `json:"path"`
+	Branch   string `json:"branch,omitempty"` // short branch name, empty if detached
+	HEAD     string `json:"head,omitempty"`   // commit SHA
+	Bare     bool   `json:"bare,omitempty"`
+	Detached bool   `json:"detached,omitempty"`
+	Locked   bool   `json:"locked,omitempty"`
+	Prunable bool   `json:"prunable,omitempty"`
+}
+
+// ListWorktrees parses `git worktree list --porcelain` rooted at repoDir. The
+// first entry is the main checkout; the rest are linked worktrees. Parsing is
+// defensive about field order and unknown attributes to tolerate git version
+// differences.
+func ListWorktrees(ctx context.Context, repoDir string) ([]WorktreeInfo, error) {
+	out, err := gitRun(ctx, repoDir, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, fmt.Errorf("git worktree list: %w: %s", err, out)
+	}
+	var infos []WorktreeInfo
+	var cur *WorktreeInfo
+	flush := func() {
+		if cur != nil && cur.Path != "" {
+			infos = append(infos, *cur)
+		}
+		cur = nil
+	}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			flush()
+			continue
+		}
+		key, value, _ := strings.Cut(line, " ")
+		switch key {
+		case "worktree":
+			flush()
+			cur = &WorktreeInfo{Path: strings.TrimSpace(value)}
+		case "HEAD":
+			if cur != nil {
+				cur.HEAD = strings.TrimSpace(value)
+			}
+		case "branch":
+			if cur != nil {
+				cur.Branch = shortBranchRef(strings.TrimSpace(value))
+			}
+		case "bare":
+			if cur != nil {
+				cur.Bare = true
+			}
+		case "detached":
+			if cur != nil {
+				cur.Detached = true
+			}
+		case "locked":
+			if cur != nil {
+				cur.Locked = true
+			}
+		case "prunable":
+			if cur != nil {
+				cur.Prunable = true
+			}
+		}
+	}
+	flush()
+	return infos, nil
+}
+
+// ListLocalBranches returns the short names of all local branches in repoDir.
+func ListLocalBranches(ctx context.Context, repoDir string) ([]string, error) {
+	out, err := gitRun(ctx, repoDir, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+	if err != nil {
+		return nil, fmt.Errorf("git for-each-ref: %w: %s", err, out)
+	}
+	return nonEmptyLines(out), nil
+}
+
+// MergedBranches returns the set of local branches already merged into base.
+// The base branch itself is excluded from the result.
+func MergedBranches(ctx context.Context, repoDir, base string) (map[string]bool, error) {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = "main"
+	}
+	out, err := gitRun(ctx, repoDir, "branch", "--merged", base, "--format=%(refname:short)")
+	if err != nil {
+		return nil, fmt.Errorf("git branch --merged %s: %w: %s", base, err, out)
+	}
+	merged := make(map[string]bool)
+	for _, name := range nonEmptyLines(out) {
+		name = strings.TrimPrefix(name, "* ")
+		name = strings.TrimSpace(name)
+		if name == "" || name == base {
+			continue
+		}
+		merged[name] = true
+	}
+	return merged, nil
+}
+
+// shortBranchRef trims a fully-qualified ref (refs/heads/foo) to its short name.
+func shortBranchRef(ref string) string {
+	ref = strings.TrimSpace(ref)
+	ref = strings.TrimPrefix(ref, "refs/heads/")
+	return ref
+}
+
+func nonEmptyLines(out string) []string {
+	var lines []string
+	for _, line := range strings.Split(out, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			lines = append(lines, trimmed)
+		}
+	}
+	return lines
+}
+
 // CurrentBranch returns the branch HEAD points at in dir.
 func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	out, err := gitRun(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
