@@ -41,7 +41,7 @@ export AGENT_WORKTREE_PARENT=/tmp/agent-pipeline/worktrees
 export AGENT_WORKER_BIN="$PWD/bin/agent-mcp-worker"
 ```
 
-Verify `gh auth status`, the provider CLI auth, and a clean git tree before starting.
+Verify `gh auth status`, the provider CLI auth, and a clean git tree before starting. The fastest way is `agent-stack preflight --repo <owner/name> --base-branch <base> --feature-branch <branch> --provider <provider> --check-provider`, which validates all of these (plus state/worktree dirs and merge permissions) and exits non-zero on any failure.
 
 ## Single-Issue Flow
 

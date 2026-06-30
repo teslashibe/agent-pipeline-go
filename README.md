@@ -23,6 +23,12 @@ This repo now contains the generic pipeline library plus the `agent-mcp`,
 `agent-mcp-worker`, `agent-slack-server`, and read-only `agent-dashboard` binaries. The original build specs remain in
 [`docs/specs/`](./docs/specs) for traceability to the tracking epic.
 
+**Current direction:** see
+[`docs/cli-first-architecture.md`](./docs/cli-first-architecture.md) — the
+CLI-first modular architecture doc that supersedes `docs/specs/` for the current
+hardening refactor (Git/GitHub + CLI + Cursor/Claude/Codex skills primary; MCP
+optional; Slack deferred).
+
 ## Providers
 
 | Provider | CLI | Non-interactive | Read-only stage | Write stage |
