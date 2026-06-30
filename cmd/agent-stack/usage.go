@@ -52,11 +52,14 @@ COMMANDS:
   Cancel
     agent-stack cancel -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> -reason "..."
 
-  Cleanup (only when the stack is terminal: completed/cancelled/blocked/failed)
-    agent-stack cleanup -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> [-remove]
+  Cleanup (safe dry-run by default)
+    agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -state-dir "$AGENT_STATE_DIR" [-execute]
 
   Preflight (check the environment before a run)
-    agent-stack preflight -state-dir "$AGENT_STATE_DIR/stacks"
+    agent-stack preflight -repo owner/name -repo-dir "$AGENT_REPO_DIR" -state-dir "$AGENT_STATE_DIR"
+
+  Validate branch (adversarial final PR/main audit)
+    agent-stack validate-branch -repo owner/name -feature-branch feature/x -base-branch main -issue owner/name#1
 
   Help
     agent-stack help            this overview
@@ -173,35 +176,46 @@ EXAMPLE:
     -finding-id <finding> -actor you -reason "approved"
 `
 
-const cleanupUsage = `agent-stack cleanup — remove a terminal stack's worktree and state.
+const cleanupUsage = `agent-stack cleanup — safely prune agent branches, worktrees, and state.
 
-Cleanup refuses to act unless the stack is in a terminal status
-(completed, cancelled, blocked, or failed) so it never removes state while a
-worker or validation loop is active. Without -remove it is a dry run that
-prints what it would remove.
+Cleanup is a dry run unless -execute is passed. Remote branch deletion requires
+both -include-remote and -confirm-remote. Use -force only after inspecting dirty
+or unmerged candidates.
 
 FLAGS:
-  -state-dir  stack state directory
-  -stack-id   stack ID (may also be given positionally)
-  -remove     actually remove worktree(s) and persisted stack state
-  -repo-dir   local checkout that owns the worktrees (default: AGENT_REPO_DIR)
+  -repo-dir         local checkout that owns worktrees (default: AGENT_REPO_DIR)
+  -repo             GitHub repo as owner/name (required with -include-remote)
+  -base-branch      base/integration branch used for merged-branch detection
+  -state-dir        pipeline state directory (default: AGENT_STATE_DIR)
+  -stack-state-dir  issue-stack state directory (default: AGENT_STATE_DIR/stacks)
+  -execute          actually delete eligible local worktrees/branches/state
+  -force            allow dirty/unmanaged/unmerged local cleanup
+  -include-remote   also delete remote branch refs for deleted local branches
+  -confirm-remote   required second confirmation for remote branch deletion
+  -prune-state      prune terminal pipeline/stack state whose worktree/branch is gone
 
 EXAMPLE:
-  agent-stack cleanup -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>          # dry run
-  agent-stack cleanup -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> -remove  # perform
+  agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -state-dir "$AGENT_STATE_DIR"
+  agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -state-dir "$AGENT_STATE_DIR" -execute -prune-state
 `
 
 const preflightUsage = `agent-stack preflight — check the environment before a run.
 
-Preflight asserts the checks it can verify cheaply and offline (required
-AGENT_* env vars, state dir outside the repo). The git/gh/branch checks that
-need network or a checkout are reported as a manual checklist unless a
-preflight integration has been wired in; see the runbook Prerequisites.
+Preflight runs the reusable pipeline.RunPreflight checks and emits a structured
+JSON report. It validates env/state/worktree/provider/git assumptions before
+submitting or reconciling a stack.
 
 FLAGS:
-  -state-dir  stack state directory (defaults per runbook State Directories)
-  -repo-dir   local checkout for AGENT_REPO_DIR (default: AGENT_REPO_DIR env)
+  -repo             GitHub repo as owner/name
+  -base-branch      base branch
+  -feature-branch   feature branch
+  -provider         provider preset (claude, codex, gemini, opencode)
+  -repo-dir         local checkout (default: AGENT_REPO_DIR)
+  -state-dir        stack/pipeline state directory (default: AGENT_STATE_DIR)
+  -worktree-parent  worktree parent dir (default: AGENT_WORKTREE_PARENT)
+  -allow-dirty      allow a dirty repo checkout
+  -check-provider   run provider binary/auth smoke check
 
 EXAMPLE:
-  agent-stack preflight -state-dir "$AGENT_STATE_DIR/stacks"
+  agent-stack preflight -repo owner/name -repo-dir "$AGENT_REPO_DIR" -state-dir "$AGENT_STATE_DIR" -feature-branch feature/x
 `

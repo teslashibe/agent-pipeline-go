@@ -154,8 +154,12 @@ func TestRunValidateBranchParsesFlagsAndWritesReport(t *testing.T) {
 	if fake.req.StageTimeout != 20*time.Minute {
 		t.Fatalf("stage timeout = %v", fake.req.StageTimeout)
 	}
+	if !strings.HasPrefix(stdout.String(), pipeline.BranchValidationPass+"\n") {
+		t.Fatalf("stdout should start with PASS verdict, got %s", stdout.String())
+	}
+	jsonPart := strings.TrimPrefix(stdout.String(), pipeline.BranchValidationPass+"\n")
 	var got map[string]any
-	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+	if err := json.Unmarshal([]byte(jsonPart), &got); err != nil {
 		t.Fatalf("decode stdout: %v\n%s", err, stdout.String())
 	}
 	if got["verdict"] != pipeline.BranchValidationPass {
@@ -177,62 +181,53 @@ func TestRunValidateBranchSurfacesErrors(t *testing.T) {
 }
 
 func TestRunCleanupDefaultsToDryRun(t *testing.T) {
-	fake := &fakeStackService{statusState: &pipeline.IssueStack{StackID: "stack-1", Status: pipeline.IssueStackStatusCompleted}}
-	var removed []string
-	origRemoveState := removeStackState
-	origRemoveWorktree := removeWorktree
-	removeStackState = func(stateDir, stackID string) { removed = append(removed, "state:"+stateDir+":"+stackID) }
-	removeWorktree = func(context.Context, string, string) error {
-		t.Fatal("removeWorktree called during dry run")
-		return nil
-	}
-	defer func() { removeStackState = origRemoveState; removeWorktree = origRemoveWorktree }()
-
+	fake := &fakeCleanupService{}
+	withFakeCleanup(t, fake)
 	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), []string{"cleanup", "--state-dir", "/tmp/stacks", "--stack-id", "stack-1"}, &stdout, &stderr, func(string) stackService { return fake }, nilValidatorFactory)
+	code := run(context.Background(), []string{
+		"cleanup",
+		"--repo-dir", "/tmp/repo",
+		"--repo", "owner/name",
+		"--base-branch", "develop",
+	}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} }, nilValidatorFactory)
 	if code != 0 {
 		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
 	}
-	if len(removed) != 0 {
-		t.Fatalf("dry run removed resources: %v", removed)
+	if !fake.opts.DryRun || fake.opts.RepoDir != "/tmp/repo" || fake.opts.Repo != "owner/name" || fake.opts.BaseBranch != "develop" {
+		t.Fatalf("cleanup opts = %#v", fake.opts)
 	}
-	if !strings.Contains(stdout.String(), "Dry run") || !strings.Contains(stdout.String(), "Would remove persisted state") {
-		t.Fatalf("stdout = %s", stdout.String())
+	var got pipeline.CleanupResult
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("decode stdout: %v\n%s", err, stdout.String())
+	}
+	if got.OK != true || got.DryRun != true {
+		t.Fatalf("cleanup result = %#v", got)
 	}
 }
 
-func TestRunCleanupRemoveFlag(t *testing.T) {
-	fake := &fakeStackService{statusState: &pipeline.IssueStack{StackID: "stack-1", Status: pipeline.IssueStackStatusCompleted, FeatureBranch: "feature/x"}}
-	var removed []string
-	origRemoveState := removeStackState
-	origRemoveWorktree := removeWorktree
-	removeStackState = func(stateDir, stackID string) { removed = append(removed, "state:"+stateDir+":"+stackID) }
-	removeWorktree = func(_ context.Context, path, branch string) error {
-		removed = append(removed, "worktree:"+path+":"+branch)
-		return nil
-	}
-	defer func() { removeStackState = origRemoveState; removeWorktree = origRemoveWorktree }()
-
+func TestRunCleanupExecuteAndRemoteGuards(t *testing.T) {
+	fake := &fakeCleanupService{}
+	withFakeCleanup(t, fake)
 	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), []string{"cleanup", "--state-dir", "/tmp/stacks", "--stack-id", "stack-1", "--remove", "--worktree", "/tmp/wt"}, &stdout, &stderr, func(string) stackService { return fake }, nilValidatorFactory)
+	code := run(context.Background(), []string{
+		"cleanup",
+		"--repo-dir", "/tmp/repo",
+		"--state-dir", "/tmp/state",
+		"--stack-state-dir", "/tmp/stacks",
+		"--execute",
+		"--force",
+		"--include-remote",
+		"--confirm-remote",
+		"--prune-state",
+	}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} }, nilValidatorFactory)
 	if code != 0 {
 		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
 	}
-	want := []string{"worktree:/tmp/wt:feature/x", "state:/tmp/stacks:stack-1"}
-	if strings.Join(removed, ",") != strings.Join(want, ",") {
-		t.Fatalf("removed = %v, want %v", removed, want)
+	if fake.opts.DryRun || !fake.opts.Force || !fake.opts.IncludeRemote || !fake.opts.ConfirmRemote || !fake.opts.PruneState {
+		t.Fatalf("cleanup opts = %#v", fake.opts)
 	}
-}
-
-func TestRunCleanupRefusesActiveStack(t *testing.T) {
-	fake := &fakeStackService{statusState: &pipeline.IssueStack{StackID: "stack-1", Status: pipeline.IssueStackStatusRunning}}
-	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), []string{"cleanup", "--state-dir", "/tmp/stacks", "--stack-id", "stack-1", "--remove"}, &stdout, &stderr, func(string) stackService { return fake }, nilValidatorFactory)
-	if code != 2 {
-		t.Fatalf("exit = %d, want 2; stderr=%s", code, stderr.String())
-	}
-	if !strings.Contains(stderr.String(), "not terminal") {
-		t.Fatalf("stderr = %s", stderr.String())
+	if fake.opts.StateDir != "/tmp/state" || fake.opts.StackStateDir != "/tmp/stacks" {
+		t.Fatalf("state dirs = %#v", fake.opts)
 	}
 }
 
@@ -302,49 +297,29 @@ func TestRunStatusCancelReconcile(t *testing.T) {
 }
 
 func TestRunPreflightParsesFlagsEnvAndExitCodes(t *testing.T) {
-	orig := preflightHook
-	defer func() { preflightHook = orig }()
-
 	t.Setenv("AGENT_REPO_DIR", "/env/repo")
 	t.Setenv("AGENT_STATE_DIR", "/env/state")
 	t.Setenv("AGENT_WORKTREE_PARENT", "/env/worktrees")
-	t.Setenv("AGENT_WORKER_BIN", "/env/bin/agent-mcp-worker")
-
-	var capturedRepo, capturedState string
-	preflightHook = func(_ context.Context, repoDir, stateDir string) (PreflightHookResult, error) {
-		capturedRepo = repoDir
-		capturedState = stateDir
-		return PreflightHookResult{OK: true, Messages: []string{"[ok] integrated preflight"}}, nil
-	}
 
 	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), []string{"preflight"}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} }, nilValidatorFactory)
-	if code != 0 {
-		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
-	}
-	if capturedRepo != "/env/repo" || capturedState != "/env/state" {
-		t.Fatalf("env fallback not applied: repo=%q state=%q", capturedRepo, capturedState)
-	}
-	if !strings.Contains(stdout.String(), "integrated preflight") {
-		t.Fatalf("stdout = %s", stdout.String())
-	}
-
-	preflightHook = func(_ context.Context, repoDir, stateDir string) (PreflightHookResult, error) {
-		capturedRepo = repoDir
-		capturedState = stateDir
-		return PreflightHookResult{OK: false, Messages: []string{"[FAIL] dirty repo"}}, nil
-	}
-	stdout.Reset()
-	stderr.Reset()
-	code = run(context.Background(), []string{"preflight", "--repo-dir", "/explicit/repo", "--state-dir", "/explicit/state"}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} }, nilValidatorFactory)
+	code := run(context.Background(), []string{
+		"preflight",
+		"--repo", "owner/name",
+		"--repo-dir", "/missing/repo",
+		"--state-dir", "/outside/state",
+		"--worktree-parent", "/tmp/worktrees",
+		"--feature-branch", "feature/x",
+		"--provider", "codex",
+	}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} }, nilValidatorFactory)
 	if code != 1 {
-		t.Fatalf("failing hook exit = %d", code)
+		t.Fatalf("exit = %d, want failing preflight for missing repo", code)
 	}
-	if capturedRepo != "/explicit/repo" || capturedState != "/explicit/state" {
-		t.Fatalf("explicit flags not applied: repo=%q state=%q", capturedRepo, capturedState)
+	var got pipeline.PreflightReport
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("decode stdout: %v\n%s", err, stdout.String())
 	}
-	if !strings.Contains(stdout.String(), "dirty repo") {
-		t.Fatalf("failing stdout = %s", stdout.String())
+	if got.OK || len(got.Checks) == 0 {
+		t.Fatalf("preflight report = %#v", got)
 	}
 }
 
@@ -477,101 +452,6 @@ func TestRecoverHighlightsAttentionNodes(t *testing.T) {
 	}
 	if strings.Contains(out, "owner/name#2") {
 		t.Fatalf("completed node should not be flagged:\n%s", out)
-	}
-}
-
-func TestCleanupGuardsNonTerminalStatus(t *testing.T) {
-	fake := &fakeStackService{statusState: &pipeline.IssueStack{StackID: "stack-c", Status: pipeline.IssueStackStatusRunning}}
-	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), []string{"cleanup", "--stack-id", "stack-c", "-remove"}, &stdout, &stderr, func(string) stackService { return fake }, nilValidatorFactory)
-	if code != 2 {
-		t.Fatalf("expected guard exit 2, got %d", code)
-	}
-	if !strings.Contains(stderr.String(), "not terminal") {
-		t.Fatalf("cleanup guard stderr = %s", stderr.String())
-	}
-}
-
-func TestCleanupDryRunAndRemove(t *testing.T) {
-	fake := &fakeStackService{statusState: &pipeline.IssueStack{StackID: "stack-c", Status: pipeline.IssueStackStatusCompleted, FeatureBranch: "feature/x"}}
-
-	// Dry run does not remove anything.
-	var stdout, stderr bytes.Buffer
-	removedState := false
-	origState := removeStackState
-	origWT := removeWorktree
-	t.Cleanup(func() { removeStackState = origState; removeWorktree = origWT })
-	removeStackState = func(string, string) { removedState = true }
-	wtPath := ""
-	removeWorktree = func(_ context.Context, path, _ string) error { wtPath = path; return nil }
-
-	code := run(context.Background(), []string{"cleanup", "--stack-id", "stack-c"}, &stdout, &stderr, func(string) stackService { return fake }, nilValidatorFactory)
-	if code != 0 {
-		t.Fatalf("dry run exit = %d stderr=%s", code, stderr.String())
-	}
-	if removedState {
-		t.Fatalf("dry run removed state")
-	}
-	if !strings.Contains(stdout.String(), "Dry run") {
-		t.Fatalf("dry run output = %s", stdout.String())
-	}
-
-	// -remove with -worktree removes both through the seams.
-	stdout.Reset()
-	stderr.Reset()
-	code = run(context.Background(), []string{"cleanup", "--stack-id", "stack-c", "-remove", "-worktree", "/tmp/wt"}, &stdout, &stderr, func(string) stackService { return fake }, nilValidatorFactory)
-	if code != 0 {
-		t.Fatalf("remove exit = %d stderr=%s", code, stderr.String())
-	}
-	if !removedState || wtPath != "/tmp/wt" {
-		t.Fatalf("cleanup did not use seams: removedState=%v wtPath=%q", removedState, wtPath)
-	}
-}
-
-func TestPreflightChecksEnv(t *testing.T) {
-	// Missing required env vars -> failing checks, exit 1.
-	t.Setenv("AGENT_REPO_DIR", "")
-	t.Setenv("AGENT_STATE_DIR", "")
-	t.Setenv("AGENT_WORKTREE_PARENT", "")
-	t.Setenv("AGENT_WORKER_BIN", "")
-	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), []string{"preflight"}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} }, nilValidatorFactory)
-	if code != 1 {
-		t.Fatalf("preflight exit = %d\n%s", code, stdout.String())
-	}
-	if !strings.Contains(stdout.String(), "integration pending") || !strings.Contains(stdout.String(), "[FAIL]") {
-		t.Fatalf("preflight output = %s", stdout.String())
-	}
-
-	// State dir inside repo dir should fail the containment check.
-	stdout.Reset()
-	stderr.Reset()
-	code = run(context.Background(), []string{"preflight", "-repo-dir", "/tmp/repo", "-state-dir", "/tmp/repo/state"}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} }, nilValidatorFactory)
-	if code != 1 {
-		t.Fatalf("containment exit = %d\n%s", code, stdout.String())
-	}
-	if !strings.Contains(stdout.String(), "outside AGENT_REPO_DIR") {
-		t.Fatalf("containment output = %s", stdout.String())
-	}
-}
-
-func TestPreflightHookWired(t *testing.T) {
-	t.Setenv("AGENT_REPO_DIR", "/tmp/repo")
-	t.Setenv("AGENT_STATE_DIR", "/tmp/state")
-	t.Setenv("AGENT_WORKTREE_PARENT", "/tmp/wt")
-	t.Setenv("AGENT_WORKER_BIN", "/tmp/bin/agent-mcp-worker")
-	orig := preflightHook
-	t.Cleanup(func() { preflightHook = orig })
-	preflightHook = func(context.Context, string, string) (PreflightHookResult, error) {
-		return PreflightHookResult{OK: true, Messages: []string{"[ok] gh auth verified"}}, nil
-	}
-	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), []string{"preflight"}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} }, nilValidatorFactory)
-	if code != 0 {
-		t.Fatalf("preflight exit = %d\n%s", code, stdout.String())
-	}
-	if !strings.Contains(stdout.String(), "gh auth verified") || strings.Contains(stdout.String(), "integration pending") {
-		t.Fatalf("preflight hook output = %s", stdout.String())
 	}
 }
 

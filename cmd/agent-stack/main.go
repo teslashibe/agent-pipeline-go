@@ -249,7 +249,19 @@ func runValidateBranch(ctx context.Context, args []string, stdout, stderr io.Wri
 		req.StageTimeout = time.Duration(*stageTimeoutMinutes) * time.Minute
 	}
 	report, err := newValidator(*stateDir).Validate(ctx, req)
-	return writeResult(stdout, stderr, report, err)
+	if err != nil {
+		return writeResult(stdout, stderr, report, err)
+	}
+	data, err := pipeline.FormatBranchValidationReport(report)
+	if err != nil {
+		writeError(stderr, pipeline.IssueStackErrorInternal, err.Error())
+		return 1
+	}
+	_, _ = stdout.Write(data)
+	if report != nil && report.Verdict == pipeline.BranchValidationFail {
+		return 1
+	}
+	return 0
 }
 
 func defaultBranchValidationFactory(stateDir string) branchValidationService {

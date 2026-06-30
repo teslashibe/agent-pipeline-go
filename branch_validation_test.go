@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -150,7 +151,7 @@ func TestParseBranchValidationReport(t *testing.T) {
 }
 
 func TestBranchValidationServiceHappyPath(t *testing.T) {
-	restore := stubBranchValidationProvider("PASS\n{\"summary\":\"all met\",\"findings\":[],\"commands\":[],\"ac_checklist\":[{\"issue\":\"teslashibe/agent-pipeline-go#86\",\"criterion\":\"x\",\"status\":\"met\"}]}")
+	restore := stubBranchValidationProvider("PASS\n{\"summary\":\"all met at featuresha000\",\"findings\":[],\"commands\":[],\"ac_checklist\":[{\"issue\":\"teslashibe/agent-pipeline-go#86\",\"criterion\":\"x\",\"status\":\"met\"}]}")
 	defer restore()
 
 	store := &fakeBranchValidationStore{}
@@ -286,4 +287,54 @@ func stubBranchValidationProvider(output string) func() {
 		return &StageResult{Result: output, Output: output}, nil
 	}
 	return func() { runProviderStageFunc = orig }
+}
+
+func TestBranchValidationServiceFailsWhenOutputDoesNotCiteFeatureSHA(t *testing.T) {
+	restore := stubBranchValidationProvider("PASS\n{\"summary\":\"all met\",\"findings\":[]}")
+	defer restore()
+
+	svc := BranchValidationService{
+		GitHub: &fakeBranchValidationGitHub{issues: map[string]*Issue{
+			"teslashibe/agent-pipeline-go#86": {Number: 86, Title: "Add validator", Body: "- [ ] Works."},
+		}},
+		Resolver: fakeBranchValidationResolver{shas: map[string]string{
+			"feature/x": "featuresha000",
+			"main":      "mainsha111",
+		}},
+	}
+	report, err := svc.Validate(context.Background(), BranchValidationRequest{
+		RepoDir:    "/tmp/checkout",
+		Repo:       "teslashibe/agent-pipeline-go",
+		FeatureRef: "feature/x",
+		BaseRef:    "main",
+		Issues:     []string{"86"},
+	})
+	if err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	if report.Verdict != BranchValidationFail {
+		t.Fatalf("verdict = %q, want FAIL", report.Verdict)
+	}
+	if len(report.Findings) == 0 || !strings.Contains(report.Findings[len(report.Findings)-1].Risk, "featuresha") {
+		t.Fatalf("findings = %#v", report.Findings)
+	}
+}
+
+func TestFormatBranchValidationReportStartsWithVerdict(t *testing.T) {
+	report := &BranchValidationReport{Verdict: BranchValidationPassWithRisks, Summary: "ok", Findings: []BranchValidationFinding{{Severity: "low", Risk: "minor"}}}
+	data, err := FormatBranchValidationReport(report)
+	if err != nil {
+		t.Fatalf("format: %v", err)
+	}
+	if !strings.HasPrefix(string(data), BranchValidationPassWithRisks+"\n") {
+		t.Fatalf("formatted report = %s", string(data))
+	}
+	jsonPart := strings.TrimPrefix(string(data), BranchValidationPassWithRisks+"\n")
+	var decoded BranchValidationReport
+	if err := json.Unmarshal([]byte(jsonPart), &decoded); err != nil {
+		t.Fatalf("decode json part: %v", err)
+	}
+	if decoded.Verdict != BranchValidationPassWithRisks {
+		t.Fatalf("decoded verdict = %q", decoded.Verdict)
+	}
 }

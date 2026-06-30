@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -186,6 +187,17 @@ func (s BranchValidationService) Validate(ctx context.Context, req BranchValidat
 	report.BaseRef = strings.TrimSpace(req.BaseRef)
 	report.Issues = issueRefs(gathered)
 	report.ReportID = firstNonEmptyIntake(req.ReportID, defaultBranchValidationReportID)
+	if !branchValidationPromptPinnedToFeature(raw, report, featureSHA) {
+		report.Verdict = BranchValidationFail
+		report.Findings = append(report.Findings, BranchValidationFinding{
+			Severity:     "high",
+			Risk:         fmt.Sprintf("validator output did not demonstrate that it inspected resolved feature commit %s", shortSHA(featureSHA)),
+			SuggestedFix: "rerun validation against an immutable checkout or ensure the provider cites the resolved feature SHA in its report",
+		})
+		if strings.TrimSpace(report.Summary) == "" || strings.HasPrefix(report.Summary, "PASS") {
+			report.Summary = "validator did not prove it inspected the requested feature commit"
+		}
+	}
 
 	if s.Store != nil {
 		if err := s.Store.WriteReport(report); err != nil {
@@ -312,7 +324,11 @@ func buildBranchValidationPrompt(req BranchValidationRequest, issues []BranchVal
 	b.WriteString("CRITICAL SCOPE RULES:\n")
 	fmt.Fprintf(&b, "- Validate the feature ref %q, NOT the base branch. Do NOT validate `main` unless `main` is the requested feature ref.\n", strings.TrimSpace(req.FeatureRef))
 	b.WriteString("- After a revert or merge the feature ref may resemble the base; always audit the feature ref's actual changes.\n")
-	b.WriteString("- You are READ-ONLY: do NOT commit, push, stage, edit, create, or delete any files. Inspect only.\n\n")
+	b.WriteString("- You are READ-ONLY: do NOT commit, push, stage, edit, create, or delete any files. Inspect only.\n")
+	if strings.TrimSpace(featureSHA) != "" {
+		fmt.Fprintf(&b, "- Your report JSON summary or findings MUST cite resolved feature commit %s (or short SHA %s) so the caller can prove you inspected the requested feature tree.\n", strings.TrimSpace(featureSHA), shortSHA(featureSHA))
+	}
+	b.WriteString("\n")
 
 	b.WriteString("Issues to validate against:\n\n")
 	for _, issue := range issues {
@@ -476,4 +492,51 @@ func firstNonEmptyProvider(values ...Provider) Provider {
 		}
 	}
 	return ProviderClaude
+}
+
+// FormatBranchValidationReport renders the user-facing report contract: the
+// first line is the merge-gating verdict token, followed by the structured JSON
+// report. Persisted reports remain plain JSON via BranchValidationStore.
+func FormatBranchValidationReport(report *BranchValidationReport) ([]byte, error) {
+	if report == nil {
+		return nil, fmt.Errorf("branch validation report is required")
+	}
+	verdict := strings.TrimSpace(report.Verdict)
+	if verdict == "" {
+		verdict = BranchValidationFail
+	}
+	var b bytes.Buffer
+	b.WriteString(verdict)
+	b.WriteByte('\n')
+	enc := json.NewEncoder(&b)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(report); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
+}
+
+func branchValidationPromptPinnedToFeature(raw string, report *BranchValidationReport, featureSHA string) bool {
+	sha := strings.TrimSpace(featureSHA)
+	if sha == "" {
+		return true
+	}
+	short := shortSHA(sha)
+	var haystack strings.Builder
+	haystack.WriteString(raw)
+	if report != nil {
+		haystack.WriteString("\n")
+		haystack.WriteString(report.Summary)
+		for _, finding := range report.Findings {
+			haystack.WriteString("\n")
+			haystack.WriteString(finding.Risk)
+			haystack.WriteString("\n")
+			haystack.WriteString(finding.SuggestedFix)
+		}
+	}
+	out := haystack.String()
+	if strings.TrimSpace(out) == "" {
+		return false
+	}
+	return strings.Contains(out, sha) || strings.Contains(out, short)
 }
