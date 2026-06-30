@@ -130,6 +130,54 @@ func FetchBranchRefs(ctx context.Context, dir, branch, base string) error {
 	return nil
 }
 
+// WorktreeRef is one entry from `git worktree list --porcelain`.
+type WorktreeRef struct {
+	Path   string // absolute path to the worktree directory
+	Branch string // short branch name; empty when detached
+}
+
+// ListWorktrees parses `git worktree list --porcelain` for the repo at dir.
+func ListWorktrees(ctx context.Context, dir string) ([]WorktreeRef, error) {
+	out, err := gitRun(ctx, dir, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, fmt.Errorf("git worktree list: %w: %s", err, out)
+	}
+	return parseWorktreePorcelain(out), nil
+}
+
+func parseWorktreePorcelain(out string) []WorktreeRef {
+	var refs []WorktreeRef
+	var cur *WorktreeRef
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			refs = append(refs, WorktreeRef{Path: strings.TrimSpace(strings.TrimPrefix(line, "worktree "))})
+			cur = &refs[len(refs)-1]
+		case cur == nil:
+			// ignore leading noise
+		case strings.HasPrefix(line, "branch "):
+			ref := strings.TrimSpace(strings.TrimPrefix(line, "branch "))
+			cur.Branch = strings.TrimPrefix(ref, "refs/heads/")
+		case line == "detached":
+			cur.Branch = ""
+		}
+	}
+	return refs
+}
+
+// LocalBranchExists reports whether a local branch named branch exists in dir.
+func LocalBranchExists(ctx context.Context, dir, branch string) (bool, error) {
+	if strings.TrimSpace(branch) == "" {
+		return false, nil
+	}
+	out, err := gitRun(ctx, dir, "branch", "--list", branch)
+	if err != nil {
+		return false, fmt.Errorf("git branch --list %s: %w: %s", branch, err, out)
+	}
+	return strings.TrimSpace(out) != "", nil
+}
+
 // HasLocalChanges reports whether dir has tracked or untracked worktree changes.
 func HasLocalChanges(ctx context.Context, dir string) (bool, error) {
 	out, err := GitStatusShort(ctx, dir)

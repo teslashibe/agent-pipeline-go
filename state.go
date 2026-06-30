@@ -74,6 +74,41 @@ func (d *DiskStore) configPath(id string) string {
 	return filepath.Join(d.dir, id+".config.json")
 }
 
+// reviewRawArtifactPath returns the path to the sidecar file holding the full
+// raw review provider output for one pipeline.
+func (d *DiskStore) reviewRawArtifactPath(id string) string {
+	return filepath.Join(d.dir, id+".review-raw.txt")
+}
+
+// WriteReviewRawArtifact writes the full raw review provider output to a sidecar
+// file and returns its path. The bulky raw output is kept out of the state JSON;
+// only a compact sample plus this path are persisted in the state file.
+func (d *DiskStore) WriteReviewRawArtifact(id, raw string) (string, error) {
+	if d == nil {
+		return "", nil
+	}
+	if strings.TrimSpace(id) == "" {
+		return "", fmt.Errorf("disk: pipeline id is required for review raw artifact")
+	}
+	if err := d.EnsureDir(); err != nil {
+		return "", fmt.Errorf("disk: ensure dir for review raw artifact: %w", err)
+	}
+	path := d.reviewRawArtifactPath(id)
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		return "", fmt.Errorf("disk: write review raw artifact: %w", err)
+	}
+	return path, nil
+}
+
+// RemoveReviewRawArtifact best-effort deletes the raw review output sidecar so a
+// recovered pipeline does not retain a stale artifact reference.
+func (d *DiskStore) RemoveReviewRawArtifact(id string) {
+	if d == nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	_ = os.Remove(d.reviewRawArtifactPath(id))
+}
+
 // WriteState atomically writes the pipeline state to disk. The WorkerPID field
 // is set from pid (use 0 to leave unchanged).
 func (d *DiskStore) WriteState(state *PipelineState, pid int) error {
@@ -146,6 +181,9 @@ func (d *DiskStore) ListStates() []*PipelineState {
 	}
 	var out []*PipelineState
 	for _, e := range entries {
+		// Only state files (<id>.json) are pipeline states. The review raw
+		// sidecar (<id>.review-raw.txt) and other non-.json files are skipped
+		// here so they are not mistaken for state files.
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
@@ -188,6 +226,7 @@ func (d *DiskStore) Delete(id string) {
 	_ = os.Remove(d.statePath(id))
 	_ = os.Remove(d.configPath(id))
 	_ = os.Remove(d.statePath(id) + ".tmp")
+	_ = os.Remove(d.reviewRawArtifactPath(id))
 }
 
 // Cancel kills the worker process for a pipeline (if alive) and marks the

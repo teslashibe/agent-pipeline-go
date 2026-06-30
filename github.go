@@ -456,6 +456,75 @@ func (g *GHClient) PushTag(ctx context.Context, repo, tag string) error {
 	return err
 }
 
+// AuthStatus runs `gh auth status` and reports whether gh is authenticated.
+// The detail string carries gh's own message for operator-facing output.
+func (g *GHClient) AuthStatus(ctx context.Context) (loggedIn bool, detail string, err error) {
+	out, runErr := g.run(ctx, "auth", "status")
+	detail = strings.TrimSpace(out)
+	if runErr != nil {
+		return false, detail, runErr
+	}
+	return true, detail, nil
+}
+
+// RepoAccessible verifies the authenticated gh user can read the target repo via
+// `gh api repos/<repo>`. A non-nil error means the repo is missing or access is
+// denied.
+func (g *GHClient) RepoAccessible(ctx context.Context, repo string) error {
+	if strings.TrimSpace(repo) == "" {
+		return errors.New("gh: repo is required")
+	}
+	_, err := g.run(ctx, "api", fmt.Sprintf("repos/%s", repo))
+	return err
+}
+
+// BranchExists reports whether branch exists on the remote repo via
+// `gh api repos/<repo>/branches/<branch>`.
+func (g *GHClient) BranchExists(ctx context.Context, repo, branch string) (bool, error) {
+	if strings.TrimSpace(repo) == "" || strings.TrimSpace(branch) == "" {
+		return false, errors.New("gh: repo and branch are required")
+	}
+	out, err := g.run(ctx, "api", fmt.Sprintf("repos/%s/branches/%s", repo, url.PathEscape(branch)))
+	if err != nil {
+		// gh exits non-zero on 404; treat that as "does not exist" without error
+		// so callers can distinguish a missing branch from a transport failure.
+		if strings.Contains(out, "Not Found") || strings.Contains(err.Error(), "Not Found") {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// RepoPermissions is the viewer's permission set on a repo, as reported by the
+// `permissions` object on `gh api repos/<repo>`.
+type RepoPermissions struct {
+	Admin    bool `json:"admin"`
+	Maintain bool `json:"maintain"`
+	Push     bool `json:"push"`
+	Pull     bool `json:"pull"`
+}
+
+// RepoPermissions reads the authenticated viewer's permissions on repo. Branch
+// protection rules are not fully visible here, so callers should report rather
+// than hard-fail on the result.
+func (g *GHClient) RepoPermissions(ctx context.Context, repo string) (*RepoPermissions, error) {
+	if strings.TrimSpace(repo) == "" {
+		return nil, errors.New("gh: repo is required")
+	}
+	out, err := g.run(ctx, "api", fmt.Sprintf("repos/%s", repo))
+	if err != nil {
+		return nil, err
+	}
+	var raw struct {
+		Permissions RepoPermissions `json:"permissions"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		return nil, fmt.Errorf("gh: parse repo permissions: %w", err)
+	}
+	return &raw.Permissions, nil
+}
+
 // BranchHasCommits reports whether branch has at least one commit on origin
 // beyond base. Used to verify the code agent actually pushed before opening a PR.
 func (g *GHClient) BranchHasCommits(ctx context.Context, repo, branch, base string) (bool, error) {

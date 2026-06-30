@@ -217,6 +217,68 @@ func TestRunStatusCancelReconcile(t *testing.T) {
 	}
 }
 
+func TestRunPreflightParsesFlagsEnvAndExitCodes(t *testing.T) {
+	orig := preflightRunner
+	defer func() { preflightRunner = orig }()
+
+	t.Setenv("AGENT_REPO_DIR", "/env/repo")
+	t.Setenv("AGENT_STATE_DIR", "/env/state")
+	t.Setenv("AGENT_WORKTREE_PARENT", "/env/worktrees")
+
+	var captured pipeline.PreflightRequest
+	preflightRunner = func(_ context.Context, req pipeline.PreflightRequest) pipeline.PreflightReport {
+		captured = req
+		return pipeline.PreflightReport{
+			OK:     true,
+			Checks: []pipeline.PreflightCheck{{Name: "repo", Status: pipeline.PreflightPass, Message: "clean"}},
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"preflight",
+		"--repo", "teslashibe/agent-pipeline-go",
+		"--base-branch", "main",
+		"--feature-branch", "feature/x",
+		"--provider", "codex",
+		"--check-provider",
+	}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} }, nilValidatorFactory)
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	if captured.Repo != "teslashibe/agent-pipeline-go" || captured.FeatureBranch != "feature/x" ||
+		captured.Provider != pipeline.ProviderCodex || !captured.CheckProvider {
+		t.Fatalf("captured req = %#v", captured)
+	}
+	if captured.RepoDir != "/env/repo" || captured.StateDir != "/env/state" || captured.WorktreeParent != "/env/worktrees" {
+		t.Fatalf("env fallback not applied: %#v", captured)
+	}
+	var report pipeline.PreflightReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("decode stdout: %v\n%s", err, stdout.String())
+	}
+	if !report.OK || len(report.Checks) != 1 {
+		t.Fatalf("report shape = %#v", report)
+	}
+
+	// A failing report exits 1 but still writes the report JSON to stdout.
+	preflightRunner = func(_ context.Context, _ pipeline.PreflightRequest) pipeline.PreflightReport {
+		return pipeline.PreflightReport{
+			OK:     false,
+			Checks: []pipeline.PreflightCheck{{Name: "repo", Status: pipeline.PreflightFail, Message: "dirty", Remediation: "commit"}},
+		}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"preflight", "--repo-dir", "/explicit/repo"}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} }, nilValidatorFactory)
+	if code != 1 {
+		t.Fatalf("failing report exit = %d", code)
+	}
+	if !strings.Contains(stdout.String(), `"ok": false`) || !strings.Contains(stdout.String(), "commit") {
+		t.Fatalf("failing report stdout = %s", stdout.String())
+	}
+}
+
 func TestRunWritesStructuredErrors(t *testing.T) {
 	fake := &fakeStackService{err: pipeline.NewIssueStackError(pipeline.IssueStackErrorNotFound, "missing", nil)}
 	var stdout, stderr bytes.Buffer

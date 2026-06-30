@@ -118,6 +118,83 @@ func TestRunReviewStageRecoversWrappedVerdictWithoutRetry(t *testing.T) {
 	}
 }
 
+func TestRunReviewStageRecoversFencedVerdictWithoutRetry(t *testing.T) {
+	t.Parallel()
+
+	agent := &fakeReviewAgent{
+		outputs: []string{
+			"Here is my review of the PR.\n\n```json\n" + validReviewVerdictJSON("ok", true) + "\n```\n\nThat concludes the review.",
+		},
+	}
+	res, err := runReviewStage(context.Background(), PipelineConfig{Provider: ProviderCodex}, agent, "review prompt", t.TempDir())
+	if err != nil {
+		t.Fatalf("runReviewStage: %v", err)
+	}
+	if len(agent.prompts) != 1 {
+		t.Fatalf("calls = %d, want 1 (no strict retry)", len(agent.prompts))
+	}
+	if res.ReviewOutput == nil || res.ReviewOutput.Recovery == nil {
+		t.Fatalf("missing recovery diagnostics: %#v", res.ReviewOutput)
+	}
+	if res.ReviewOutput.Recovery.Strategy != "fenced_json" {
+		t.Fatalf("recovery strategy = %q, want fenced_json", res.ReviewOutput.Recovery.Strategy)
+	}
+	v, err := parseReviewVerdictResult(res)
+	if err != nil {
+		t.Fatalf("parse result: %v", err)
+	}
+	if !v.AllMet || v.Summary != "ok" {
+		t.Fatalf("verdict = %#v", v)
+	}
+}
+
+func TestRunReviewStageRecoversProseBeforeJSONWithoutRetry(t *testing.T) {
+	t.Parallel()
+
+	prose := strings.Repeat("OpenAI Codex review transcript line that precedes the verdict.\n", 200)
+	agent := &fakeReviewAgent{
+		outputs: []string{
+			prose + "\n" + validReviewVerdictJSON("ok", true),
+		},
+	}
+	res, err := runReviewStage(context.Background(), PipelineConfig{Provider: ProviderCodex}, agent, "review prompt", t.TempDir())
+	if err != nil {
+		t.Fatalf("runReviewStage: %v", err)
+	}
+	if len(agent.prompts) != 1 {
+		t.Fatalf("calls = %d, want 1 (no strict retry)", len(agent.prompts))
+	}
+	v, err := parseReviewVerdictResult(res)
+	if err != nil {
+		t.Fatalf("parse result: %v", err)
+	}
+	if !v.AllMet || v.Summary != "ok" {
+		t.Fatalf("verdict = %#v", v)
+	}
+}
+
+func TestRunReviewStageOversizedProseOnlyFails(t *testing.T) {
+	t.Parallel()
+
+	// Verbose prose with no JSON object at all: not recoverable, and the strict
+	// retry also fails. This mirrors the observed provider behaviour.
+	prose := strings.Repeat("O verbose review prose with no json object whatsoever ", reviewRawAttemptLimit)
+	agent := &fakeReviewAgent{outputs: []string{prose, prose}}
+	res, err := runReviewStage(context.Background(), PipelineConfig{Provider: ProviderCodex}, agent, "review prompt", t.TempDir())
+	if !errors.Is(err, ErrReviewVerdictInvalid) {
+		t.Fatalf("error = %v, want ErrReviewVerdictInvalid", err)
+	}
+	if len(agent.prompts) != 2 {
+		t.Fatalf("calls = %d, want 2", len(agent.prompts))
+	}
+	if res == nil || res.ReviewOutput == nil {
+		t.Fatalf("missing review diagnostics: %#v", res)
+	}
+	if res.ReviewOutput.Recovery == nil || res.ReviewOutput.Recovery.RejectedReason == "" {
+		t.Fatalf("expected populated recovery rejection: %#v", res.ReviewOutput.Recovery)
+	}
+}
+
 func TestRunReviewStageReturnsRetryableFailureWithRawOutput(t *testing.T) {
 	t.Parallel()
 

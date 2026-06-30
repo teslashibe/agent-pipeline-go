@@ -139,17 +139,36 @@ const (
 	reviewRawAttemptLimit   = 12000
 	reviewRawCombinedLimit  = 24000
 	reviewRawTruncateMarker = "\n[truncated: review output exceeded state budget]"
+	// reviewRawSampleLimit bounds the compact prefix of raw provider output
+	// embedded in the persisted state file. The full raw output is written to
+	// a sidecar artifact instead of inlined.
+	reviewRawSampleLimit = 2000
+	// reviewStrictRetryPrefixLimit bounds the prior-output prefix echoed back
+	// into the strict-retry prompt so the retry does not re-ingest a long prose
+	// dump from the failed attempt.
+	reviewStrictRetryPrefixLimit = 200
 )
 
 type ReviewOutputDiagnostics struct {
-	FailureKind       string                `json:"failure_kind,omitempty"`
-	Status            string                `json:"status,omitempty"`
-	Attempts          []ReviewOutputAttempt `json:"attempts,omitempty"`
-	CombinedRaw       string                `json:"combined_raw,omitempty"`
-	CombinedTruncated bool                  `json:"combined_truncated,omitempty"`
-	LastError         string                `json:"last_error,omitempty"`
-	RecoveryHint      string                `json:"recovery_hint,omitempty"`
-	Recovery          *ReviewRecovery       `json:"recovery,omitempty"`
+	FailureKind string                `json:"failure_kind,omitempty"`
+	Status      string                `json:"status,omitempty"`
+	Attempts    []ReviewOutputAttempt `json:"attempts,omitempty"`
+	// Sample is a compact prefix of the combined raw provider output. The full
+	// raw output is written to RawArtifactPath rather than inlined here so the
+	// state file stays small.
+	Sample          string `json:"sample,omitempty"`
+	SampleTruncated bool   `json:"sample_truncated,omitempty"`
+	// RawArtifactPath is the filesystem path to the sidecar file holding the
+	// full combined raw provider output for manual inspection.
+	RawArtifactPath string `json:"raw_artifact_path,omitempty"`
+	// CombinedRaw is retained for in-memory diagnostics produced during the
+	// review stage; recordReviewOutputFailure clears it before persistence so
+	// the bulky raw output lives only in the sidecar artifact.
+	CombinedRaw       string          `json:"combined_raw,omitempty"`
+	CombinedTruncated bool            `json:"combined_truncated,omitempty"`
+	LastError         string          `json:"last_error,omitempty"`
+	RecoveryHint      string          `json:"recovery_hint,omitempty"`
+	Recovery          *ReviewRecovery `json:"recovery,omitempty"`
 }
 
 type ReviewOutputAttempt struct {
@@ -535,16 +554,22 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		state.FailureKind = PipelineFailureProviderOutput
 		state.Error = msg
 		if res != nil {
-			recordReviewOutputFailure(state, res, errors.New(msg))
+			recordReviewOutputFailure(state, res, errors.New(msg), disk)
 		}
 		now := time.Now()
 		state.EndedAt = &now
 		state.UpdatedAt = now
+		blockingReason := "review provider output could not be parsed; manual review required"
+		if state.ReviewOutput != nil {
+			if hint := strings.TrimSpace(state.ReviewOutput.RecoveryHint); hint != "" {
+				blockingReason = hint
+			}
+		}
 		state.Checks = &PipelineCheckSummary{
 			Status:         PipelineStatusManualReview,
 			Failed:         true,
 			EvaluatedAt:    now,
-			BlockingReason: "review provider output could not be parsed; manual review required",
+			BlockingReason: blockingReason,
 		}
 		state.MergeEligibility = EvaluatePipelineMergeEligibility(state, now)
 		recordPipelineEvent(state, PipelineEventManualReview, msg, now)
@@ -745,7 +770,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		if err != nil {
 			if reviewResult != nil {
 				store.mu.Lock()
-				recordReviewOutputFailure(state, reviewResult, err)
+				recordReviewOutputFailure(state, reviewResult, err, disk)
 				store.mu.Unlock()
 				persist()
 			}
@@ -769,7 +794,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			log.Printf("pipeline %s: parse review verdict (iter %d): %v", state.ID, iter, perr)
 			if reviewResult != nil {
 				store.mu.Lock()
-				recordReviewOutputFailure(state, reviewResult, perr)
+				recordReviewOutputFailure(state, reviewResult, perr, disk)
 				store.mu.Unlock()
 				persist()
 			}
@@ -778,7 +803,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		}
 		store.mu.Lock()
 		state.Review = verdict
-		clearReviewFailureDiagnostics(state)
+		clearReviewFailureDiagnostics(state, disk)
 		reviewedAt := time.Now()
 		appendReviewHistory(state, verdict, iter, reviewedAt)
 		if reviewResult != nil {
@@ -869,7 +894,7 @@ func summarizePipelineChecks(verdict *ReviewVerdict, now time.Time) *PipelineChe
 	}
 }
 
-func clearReviewFailureDiagnostics(state *PipelineState) {
+func clearReviewFailureDiagnostics(state *PipelineState, disk *DiskStore) {
 	if state == nil {
 		return
 	}
@@ -877,6 +902,11 @@ func clearReviewFailureDiagnostics(state *PipelineState) {
 		state.FailureKind = ""
 	}
 	if state.ReviewOutput != nil && state.ReviewOutput.FailureKind == PipelineFailureProviderOutput {
+		// Best-effort remove the stale raw-output sidecar so a recovered
+		// pipeline does not retain a misleading artifact reference.
+		if disk != nil {
+			disk.RemoveReviewRawArtifact(state.ID)
+		}
 		state.ReviewOutput = nil
 	}
 }
@@ -1053,39 +1083,77 @@ func writeReviewDeltaLine(b *strings.Builder, label string, items []string) {
 	fmt.Fprintf(b, "  %s: %s\n", label, strings.Join(items, " | "))
 }
 
-func recordReviewOutputFailure(state *PipelineState, res *StageResult, err error) {
+// recordReviewOutputFailure records compact, actionable diagnostics for an
+// unparsable review verdict. The full combined raw provider output is written to
+// a sidecar artifact (when disk is non-nil) rather than inlined into the state
+// JSON; only a short sample, the artifact path, the extraction strategy and a
+// recovery command are persisted. disk may be nil in unit tests, in which case
+// the artifact write is skipped.
+func recordReviewOutputFailure(state *PipelineState, res *StageResult, err error, disk *DiskStore) {
 	if state == nil {
 		return
 	}
+
+	// Prefer the combined raw assembled during the review stage; fall back to
+	// the stage result's raw output.
+	raw := ""
 	if res != nil {
-		state.ReviewRawOutput, _ = truncateReviewOutput(res.Output, reviewRawCombinedLimit)
-		if res.ReviewOutput != nil {
-			state.ReviewOutput = res.ReviewOutput
-		}
-	}
-	if state.ReviewOutput == nil {
-		raw := ""
-		if res != nil {
+		if res.ReviewOutput != nil && res.ReviewOutput.CombinedRaw != "" {
+			raw = res.ReviewOutput.CombinedRaw
+		} else {
 			raw = res.Output
 		}
-		raw, truncated := truncateReviewOutput(raw, reviewRawCombinedLimit)
-		state.ReviewOutput = &ReviewOutputDiagnostics{
-			FailureKind:       PipelineFailureProviderOutput,
-			Status:            PipelineStatusManualReview,
-			CombinedRaw:       raw,
-			CombinedTruncated: truncated,
-			RecoveryHint:      "Manual review required: provider returned unparsable ReviewVerdict output.",
+	}
+
+	if res != nil && res.ReviewOutput != nil {
+		state.ReviewOutput = res.ReviewOutput
+	}
+	if state.ReviewOutput == nil {
+		state.ReviewOutput = &ReviewOutputDiagnostics{}
+	}
+	diag := state.ReviewOutput
+	diag.FailureKind = PipelineFailureProviderOutput
+	diag.Status = PipelineStatusManualReview
+	if err != nil {
+		diag.LastError = err.Error()
+	}
+
+	// Compact sample replaces the bulky inline raw output.
+	sample, sampleTruncated := truncateReviewOutput(raw, reviewRawSampleLimit)
+	diag.Sample = sample
+	diag.SampleTruncated = sampleTruncated
+
+	// Persist the full raw output to a sidecar artifact and stop inlining it.
+	artifactPath := ""
+	if disk != nil && strings.TrimSpace(raw) != "" {
+		if path, werr := disk.WriteReviewRawArtifact(state.ID, raw); werr != nil {
+			log.Printf("pipeline %s: persist review raw artifact: %v", state.ID, werr)
+		} else {
+			artifactPath = path
 		}
 	}
-	state.ReviewOutput.FailureKind = PipelineFailureProviderOutput
-	state.ReviewOutput.Status = PipelineStatusManualReview
-	if err != nil {
-		state.ReviewOutput.LastError = err.Error()
+	diag.RawArtifactPath = artifactPath
+
+	// Drop the bulky raw fields so the state file stays small; the full output
+	// is recoverable from the sidecar artifact.
+	diag.CombinedRaw = ""
+	for i := range diag.Attempts {
+		diag.Attempts[i].Raw = ""
 	}
+
+	diag.RecoveryHint = reviewManualRecoveryHint(state.ID, artifactPath)
+	state.ReviewRawOutput = sample
 	state.FailureKind = PipelineFailureProviderOutput
-	if state.ReviewRawOutput == "" && state.ReviewOutput.CombinedRaw != "" {
-		state.ReviewRawOutput = state.ReviewOutput.CombinedRaw
+}
+
+// reviewManualRecoveryHint builds an operator-facing recovery message pointing
+// at the raw-output artifact and the resume command.
+func reviewManualRecoveryHint(id, artifactPath string) string {
+	base := "Manual review required: provider returned unparsable ReviewVerdict output after strict JSON retry."
+	if strings.TrimSpace(artifactPath) != "" {
+		return fmt.Sprintf("%s Inspect the full raw output at %s, then resume with agent_pipeline_resume %s.", base, artifactPath, id)
 	}
+	return fmt.Sprintf("%s Resume with agent_pipeline_resume %s once the provider output is corrected.", base, id)
 }
 
 type branchCommitChecker interface {
