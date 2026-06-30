@@ -10,6 +10,11 @@ interface, exposed via a single multi-provider MCP server.
 
 ## Current workflow
 
+- The current architecture contract is
+  [`docs/cli-first-architecture.md`](./docs/cli-first-architecture.md). It
+  defines the CLI-first modular direction (Git/GitHub + CLI + Cursor/Claude/Codex
+  skills primary; MCP optional; Slack deferred) and supersedes the historical
+  specs for this refactor. Hardening tickets should depend on it.
 - The original build specs in [`docs/specs/`](./docs/specs) are historical
   traceability, not the universal source of truth for current work.
 - The single-issue pipeline remains valid for isolated issues.
