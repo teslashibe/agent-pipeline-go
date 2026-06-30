@@ -27,6 +27,9 @@ interface, exposed via a single multi-provider MCP server.
 - Use a clean checkout for `AGENT_REPO_DIR`.
 - Use a unique feature branch that is not checked out by another worktree.
 - Build `agent-stack` and `agent-mcp-worker` before local stack operation.
+- Run `agent-stack preflight` before stack submit/reconcile to validate the Git
+  and environment setup (repo cleanliness, state/worktree dirs, gh auth, base
+  branch, merge permissions, and optionally provider auth).
 - Reconcile issue stacks repeatedly; `agent-stack reconcile` is tick-based.
 - Do not bypass supervisor approval or merge policy unless the user explicitly
   authorizes it for the current run.
