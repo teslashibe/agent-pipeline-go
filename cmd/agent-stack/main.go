@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ type cliError struct {
 	OK    bool                         `json:"ok"`
 	Code  pipeline.IssueStackErrorCode `json:"code"`
 	Error string                       `json:"error"`
+	Hint  string                       `json:"hint,omitempty"`
 }
 
 func (l *stringList) String() string {
@@ -46,32 +48,64 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
+	// No-args and help variants print the workflow-grouped overview to stdout
+	// and exit 0 so a new operator can discover the happy path from --help.
 	if len(args) == 0 {
-		writeError(stderr, pipeline.IssueStackErrorValidationFailed, "command is required")
-		return 2
+		fmt.Fprint(stdout, topLevelUsage)
+		return 0
 	}
 	switch args[0] {
-	case "submit":
+	case "help", "-h", "--help":
+		fmt.Fprint(stdout, topLevelUsage)
+		return 0
+	case "submit", "start":
+		// "start" is an alias of "submit" to match the issue's "start or submit"
+		// vocabulary while keeping the existing command working.
 		return runSubmit(ctx, args[1:], stdout, stderr, newService)
 	case "status":
 		return runStatus(ctx, args[1:], stdout, stderr, newService)
+	case "recover":
+		return runRecover(ctx, args[1:], stdout, stderr, newService)
 	case "cancel":
 		return runCancel(ctx, args[1:], stdout, stderr, newService)
 	case "accept-residual":
 		return runAcceptResidual(ctx, args[1:], stdout, stderr, newService)
 	case "reconcile":
-		return runReconcile(ctx, args[1:], stdout, stderr, newService)
+		return runReconcile(ctx, args[1:], stdout, stderr, newService, reconcileUsage)
+	case "final-validate":
+		// final-validate drives final validation, which runs inside reconcile
+		// once child nodes are merged into the feature branch.
+		return runReconcile(ctx, args[1:], stdout, stderr, newService, finalValidateUsage)
+	case "cleanup":
+		return runCleanup(ctx, args[1:], stdout, stderr, newService)
 	case "preflight":
 		return runPreflight(ctx, args[1:], stdout, stderr)
 	default:
-		writeError(stderr, pipeline.IssueStackErrorValidationFailed, fmt.Sprintf("unknown command %q", args[0]))
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, fmt.Sprintf("unknown command %q (run `agent-stack help`)", args[0]))
 		return 2
 	}
 }
 
+// parseSubcommandFlags parses a subcommand's flags, routing -h/--help to the
+// command's usage text (stdout, exit 0) and parse errors to a structured error
+// (stderr, exit 2). It returns handled=true when the caller should return the
+// given exit code immediately without running the command.
+func parseSubcommandFlags(fs *flag.FlagSet, args []string, usage string, stdout, stderr io.Writer) (handled bool, code int) {
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
+			return true, 0
+		}
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
+		return true, 2
+	}
+	return false, 0
+}
+
 func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
 	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
 	var issues stringList
 	var depends stringList
 	repo := fs.String("repo", "", "GitHub repo as owner/name")
@@ -82,9 +116,8 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer, new
 	stackID := fs.String("stack-id", "", "stack ID")
 	fs.Var(&issues, "issue", "issue ref; repeatable")
 	fs.Var(&depends, "depends", "dependency edge dependent:dependency; repeatable")
-	if err := fs.Parse(args); err != nil {
-		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
-		return 2
+	if handled, code := parseSubcommandFlags(fs, args, submitUsage, stdout, stderr); handled {
+		return code
 	}
 	result, err := newService(*stateDir).Submit(ctx, pipeline.IssueStackSubmitRequest{
 		StackID:       *stackID,
@@ -100,12 +133,10 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer, new
 
 func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
 	stateDir := fs.String("state-dir", "", "stack state directory")
 	stackID := fs.String("stack-id", "", "stack ID")
-	if err := fs.Parse(args); err != nil {
-		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
-		return 2
+	if handled, code := parseSubcommandFlags(fs, args, statusUsage, stdout, stderr); handled {
+		return code
 	}
 	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
 	result, err := newService(*stateDir).Status(ctx, id)
@@ -114,13 +145,11 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer, new
 
 func runCancel(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
 	fs := flag.NewFlagSet("cancel", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
 	stateDir := fs.String("state-dir", "", "stack state directory")
 	stackID := fs.String("stack-id", "", "stack ID")
 	reason := fs.String("reason", "cancelled from CLI", "cancel reason")
-	if err := fs.Parse(args); err != nil {
-		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
-		return 2
+	if handled, code := parseSubcommandFlags(fs, args, cancelUsage, stdout, stderr); handled {
+		return code
 	}
 	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
 	result, err := newService(*stateDir).Cancel(ctx, id, *reason)
@@ -129,15 +158,13 @@ func runCancel(ctx context.Context, args []string, stdout, stderr io.Writer, new
 
 func runAcceptResidual(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
 	fs := flag.NewFlagSet("accept-residual", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
 	stateDir := fs.String("state-dir", "", "stack state directory")
 	stackID := fs.String("stack-id", "", "stack ID")
 	findingID := fs.String("finding-id", "", "final validation finding ID")
 	actor := fs.String("actor", "", "actor accepting the residual risk")
 	reason := fs.String("reason", "", "acceptance reason")
-	if err := fs.Parse(args); err != nil {
-		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
-		return 2
+	if handled, code := parseSubcommandFlags(fs, args, acceptResidualUsage, stdout, stderr); handled {
+		return code
 	}
 	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
 	result, err := newService(*stateDir).AcceptResidualRisk(ctx, pipeline.IssueStackAcceptResidualRequest{
@@ -149,62 +176,16 @@ func runAcceptResidual(ctx context.Context, args []string, stdout, stderr io.Wri
 	return writeResult(stdout, stderr, result, err)
 }
 
-func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
+func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory, usage string) int {
 	fs := flag.NewFlagSet("reconcile", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
 	stateDir := fs.String("state-dir", "", "stack state directory")
 	stackID := fs.String("stack-id", "", "stack ID")
-	if err := fs.Parse(args); err != nil {
-		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
-		return 2
+	if handled, code := parseSubcommandFlags(fs, args, usage, stdout, stderr); handled {
+		return code
 	}
 	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
 	result, err := newService(*stateDir).Reconcile(ctx, id)
 	return writeResult(stdout, stderr, result, err)
-}
-
-// preflightRunner runs preflight checks. It is overridable so tests can assert
-// flag/env parsing and report rendering without shelling out to git/gh.
-var preflightRunner = pipeline.RunPreflight
-
-func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("preflight", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	repo := fs.String("repo", "", "GitHub repo as owner/name")
-	baseBranch := fs.String("base-branch", "main", "base branch")
-	featureBranch := fs.String("feature-branch", "", "feature branch")
-	provider := fs.String("provider", string(pipeline.DefaultIssueStackProvider), "provider")
-	repoDir := fs.String("repo-dir", "", "local repo checkout (defaults to AGENT_REPO_DIR)")
-	stateDir := fs.String("state-dir", "", "stack state directory (defaults to AGENT_STATE_DIR)")
-	worktreeParent := fs.String("worktree-parent", "", "worktree parent dir (defaults to AGENT_WORKTREE_PARENT)")
-	allowDirty := fs.Bool("allow-dirty", false, "allow a dirty repo checkout")
-	checkProvider := fs.Bool("check-provider", false, "run a provider binary/auth smoke check")
-	if err := fs.Parse(args); err != nil {
-		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
-		return 2
-	}
-	req := pipeline.PreflightRequest{
-		Repo:           strings.TrimSpace(*repo),
-		BaseBranch:     strings.TrimSpace(*baseBranch),
-		FeatureBranch:  strings.TrimSpace(*featureBranch),
-		Provider:       pipeline.Provider(*provider),
-		RepoDir:        firstNonEmpty(*repoDir, os.Getenv("AGENT_REPO_DIR")),
-		StateDir:       firstNonEmpty(*stateDir, os.Getenv("AGENT_STATE_DIR")),
-		WorktreeParent: firstNonEmpty(*worktreeParent, os.Getenv("AGENT_WORKTREE_PARENT")),
-		AllowDirty:     *allowDirty,
-		CheckProvider:  *checkProvider,
-	}
-	report := preflightRunner(ctx, req)
-	enc := json.NewEncoder(stdout)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(report); err != nil {
-		writeError(stderr, pipeline.IssueStackErrorInternal, err.Error())
-		return 1
-	}
-	if !report.OK {
-		return 1
-	}
-	return 0
 }
 
 func defaultServiceFactory(stateDir string) stackService {
@@ -248,7 +229,7 @@ func writeError(w io.Writer, code pipeline.IssueStackErrorCode, message string) 
 	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
-	_ = enc.Encode(cliError{OK: false, Code: code, Error: message})
+	_ = enc.Encode(cliError{OK: false, Code: code, Error: message, Hint: pipeline.IssueStackErrorHint(code, message)})
 }
 
 func firstArg(args []string) string {
