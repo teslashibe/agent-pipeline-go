@@ -440,13 +440,16 @@ func executeCleanup(ctx context.Context, opts CleanupOptions, result *CleanupRes
 	var errs []string
 	for _, cand := range result.Worktrees {
 		wt := &Worktree{Path: cand.Path, Branch: cand.Name}
-		if err := wt.Remove(ctx); err != nil {
+		// RemoveWorktreeOnly (not Remove) leaves the checked-out branch intact so
+		// branch deletion stays subject to the merge-gate in the branch loop
+		// below. Deleting the worktree's branch here would bypass that gate and
+		// silently destroy unmerged work that the audit reports as skipped.
+		if _, err := wt.RemoveWorktreeOnly(ctx); err != nil {
 			errs = append(errs, fmt.Sprintf("remove worktree %s: %v", cand.Path, err))
 		}
 	}
 	for _, cand := range result.Branches {
-		// Worktree.Remove already deletes the branch it checked out; deleting
-		// again is harmless but we guard to avoid noisy errors.
+		// Branches reach this loop only after passing the merge/force gate.
 		if out, err := gitRun(ctx, opts.RepoDir, "branch", "-D", cand.Name); err != nil {
 			if !strings.Contains(strings.ToLower(out), "not found") {
 				errs = append(errs, fmt.Sprintf("delete branch %s: %v: %s", cand.Name, err, strings.TrimSpace(out)))

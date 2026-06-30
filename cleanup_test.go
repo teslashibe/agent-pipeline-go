@@ -227,6 +227,66 @@ func TestCleanupForceRemovesDirtyAndUnmanaged(t *testing.T) {
 	}
 }
 
+// TestCleanupExecuteKeepsUnmergedWorktreeBranch guards the merge-gate: removing a
+// managed, clean worktree must NOT delete its checked-out branch when that branch
+// is unmerged and -force is not set. The branch must stay in Skipped (with a
+// "not merged" reason) and no `git branch -D` may run for it, so the audit is
+// accurate and no unmerged work is destroyed.
+func TestCleanupExecuteKeepsUnmergedWorktreeBranch(t *testing.T) {
+	repo := newRepoDir(t)
+	wtBase := t.TempDir()
+	unmergedWT := filepath.Join(wtBase, "repo-agent-claude-700-7777")
+
+	f := &fakeGit{
+		worktreePorcelain: porcelain(
+			[2]string{repo, "main"},
+			[2]string{unmergedWT, "agent-claude-700-7777"},
+		),
+		branches: []string{"main", "agent-claude-700-7777"},
+		merged:   []string{"main"}, // branch is NOT merged
+		current:  "main",
+	}
+	installFakeGit(t, f)
+
+	res, err := Cleanup(context.Background(), CleanupOptions{
+		RepoDir: repo, BaseBranch: "main",
+		StateDir: t.TempDir(), StackStateDir: t.TempDir(),
+		DryRun: false, // execute, but no force
+	})
+	if err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	// The managed clean worktree is removed.
+	if got := worktreeNames(res.Worktrees); len(got) != 1 || got[0] != "agent-claude-700-7777" {
+		t.Fatalf("worktree deletes = %v, want [agent-claude-700-7777]", got)
+	}
+	// The unmerged branch must NOT be in the delete set.
+	if len(res.Branches) != 0 {
+		t.Fatalf("no branch deletes expected, got %d", len(res.Branches))
+	}
+	// It must be recorded as skipped with a not-merged reason (audit accuracy).
+	var skipReason string
+	for _, s := range res.Skipped {
+		if s.Kind == "local_branch" && s.Name == "agent-claude-700-7777" {
+			skipReason = s.Reason
+		}
+	}
+	if !strings.Contains(skipReason, "not merged") {
+		t.Fatalf("unmerged branch skip reason = %q, want 'not merged'", skipReason)
+	}
+	// The worktree must be removed without deleting the branch.
+	if !f.called("worktree", "remove") {
+		t.Fatalf("expected worktree remove, calls=%v", f.calls)
+	}
+	// No `git branch -D <unmerged>` may run.
+	for _, call := range f.calls {
+		// call is [dir, "branch", "-D", name]
+		if len(call) >= 4 && call[1] == "branch" && call[2] == "-D" {
+			t.Fatalf("unexpected branch delete %q; unmerged branch must survive", call[3])
+		}
+	}
+}
+
 func TestCleanupRemoteRequiresConfirm(t *testing.T) {
 	repo := newRepoDir(t)
 	f := &fakeGit{worktreePorcelain: porcelain([2]string{repo, "main"}), current: "main"}

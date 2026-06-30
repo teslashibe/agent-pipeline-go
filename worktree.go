@@ -71,10 +71,25 @@ func CreateWorktree(ctx context.Context, cfg WorktreeConfig) (*Worktree, error) 
 	}, nil
 }
 
-// Remove deletes the worktree (best-effort; errors logged, not fatal).
+// Remove deletes the worktree and its checked-out branch (best-effort; errors
+// logged, not fatal). Callers that must respect a branch merge-gate (e.g.
+// cleanup) should use RemoveWorktreeOnly and delete branches separately.
 func (w *Worktree) Remove(ctx context.Context) error {
+	repoRoot, err := w.RemoveWorktreeOnly(ctx)
+	if err != nil || repoRoot == "" {
+		return err
+	}
+	_, _ = gitRun(ctx, repoRoot, "branch", "-D", w.Branch)
+	return nil
+}
+
+// RemoveWorktreeOnly removes the worktree directory and its git admin entry but
+// leaves the checked-out branch intact. It returns the owning repo root (empty
+// if the worktree was removed via a filesystem fallback) so callers can perform
+// gated branch deletion themselves. Best-effort; errors are not fatal.
+func (w *Worktree) RemoveWorktreeOnly(ctx context.Context) (string, error) {
 	if w == nil || w.Path == "" {
-		return nil
+		return "", nil
 	}
 	// Find the repo root that owns this worktree.
 	// `git worktree remove` must be run from any dir inside the main repo or a worktree.
@@ -82,17 +97,16 @@ func (w *Worktree) Remove(ctx context.Context) error {
 	if err != nil {
 		// Fall back to plain rm.
 		_ = os.RemoveAll(w.Path)
-		return nil
+		return "", nil
 	}
 	commonDir := strings.TrimSpace(out)
 	if commonDir == "" {
 		_ = os.RemoveAll(w.Path)
-		return nil
+		return "", nil
 	}
 	repoRoot := filepath.Dir(commonDir)
 	_, _ = gitRun(ctx, repoRoot, "worktree", "remove", "--force", w.Path)
-	_, _ = gitRun(ctx, repoRoot, "branch", "-D", w.Branch)
-	return nil
+	return repoRoot, nil
 }
 
 // WorktreeInfo describes one git worktree as reported by
