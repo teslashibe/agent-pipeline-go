@@ -49,9 +49,16 @@ agent-stack final-validate -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack
 # 5. Cancel if needed.
 agent-stack cancel -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> -reason "..."
 
-# 6. Clean up once the stack is terminal (completed/cancelled/blocked/failed).
-agent-stack cleanup -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>          # dry run
-agent-stack cleanup -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> -remove  # perform
+# 6. Clean up after verifying no workers/reconcile/final-validation loops are active.
+agent-stack cleanup \
+  -repo-dir "$AGENT_REPO_DIR" \
+  -state-dir "$AGENT_STATE_DIR" \
+  -stack-state-dir "$AGENT_STATE_DIR/stacks"
+agent-stack cleanup \
+  -repo-dir "$AGENT_REPO_DIR" \
+  -state-dir "$AGENT_STATE_DIR" \
+  -stack-state-dir "$AGENT_STATE_DIR/stacks" \
+  -execute -prune-state
 ```
 
 Errors print a structured `{"ok":false,"code":...,"error":...,"hint":...}` object
