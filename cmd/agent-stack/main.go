@@ -25,6 +25,22 @@ type stackService interface {
 
 type serviceFactory func(stateDir string) stackService
 
+// cleanupService is the cleanup surface the CLI drives. It is an interface so
+// tests can supply a fake without touching git/gh.
+type cleanupService interface {
+	Cleanup(context.Context, pipeline.CleanupOptions) (pipeline.CleanupResult, error)
+}
+
+// newCleanupService builds the cleanup service. It is a package var so tests can
+// override it with a fake (mirroring the overridable git/gh function vars).
+var newCleanupService = func() cleanupService { return pipelineCleanupService{} }
+
+type pipelineCleanupService struct{}
+
+func (pipelineCleanupService) Cleanup(ctx context.Context, opts pipeline.CleanupOptions) (pipeline.CleanupResult, error) {
+	return pipeline.Cleanup(ctx, opts)
+}
+
 type stringList []string
 
 type cliError struct {

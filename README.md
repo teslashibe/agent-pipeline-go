@@ -466,6 +466,30 @@ agent_supervisor_run(repo="teslashibe/agent-pipeline-go", dry_run=true)
 The same report shape feeds the dashboard supervisor summary and future Slack
 status messages.
 
+## Cleanup
+
+`agent-stack cleanup` reclaims stale agent-managed worktrees, completed local
+branches, and terminal pipeline/stack state. It is dry-run by default and
+conservative: dirty worktrees, unmerged/unknown branches, and remote refs are
+never deleted without explicit intent.
+
+```bash
+# Preview (dry-run, nothing deleted):
+bin/agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -base-branch main
+
+# Execute local cleanup and prune terminal state:
+bin/agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -execute -prune-state
+
+# Opt-in, irreversible remote branch deletion:
+bin/agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -repo owner/name \
+  -execute -include-remote -confirm-remote
+```
+
+The JSON output lists each delete candidate and each skipped item with a reason.
+Use `-force` only after reviewing the dry-run; it can remove unrelated work. See
+[`docs/issue-stack-supervisor-runbook.md`](./docs/issue-stack-supervisor-runbook.md)
+for full safe-usage guidance.
+
 ## License
 
 MIT.

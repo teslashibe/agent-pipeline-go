@@ -11,7 +11,7 @@ import (
 
 // fakeGit returns a GitRun seam that dispatches on the joined args, so tests can
 // script individual git subcommands without shelling out.
-func fakeGit(responses map[string]string, errs map[string]error) func(context.Context, string, ...string) (string, error) {
+func fakePreflightGit(responses map[string]string, errs map[string]error) func(context.Context, string, ...string) (string, error) {
 	return func(_ context.Context, _ string, args ...string) (string, error) {
 		key := strings.Join(args, " ")
 		if err, ok := errs[key]; ok {
@@ -67,7 +67,7 @@ func TestPreflightAllClean(t *testing.T) {
 	defer okGH(t)()
 	repoDir := newGitRepoDir(t)
 	p := &Preflight{
-		GitRun: fakeGit(map[string]string{
+		GitRun: fakePreflightGit(map[string]string{
 			"status --short":                "",
 			"worktree list --porcelain":     "worktree " + repoDir + "\nHEAD abc\nbranch refs/heads/main\n",
 			"branch --list feature/x":       "",
@@ -104,7 +104,7 @@ func TestPreflightAllClean(t *testing.T) {
 func TestPreflightDirtyRepoFailsAndOverridePasses(t *testing.T) {
 	defer okGH(t)()
 	repoDir := newGitRepoDir(t)
-	gitRunSeam := fakeGit(map[string]string{
+	gitRunSeam := fakePreflightGit(map[string]string{
 		"status --short":            " M file.go",
 		"worktree list --porcelain": "worktree " + repoDir + "\nHEAD abc\nbranch refs/heads/main\n",
 	}, nil)
@@ -141,7 +141,7 @@ func TestPreflightStateDirInsideRepoFails(t *testing.T) {
 	defer okGH(t)()
 	repoDir := newGitRepoDir(t)
 	report := (&Preflight{
-		GitRun: fakeGit(map[string]string{"status --short": ""}, nil),
+		GitRun: fakePreflightGit(map[string]string{"status --short": ""}, nil),
 	}).Run(context.Background(), PreflightRequest{
 		Repo: "o/r", RepoDir: repoDir, StateDir: filepath.Join(repoDir, "state"),
 	})
@@ -183,7 +183,7 @@ func TestPreflightFeatureBranchInAnotherWorktreeFails(t *testing.T) {
 	repoDir := newGitRepoDir(t)
 	other := "/some/other/worktree"
 	report := (&Preflight{
-		GitRun: fakeGit(map[string]string{
+		GitRun: fakePreflightGit(map[string]string{
 			"status --short":            "",
 			"worktree list --porcelain": "worktree " + repoDir + "\nbranch refs/heads/main\n\nworktree " + other + "\nbranch refs/heads/feature/x\n",
 		}, nil),
@@ -200,7 +200,7 @@ func TestPreflightFeatureBranchExistingLocalWarns(t *testing.T) {
 	defer okGH(t)()
 	repoDir := newGitRepoDir(t)
 	report := (&Preflight{
-		GitRun: fakeGit(map[string]string{
+		GitRun: fakePreflightGit(map[string]string{
 			"status --short":            "",
 			"worktree list --porcelain": "worktree " + repoDir + "\nbranch refs/heads/main\n",
 			"branch --list feature/x":   "  feature/x",
@@ -227,7 +227,7 @@ func TestPreflightGHNotAuthedFails(t *testing.T) {
 	defer func() { ghRun = orig }()
 	repoDir := newGitRepoDir(t)
 	report := (&Preflight{
-		GitRun: fakeGit(map[string]string{"status --short": ""}, nil),
+		GitRun: fakePreflightGit(map[string]string{"status --short": ""}, nil),
 	}).Run(context.Background(), PreflightRequest{Repo: "o/r", RepoDir: repoDir, StateDir: t.TempDir()})
 	c := findCheck(t, report, "gh-auth")
 	if c.Status != PreflightFail || !strings.Contains(c.Remediation, "gh auth login") {
@@ -251,7 +251,7 @@ func TestPreflightBaseBranchUnreachableFails(t *testing.T) {
 	defer func() { ghRun = orig }()
 	repoDir := newGitRepoDir(t)
 	report := (&Preflight{
-		GitRun: fakeGit(map[string]string{"status --short": ""}, nil),
+		GitRun: fakePreflightGit(map[string]string{"status --short": ""}, nil),
 	}).Run(context.Background(), PreflightRequest{Repo: "o/r", BaseBranch: "main", RepoDir: repoDir, StateDir: t.TempDir()})
 	c := findCheck(t, report, "base-branch")
 	if c.Status != PreflightFail || !strings.Contains(c.Message, "does not exist") {
@@ -265,7 +265,7 @@ func TestPreflightProviderNotInstalledVsNotAuthed(t *testing.T) {
 	base := PreflightRequest{Repo: "o/r", RepoDir: repoDir, StateDir: t.TempDir(), CheckProvider: true, Provider: ProviderCodex}
 
 	missing := (&Preflight{
-		GitRun:   fakeGit(map[string]string{"status --short": ""}, nil),
+		GitRun:   fakePreflightGit(map[string]string{"status --short": ""}, nil),
 		LookPath: func(string) (string, error) { return "", fmt.Errorf("not found") },
 	}).Run(context.Background(), base)
 	if c := findCheck(t, missing, "provider"); c.Status != PreflightFail || !strings.Contains(c.Message, "not found on PATH") {
@@ -273,7 +273,7 @@ func TestPreflightProviderNotInstalledVsNotAuthed(t *testing.T) {
 	}
 
 	notAuthed := (&Preflight{
-		GitRun:   fakeGit(map[string]string{"status --short": ""}, nil),
+		GitRun:   fakePreflightGit(map[string]string{"status --short": ""}, nil),
 		LookPath: func(string) (string, error) { return "/usr/bin/codex", nil },
 		ProviderAuth: func(context.Context, Provider) (*AuthStatus, error) {
 			return &AuthStatus{Provider: ProviderCodex, LoggedIn: false, Detail: "not logged in"}, nil
@@ -301,7 +301,7 @@ func TestPreflightMergePermissionsReportedNotFatal(t *testing.T) {
 	defer func() { ghRun = orig }()
 	repoDir := newGitRepoDir(t)
 	report := (&Preflight{
-		GitRun: fakeGit(map[string]string{"status --short": ""}, nil),
+		GitRun: fakePreflightGit(map[string]string{"status --short": ""}, nil),
 	}).Run(context.Background(), PreflightRequest{Repo: "o/r", RepoDir: repoDir, StateDir: t.TempDir()})
 	c := findCheck(t, report, "merge-permissions")
 	if c.Status != PreflightWarn {
@@ -316,7 +316,7 @@ func TestPreflightProviderSkippedWithoutFlag(t *testing.T) {
 	defer okGH(t)()
 	repoDir := newGitRepoDir(t)
 	report := (&Preflight{
-		GitRun: fakeGit(map[string]string{"status --short": ""}, nil),
+		GitRun: fakePreflightGit(map[string]string{"status --short": ""}, nil),
 	}).Run(context.Background(), PreflightRequest{Repo: "o/r", RepoDir: repoDir, StateDir: t.TempDir()})
 	if c := findCheck(t, report, "provider"); c.Status != PreflightSkip {
 		t.Fatalf("provider should be skipped without --check-provider: %+v", c)
