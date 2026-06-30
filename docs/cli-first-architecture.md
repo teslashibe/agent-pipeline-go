@@ -115,7 +115,9 @@ function signatures, so the contract survives internal moves.
 
 - **MCP (optional, removable):** `cmd/agent-mcp` exposes the core library over
   MCP. It is an adapter, not a dependency — removing it must not break the CLI
-  or library.
+  or library. See [`docs/mcp-audit.md`](./mcp-audit.md) for the per-tool audit,
+  the CLI/skill replacement mapping, the explicit non-goals, and the
+  CI-enforced isolation boundary (`mcp_boundary_test.go`).
 - **Slack (deferred):** `cmd/agent-slack-server`, `slack_*.go`, and the intake
   path (`intake.go`, `intake_*.go`) are deferred adapters. Kept compiling and
   tested, but not a hardening focus and not expanded. Slack is a **future

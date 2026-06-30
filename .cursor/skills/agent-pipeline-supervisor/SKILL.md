@@ -1,21 +1,33 @@
 ---
 name: agent-pipeline-supervisor
-description: Run agent-pipeline-go issues through single-issue or issue-stack supervisor workflows. Use when asked to run, supervise, monitor, recover, merge, or release GitHub issues/PRs via agent-pipeline-go, agent-stack, Codex pipeline, stack runner, feature-branch DAGs, or manual-review recovery.
+description: Run agent-pipeline-go issues through single-issue or issue-stack supervisor workflows from the CLI. Use when asked to run, supervise, monitor, recover, merge, or release GitHub issues/PRs via agent-pipeline-go, agent-stack, Codex/Claude pipeline, stack runner, feature-branch DAGs, preflight/smoke checks, or manual-review recovery.
 ---
 
 # Agent Pipeline Supervisor
 
-Use this skill when the user asks to run issues through the pipeline, supervise an issue stack, watch progress, recover a manual-review run, operate `agent-stack`, or finish a feature-branch release.
+Use this skill when the user asks to run issues through the pipeline, supervise an
+issue stack, watch progress, recover a manual-review run, operate `agent-stack`,
+or finish a feature-branch release.
+
+This skill is **CLI-first**. Drive operations with `agent-stack` /
+`agent-mcp-worker` commands and read state from GitHub (`gh`) and the on-disk
+state files. The MCP server (`cmd/agent-mcp`) is an optional adapter: prefer the
+CLI and GitHub state over MCP tools, and never assume MCP is running. The
+architecture contract is [`docs/cli-first-architecture.md`](../../../docs/cli-first-architecture.md).
+
+For full operator commands and recovery detail, read
+[`docs/issue-stack-supervisor-runbook.md`](../../../docs/issue-stack-supervisor-runbook.md).
 
 ## Choose Path
 
-- Single issue: run or resume the normal pipeline worker.
-- Multi-issue DAG: use `agent-stack`.
-- Slack-triggered issue (deferred): Slack is a deferred future adapter (see `docs/cli-first-architecture.md`), not part of the primary CLI/Git path. Only when operating the optional Slack flow, use the Slack intake/handoff path and inspect `AGENT_INTAKE_STATE_DIR` plus `AGENT_STATE_DIR`.
-- Existing PR: inspect CI, review verdict, linked issue, merge base, and target branch before acting.
-- Manual-review or review-limit: recover only after independent evidence shows the PR is acceptable or a concrete follow-up exists.
-
-For full commands and examples, read `docs/issue-stack-supervisor-runbook.md`.
+- Single issue: run or resume the normal pipeline worker (`agent-mcp-worker`).
+- Multi-issue DAG / feature-branch stack: use `agent-stack`.
+- Existing PR: inspect CI, review verdict, linked issue, merge base, and target
+  branch before acting.
+- Manual-review or review-limit: recover only after independent evidence shows
+  the PR is acceptable or a concrete follow-up exists.
+- Slack-triggered issue: a deferred adapter. If used, inspect
+  `AGENT_INTAKE_STATE_DIR` plus `AGENT_STATE_DIR`; see the runbook.
 
 ## Hard Rules
 
@@ -23,10 +35,15 @@ For full commands and examples, read `docs/issue-stack-supervisor-runbook.md`.
 - Use a clean checkout for `AGENT_REPO_DIR`.
 - Use a unique feature branch that is not checked out by another worktree.
 - Keep stack child PRs targeting the stack feature branch, not `main`.
-- Reconcile is tick-based; loop `agent-stack reconcile` until the stack is complete, blocked, or needs human input.
-- Do not use auto-approval or admin merge paths unless the user explicitly authorizes that policy for the current run.
-- Never treat `manual_review` as passed just because the worker stopped; inspect the PR, checks, diff, and state first.
-- Preserve state files. Do not delete `.json` or `.config.json` files unless the user asks for cleanup after completion.
+- Run `agent-stack preflight` before any submit/reconcile (see Preflight).
+- Reconcile is tick-based; loop `agent-stack reconcile` until the stack is
+  complete, blocked, or needs human input.
+- Do not use auto-approval or admin merge paths unless the user explicitly
+  authorizes that policy for the current run.
+- Never treat `manual_review` as passed just because the worker stopped; inspect
+  the PR, checks, diff, and state first.
+- Preserve state files. Do not delete `.json` or `.config.json` files unless the
+  user asks for cleanup after completion.
 
 ## Setup
 
@@ -41,55 +58,261 @@ export AGENT_WORKTREE_PARENT=/tmp/agent-pipeline/worktrees
 export AGENT_WORKER_BIN="$PWD/bin/agent-mcp-worker"
 ```
 
-Verify `gh auth status`, the provider CLI auth, and a clean git tree before starting. The fastest way is `agent-stack preflight --repo <owner/name> --base-branch <base> --feature-branch <branch> --provider <provider> --check-provider`, which validates all of these (plus state/worktree dirs and merge permissions) and exits non-zero on any failure.
+Flag style: `agent-stack` uses Go's `flag` package, which accepts both
+single-dash (`-repo`) and double-dash (`--repo`) for the same flag. This skill
+uses single-dash uniformly; either works.
 
-## Single-Issue Flow
+## Providers (Claude vs Codex)
 
-1. Confirm issue scope and acceptance criteria.
-2. Start the pipeline through the MCP tool or a prepared worker config. (A Slack handoff can also start it, but Slack is a deferred future adapter — see Choose Path.)
-3. Watch `agent_pipeline_status` or the state file.
-4. If paused or stale, resume with `agent-mcp-worker -pipeline <id> -resume`.
-5. Merge only after CI, local verification, and review gates pass.
+Claude and Codex are **first-class provider paths**, not interchangeable enum
+values. Select with `-provider <name>`. Gemini and OpenCode remain selectable
+presets but are not the hardening focus.
 
-## Stack Flow
+| | Claude (`claude`) | Codex (`codex`) |
+|---|---|---|
+| codegen type | `claude-code` | `codex` |
+| Read-only stages (plan, review) | restricted to `Read`, `Grep`, `Glob` tools | `read-only` sandbox |
+| Write stages (code, fix) | full tool access | `workspace-write` sandbox |
+| Binary on PATH | `claude` | `codex` |
+| Auth check | `claude auth status` | `codex login status` |
+| Auth login | `claude auth login` | `codex login` |
 
-1. Submit:
+**Defaults differ by entrypoint — state this explicitly so operators don't assume
+one default everywhere:**
+
+- `agent-stack` (issue stacks) defaults to **codex**
+  (`DefaultIssueStackProvider`). Omitting `-provider` on `submit`/`preflight`
+  selects codex.
+- The single-issue MCP path defaults to **claude** (it falls back to
+  `AGENT_DEFAULT_PROVIDER`, then `claude`).
+
+Always pass `-provider` explicitly when the choice matters rather than relying on
+the default.
+
+## Preflight
+
+Run preflight before every submit/reconcile to catch operator setup mistakes
+before provider agents start work.
+
+Prerequisites: built binary, `AGENT_REPO_DIR` set to a clean checkout,
+authenticated `gh`, and (for `-check-provider`) the provider CLI installed and
+authenticated.
 
 ```bash
-bin/agent-stack submit \
+bin/agent-stack preflight \
   -repo teslashibe/agent-pipeline-go \
   -base-branch main \
   -feature-branch feature/<name> \
   -provider codex \
-  -state-dir "$AGENT_STATE_DIR/stacks" \
-  -issue teslashibe/agent-pipeline-go#88 \
-  -issue teslashibe/agent-pipeline-go#89 \
-  -depends teslashibe/agent-pipeline-go#89:teslashibe/agent-pipeline-go#88
+  -check-provider
 ```
 
-2. Reconcile on a loop:
+Checks (each reported with a `pass`, `warn`, `fail`, or `skip` status, an
+operator message, and a remediation hint): `repo` (exists + clean; skip the clean
+requirement with `-allow-dirty`), `state-dir-outside-repo`, `worktree-parent`
+(exists or can be created), `feature-branch` (unique, not checked out elsewhere —
+an existing local branch is a `warn`), `gh-auth`, `base-branch` (reachable; a
+stale local `origin/<base>` is a `warn`), `merge-permissions`, and `provider`
+(only with `-check-provider`).
+
+Flags fall back to env: `-repo-dir`→`AGENT_REPO_DIR`,
+`-state-dir`→`AGENT_STATE_DIR`, `-worktree-parent`→`AGENT_WORKTREE_PARENT`.
+
+Expected state: a JSON report on stdout. Exit `0` when no check fails, `1` when
+at least one check `fail`s, `2` on flag errors. `warn`/`skip` do not fail the
+run.
+
+Recovery: read each failing check's `remediation` and fix it (commit/stash a
+dirty tree, move the state dir, `gh auth login`, pick a unique branch,
+`git fetch origin <base>`), then re-run preflight until `ok: true`.
+
+## Provider Smoke Checks
+
+Confirm the selected provider binary is installed and authenticated before a run:
 
 ```bash
-bin/agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
-bin/agent-stack status -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+bin/agent-stack preflight \
+  -repo teslashibe/agent-pipeline-go \
+  -feature-branch feature/<name> \
+  -provider claude \
+  -check-provider
 ```
 
-3. For each runnable node, ensure the child pipeline config exists, start or resume `agent-mcp-worker`, and verify the child PR targets the feature branch.
-4. Merge child PRs into the feature branch only after gates pass.
-5. Continue reconciliation until final validation either opens the feature branch PR, creates follow-up issues, blocks on residual risk, or completes.
+Prerequisites: provider CLI installed (`claude` or `codex` on PATH).
+
+Expected state: the `provider` check is `pass` ("installed and authenticated").
+Without `-check-provider` it is `skip`.
+
+Recovery by outcome:
+
+- Binary not found on PATH → install the provider CLI (`claude` for Claude,
+  `codex` for Codex) and ensure it is on PATH.
+- Installed but not authenticated → run the provider auth flow
+  (`claude auth login` or `codex login`), then re-run.
+
+To smoke-check both providers, run preflight twice with
+`-provider claude` and `-provider codex`.
+
+## Single-Issue Flow
+
+Prerequisites: issue scope and acceptance criteria confirmed; provider chosen
+(single-issue default is **claude**); a persisted pipeline config or MCP launch.
+
+Commands:
+
+1. Start the pipeline through a prepared worker config (or the MCP tool / Slack
+   handoff if those adapters are in use).
+2. Watch state directly:
+
+   ```bash
+   ls "$AGENT_STATE_DIR"
+   cat "$AGENT_STATE_DIR/<pipeline-id>.json"
+   ```
+
+3. If paused or stale, resume:
+
+   ```bash
+   bin/agent-mcp-worker -pipeline <pipeline-id> -resume
+   ```
+
+Expected state: the run progresses `plan → code → review/fix → PR`; the state
+file lives at `$AGENT_STATE_DIR/<pipeline-id>.json`; a PR is opened against the
+base branch.
+
+Recovery: resume with `-resume`; if the state shows `manual_review`, follow
+Manual-Review Recovery. Merge only after CI, local verification, and review gates
+pass.
+
+## Stack Flow (submit / reconcile / status)
+
+Prerequisites: `agent-stack preflight` is `ok: true`; issues and dependency edges
+known; provider chosen (stack default is **codex**); a unique feature branch.
+
+1. Submit:
+
+   ```bash
+   bin/agent-stack submit \
+     -repo teslashibe/agent-pipeline-go \
+     -base-branch main \
+     -feature-branch feature/<name> \
+     -provider codex \
+     -state-dir "$AGENT_STATE_DIR/stacks" \
+     -issue teslashibe/agent-pipeline-go#88 \
+     -issue teslashibe/agent-pipeline-go#89 \
+     -depends teslashibe/agent-pipeline-go#89:teslashibe/agent-pipeline-go#88
+   ```
+
+   Expected state: JSON result with the stack ID and per-node `pipeline_config`;
+   each child config's `base_branch` is the feature branch.
+
+2. Reconcile on a loop (tick-based; not a daemon):
+
+   ```bash
+   bin/agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+   bin/agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+   ```
+
+   Repeat until the stack is complete, blocked, cancelled, or waiting for manual
+   evidence.
+
+3. For each runnable node, confirm the child config exists under
+   `AGENT_STATE_DIR`, start or resume `agent-mcp-worker -pipeline <pipeline-id>`,
+   and verify the child PR targets the feature branch.
+4. Merge child PRs into the feature branch only after gates pass, then reconcile
+   so downstream nodes become runnable.
+
+Expected state: each node advances to a child PR merged into the feature branch;
+reconcile eventually opens final validation.
+
+Recovery: if reconcile reports a blocked or `manual_review` node, stop the loop
+and resolve that node (resume its worker or follow Manual-Review Recovery) before
+continuing. `cancel -stack-id <id> -reason "<why>"` cancels a stack.
 
 ## Manual-Review Recovery
 
+Manual review is a stop sign, not approval.
+
+Prerequisites: a run in `manual_review` (or paused/stale) and independent
+evidence for the next action.
+
+Steps:
+
 - Read the pipeline state and raw review diagnostics.
 - Inspect the PR diff, checks, linked issue, and acceptance criteria.
-- If the PR is valid, record recovery with an audit note through the available repo workflow.
+- Verify the PR targets the intended base branch.
+- If the PR is valid, record recovery with an audit note through the available
+  repo workflow.
 - If not valid, file or run a concrete follow-up against the same feature branch.
-- Do not edit failed model output to make it look successful.
 
-## Final Handoff
+Expected state: either a documented acceptance with evidence, or a concrete
+follow-up issue/run.
 
-- Ensure every stack node is completed and merged into the feature branch.
-- Run required QA/runtime lanes and final validation against the latest feature branch commit.
-- Open the final PR from feature branch to `main`.
-- Include child issues, child PRs, validation evidence, follow-up findings, residual risks, and supervisor audit summary.
-- Close issues or release only when the user explicitly asks for that final action.
+Recovery rule: do not edit failed model output to make it look successful, delete
+failed attempts, or claim the review passed when a human made the call. See the
+runbook's "Manual-Review Recovery" checklist.
+
+## Final Validation / Release Handoff
+
+Prerequisites: every stack node completed and merged into the feature branch.
+
+Steps:
+
+- Fetch the feature branch; verify the local checkout is at the latest remote
+  commit (stale branches make validation test the wrong commit).
+- Run required QA/runtime lanes and final validation against the latest feature
+  branch commit.
+- Create follow-up issues for concrete blockers and loop them through the stack
+  flow.
+- Accept residual risk only with explicit human approval, recorded via
+  `accept-residual`:
+
+  ```bash
+  bin/agent-stack accept-residual \
+    -state-dir "$AGENT_STATE_DIR/stacks" \
+    -stack-id <stack-id> \
+    -finding-id <finding-id> \
+    -actor "<who>" \
+    -reason "<why>"
+  ```
+
+- Open the final PR (head: feature branch, base: `main`) with child issues, child
+  PRs, validation evidence, follow-up findings, residual risks, and the
+  supervisor audit summary.
+
+Expected state: final validation either opens the feature-branch PR, creates
+follow-ups, blocks on residual risk, or completes.
+
+Recovery: re-run validation after fetching the latest commit; treat follow-up
+issue creation as a side effect and check state before retrying to avoid
+duplicates. Close issues or release only when the user explicitly asks.
+
+## Branch / Worktree Cleanup
+
+Prerequisites: the run is merged or cancelled and no worker, Slack orchestration,
+or final-validation loop is still active.
+
+Commands:
+
+```bash
+bin/agent-stack status -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+git -C "$AGENT_REPO_DIR" worktree list
+```
+
+Expected state: status shows the stack is complete/cancelled; `worktree list`
+shows which worktrees belong to the run.
+
+Recovery / safety: remove **only** the completed run's worktrees and state
+directories that are no longer needed for audit. Never delete state while a
+worker or validation loop is active, and never delete `.json`/`.config.json`
+state files unless the user explicitly asked for post-completion cleanup.
+
+## Validation Note
+
+`agent-stack preflight` was manually validated as the safe dry-run workflow (it
+mutates no GitHub state). Against a clean checkout of this repo with
+`-provider codex -check-provider`, all eight checks (`repo`,
+`state-dir-outside-repo`, `worktree-parent`, `feature-branch`, `gh-auth`,
+`base-branch`, `merge-permissions`, `provider`) returned `pass` and the command
+exited `0` (`ok: true`). On a host without the provider CLI installed/authed, the
+`provider` check returns `fail` and the command exits `1` — the expected smoke
+check failure.
