@@ -1,0 +1,72 @@
+# agent-pipeline-go docs
+
+This is the documentation landing page. It sorts every doc into one of four
+buckets so a new contributor can find the current operator path without first
+reading historical specs and mistaking them for the source of truth.
+
+**The current path is: GitHub + the `agent-stack` CLI + the Cursor/Claude/Codex
+skill.** Git/GitHub operations and the CLI are the load-bearing core; the
+Cursor skill is how you drive them live. The MCP server is an optional,
+removable adapter, and Slack is a deferred future adapter. This classification
+is set by the architecture contract,
+[`cli-first-architecture.md`](./cli-first-architecture.md), which supersedes the
+historical specs for current direction.
+
+## Start here — current operator docs
+
+These describe the supported, current way to operate the pipeline. Read them in
+this order:
+
+1. [`cli-first-architecture.md`](./cli-first-architecture.md) — the architecture
+   **contract**: what is primary (Git/GitHub + CLI + skills), what is optional
+   (MCP, dashboard), and what is deferred (Slack). Start here to understand the
+   shape of the system.
+2. [`issue-stack-supervisor-runbook.md`](./issue-stack-supervisor-runbook.md) —
+   the operator runbook: the `agent-stack` happy path (`preflight → submit →
+   reconcile → status → recover → final-validate → cleanup`), prerequisites,
+   recovery, and final release handoff.
+3. [`../.cursor/skills/agent-pipeline-supervisor/SKILL.md`](../.cursor/skills/agent-pipeline-supervisor/SKILL.md)
+   — the Cursor/Claude/Codex **skill** for hands-on, live operation. This is the
+   supported way to drive the pipeline interactively.
+
+Top-level [`../README.md`](../README.md) and [`../AGENTS.md`](../AGENTS.md) also
+lead with this primary path.
+
+## Architecture docs
+
+Current design and observability surfaces that the operator path builds on:
+
+- [`cli-first-architecture.md`](./cli-first-architecture.md) — current
+  architecture contract (supersedes the historical specs below).
+- [`dashboard.md`](./dashboard.md) — the read-only localhost dashboard
+  (optional, never a core dependency).
+- [`container.md`](./container.md) — production container contract, env vars,
+  secrets, volume mounts, and release tag policy.
+- [`runtime-monitor.md`](./runtime-monitor.md) — the runtime monitor QA/runtime
+  lane, RBAC contract, and safe `kubectl` allowlist.
+
+## Historical specs — traceability, not source of truth
+
+These are the original GitHub-issue build specs that describe how the system
+reached its present shape. **Do not treat them as current direction.** Where
+they disagree with [`cli-first-architecture.md`](./cli-first-architecture.md),
+the architecture contract wins.
+
+- [`specs/`](./specs) — the original multi-surface build specs and their
+  [`specs/README.md`](./specs/README.md) / [`specs/EPIC.md`](./specs/EPIC.md).
+- [`product-spec.md`](./product-spec.md) — the original product spec.
+
+## Deferred Slack / optional MCP notes
+
+These cover surfaces that are **not** part of the primary path. MCP is optional
+and removable; Slack is deferred until the core is stable.
+
+- [`mcp-audit.md`](./mcp-audit.md) — **Optional / removable (MCP).** Per-tool
+  audit, the CLI/skill replacement mapping, the explicit non-goals, and the
+  CI-enforced isolation boundary that lets the core build and run without MCP.
+- [`slack-production-install.md`](./slack-production-install.md) — **Deferred
+  (Slack).** The (deferred) Slack app setup and install runbook.
+- [`deploy-readiness.md`](./deploy-readiness.md) — **Deferred (Slack).**
+  Pre-deploy / pre-Slack-install readiness checklist.
+- [`intake-github-action.md`](./intake-github-action.md) — **Deferred (Slack).**
+  The GitHub Action intake trigger contract for the optional Slack intake flow.

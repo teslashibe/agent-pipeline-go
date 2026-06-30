@@ -1,5 +1,9 @@
 # Issue Stack Supervisor Runbook
 
+> Part of the current operator path. See the docs landing page,
+> [`docs/README.md`](./README.md), for how this fits alongside the architecture
+> contract and the Cursor skill.
+
 This runbook covers the operational paths for running `agent-pipeline-go` from an issue to a reviewed PR, including single-issue runs, issue-stack DAGs, manual-review recovery, and final feature-branch handoff. The primary simplified path is CLI/Git (`agent-stack`, `agent-mcp-worker`) with the MCP adapter as an optional driver.
 
 > **Slack is a deferred future adapter.** Per [`docs/cli-first-architecture.md`](./cli-first-architecture.md), Slack is not part of the primary simplified path and is not required to run the pipeline. The Slack-triggered sections below are retained for future Slack work and are optional from an operator perspective.
