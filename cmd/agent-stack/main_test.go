@@ -69,6 +69,26 @@ func (f *fakeStackService) Reconcile(_ context.Context, id string) (pipeline.Iss
 	return pipeline.IssueStackReconcileResult{OK: true, StackID: id, Status: pipeline.IssueStackStatusPending, Implemented: false, Message: "active reconcile is not yet implemented"}, nil
 }
 
+type fakeCleanupService struct {
+	opts pipeline.CleanupOptions
+	err  error
+}
+
+func (f *fakeCleanupService) Cleanup(_ context.Context, opts pipeline.CleanupOptions) (pipeline.CleanupResult, error) {
+	f.opts = opts
+	if f.err != nil {
+		return pipeline.CleanupResult{}, f.err
+	}
+	return pipeline.CleanupResult{OK: true, DryRun: opts.DryRun, BaseBranch: opts.BaseBranch}, nil
+}
+
+func withFakeCleanup(t *testing.T, fake cleanupService) {
+	t.Helper()
+	orig := newCleanupService
+	newCleanupService = func() cleanupService { return fake }
+	t.Cleanup(func() { newCleanupService = orig })
+}
+
 type fakeBranchValidationService struct {
 	req pipeline.BranchValidationRequest
 	err error
@@ -152,6 +172,66 @@ func TestRunValidateBranchSurfacesErrors(t *testing.T) {
 		t.Fatalf("exit = %d", code)
 	}
 	if !strings.Contains(stderr.String(), string(pipeline.IssueStackErrorValidationFailed)) {
+		t.Fatalf("stderr = %s", stderr.String())
+	}
+}
+
+func TestRunCleanupDefaultsToDryRun(t *testing.T) {
+	fake := &fakeStackService{statusState: &pipeline.IssueStack{StackID: "stack-1", Status: pipeline.IssueStackStatusCompleted}}
+	var removed []string
+	origRemoveState := removeStackState
+	origRemoveWorktree := removeWorktree
+	removeStackState = func(stateDir, stackID string) { removed = append(removed, "state:"+stateDir+":"+stackID) }
+	removeWorktree = func(context.Context, string, string) error {
+		t.Fatal("removeWorktree called during dry run")
+		return nil
+	}
+	defer func() { removeStackState = origRemoveState; removeWorktree = origRemoveWorktree }()
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"cleanup", "--state-dir", "/tmp/stacks", "--stack-id", "stack-1"}, &stdout, &stderr, func(string) stackService { return fake }, nilValidatorFactory)
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	if len(removed) != 0 {
+		t.Fatalf("dry run removed resources: %v", removed)
+	}
+	if !strings.Contains(stdout.String(), "Dry run") || !strings.Contains(stdout.String(), "Would remove persisted state") {
+		t.Fatalf("stdout = %s", stdout.String())
+	}
+}
+
+func TestRunCleanupRemoveFlag(t *testing.T) {
+	fake := &fakeStackService{statusState: &pipeline.IssueStack{StackID: "stack-1", Status: pipeline.IssueStackStatusCompleted, FeatureBranch: "feature/x"}}
+	var removed []string
+	origRemoveState := removeStackState
+	origRemoveWorktree := removeWorktree
+	removeStackState = func(stateDir, stackID string) { removed = append(removed, "state:"+stateDir+":"+stackID) }
+	removeWorktree = func(_ context.Context, path, branch string) error {
+		removed = append(removed, "worktree:"+path+":"+branch)
+		return nil
+	}
+	defer func() { removeStackState = origRemoveState; removeWorktree = origRemoveWorktree }()
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"cleanup", "--state-dir", "/tmp/stacks", "--stack-id", "stack-1", "--remove", "--worktree", "/tmp/wt"}, &stdout, &stderr, func(string) stackService { return fake }, nilValidatorFactory)
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	want := []string{"worktree:/tmp/wt:feature/x", "state:/tmp/stacks:stack-1"}
+	if strings.Join(removed, ",") != strings.Join(want, ",") {
+		t.Fatalf("removed = %v, want %v", removed, want)
+	}
+}
+
+func TestRunCleanupRefusesActiveStack(t *testing.T) {
+	fake := &fakeStackService{statusState: &pipeline.IssueStack{StackID: "stack-1", Status: pipeline.IssueStackStatusRunning}}
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"cleanup", "--state-dir", "/tmp/stacks", "--stack-id", "stack-1", "--remove"}, &stdout, &stderr, func(string) stackService { return fake }, nilValidatorFactory)
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "not terminal") {
 		t.Fatalf("stderr = %s", stderr.String())
 	}
 }

@@ -1,5 +1,11 @@
 # GitHub Action Intake Trigger
 
+> **Deferred adapter.** This intake trigger feeds the Slack scoping flow, which is
+> a deferred future adapter under
+> [`docs/cli-first-architecture.md`](./cli-first-architecture.md). It is **not part
+> of the simplified CLI/Git path** and is not required to run the pipeline. This
+> contract is retained for future Slack work.
+
 This contract starts Slack scoping only after upstream enrichment marks an issue
 ready. It is label-driven: raw issue creation does not call the intake service.
 

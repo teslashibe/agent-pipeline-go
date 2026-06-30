@@ -1,6 +1,12 @@
 # Issue Stack Supervisor Runbook
 
-This runbook covers the operational paths for running `agent-pipeline-go` from an issue to a reviewed PR, including single-issue runs, Slack-triggered runs, issue-stack DAGs, manual-review recovery, and final feature-branch handoff.
+> Part of the current operator path. See the docs landing page,
+> [`docs/README.md`](./README.md), for how this fits alongside the architecture
+> contract and the Cursor skill.
+
+This runbook covers the operational paths for running `agent-pipeline-go` from an issue to a reviewed PR, including single-issue runs, issue-stack DAGs, manual-review recovery, and final feature-branch handoff. The primary simplified path is CLI/Git (`agent-stack`, `agent-mcp-worker`) with the MCP adapter as an optional driver.
+
+> **Slack is a deferred future adapter.** Per [`docs/cli-first-architecture.md`](./cli-first-architecture.md), Slack is not part of the primary simplified path and is not required to run the pipeline. The Slack-triggered sections below are retained for future Slack work and are optional from an operator perspective.
 
 For agent-facing quick guidance, use `.cursor/skills/agent-pipeline-supervisor/SKILL.md`.
 
@@ -182,15 +188,15 @@ Keep `AGENT_STATE_DIR` outside `AGENT_REPO_DIR`; otherwise generated state files
 
 Use the single-issue pipeline when the work is one isolated issue and should open one PR.
 
-Use Slack-triggered pipeline when the issue is entering through the Slack intake/handoff flow and operator approvals or identity mapping matter.
-
 Use `agent-stack` when related issues form a DAG, child PRs must merge into a feature branch, or final validation must evaluate the integrated feature branch before opening the release PR.
+
+The Slack-triggered pipeline is a **deferred future adapter** (see [`docs/cli-first-architecture.md`](./cli-first-architecture.md)), not part of the primary path. Only reach for it when operating the optional Slack intake/handoff flow where Slack approvals or identity mapping matter; the simplified CLI/Git path does not require it.
 
 Use manual-review recovery only when a run is paused, stale, or in `manual_review` and you have independent evidence for the next action.
 
 ## Single-Issue Pipeline
 
-The normal pipeline is `plan -> code -> review/fix -> PR`. It is typically started by MCP, Slack handoff, or a pre-written pipeline config consumed by `agent-mcp-worker`.
+The normal pipeline is `plan -> code -> review/fix -> PR`. The primary start paths are the MCP adapter or a pre-written pipeline config consumed by `agent-mcp-worker`. (A Slack handoff can also start it, but Slack is a deferred adapter — see Path Selection above.)
 
 Minimum required config values are:
 
@@ -219,6 +225,11 @@ bin/agent-mcp-worker -pipeline <pipeline-id> -resume
 Cancel a stack run through `agent-stack cancel`. For a bare single-issue worker, terminate the persisted worker PID from the state file when operating manually. The MCP cancel tool is an optional adapter, not required for the primary workflow.
 
 ## Slack-Triggered Pipeline
+
+> **Deferred / optional.** Slack is a deferred future adapter under
+> [`docs/cli-first-architecture.md`](./cli-first-architecture.md). This section is
+> retained for future Slack work and is not required for the simplified CLI/Git
+> path. Skip it unless you are operating the optional Slack flow.
 
 The Slack server owns intake, scoped-ticket approval, handoff, and pipeline launch.
 

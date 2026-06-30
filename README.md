@@ -28,7 +28,55 @@ This repo now contains the generic pipeline library plus the `agent-mcp`,
 [`docs/cli-first-architecture.md`](./docs/cli-first-architecture.md) — the
 CLI-first modular architecture doc that supersedes `docs/specs/` for the current
 hardening refactor (Git/GitHub + CLI + Cursor/Claude/Codex skills primary; MCP
-optional; Slack deferred).
+optional; Slack deferred). Slack and the `agent-slack-server` binary are a
+**deferred future adapter** that sits on top of the simplified CLI/Git core; they
+are not required for the primary CLI path.
+
+## Documentation
+
+Start at the docs landing page, [`docs/README.md`](./docs/README.md). It sorts
+every doc into current operator docs, architecture docs, historical specs, and
+deferred Slack / optional MCP notes, so you can find the right doc without
+reading historical specs first.
+
+The primary operator path is **GitHub + the `agent-stack` CLI + the
+Cursor/Claude/Codex skill**:
+
+- [`docs/cli-first-architecture.md`](./docs/cli-first-architecture.md) — the
+  architecture contract (what is primary, optional, and deferred).
+- [`docs/issue-stack-supervisor-runbook.md`](./docs/issue-stack-supervisor-runbook.md)
+  — the full operator runbook and recovery detail.
+- [`.cursor/skills/agent-pipeline-supervisor/SKILL.md`](./.cursor/skills/agent-pipeline-supervisor/SKILL.md)
+  — the Cursor skill for hands-on, live operation.
+
+## Operator quick start
+
+Build the CLI and worker, set the env vars from the
+[runbook](./docs/issue-stack-supervisor-runbook.md), then drive a stack through
+`agent-stack`. The canonical happy path is:
+
+```bash
+# 0. Validate Git/env setup. preflight reads AGENT_REPO_DIR, AGENT_STATE_DIR,
+#    AGENT_WORKTREE_PARENT, and AGENT_WORKER_BIN from the environment; the flags
+#    below just override the repo/state paths.
+agent-stack preflight \
+  -repo-dir "$AGENT_REPO_DIR" -state-dir "$AGENT_STATE_DIR/stacks"
+
+# 1. Submit (alias: start) the issue(s)/DAG and feature branch.
+agent-stack submit \
+  -repo owner/name -base-branch main -feature-branch feature/x \
+  -state-dir "$AGENT_STATE_DIR/stacks" \
+  -issue owner/name#1 -issue owner/name#2 -depends owner/name#2:owner/name#1
+
+# 2. Reconcile in a loop (tick-based) and watch status.
+agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+```
+
+See the [runbook](./docs/issue-stack-supervisor-runbook.md) and the
+[Cursor skill](./.cursor/skills/agent-pipeline-supervisor/SKILL.md) for
+`recover`, `final-validate`, `cleanup`, prerequisites, and manual-review
+recovery.
 
 ## Providers
 
@@ -351,30 +399,26 @@ and release tag policy.
 
 ## Dogfood supervisor prompt
 
-Use this prompt when starting a second Codex terminal to continue operating the
-pipeline in dogfood mode:
+Use this prompt when starting a second Codex/Claude terminal to continue
+operating the pipeline in dogfood mode. It drives the current CLI-first path; for
+hands-on operation prefer the Cursor skill
+([`.cursor/skills/agent-pipeline-supervisor/SKILL.md`](./.cursor/skills/agent-pipeline-supervisor/SKILL.md)).
 
 ```text
-You are working in /Users/brendanplayford/teslashibe/agent-pipeline-go on branch feat/multi-provider-pipeline.
+You are working in a clean agent-pipeline-go checkout ($AGENT_REPO_DIR) on a unique feature branch.
 
-Act as the Agent Pipeline supervisor. Keep using the dogfood pipeline flow we have been using:
+Act as the Agent Pipeline supervisor using the CLI-first path:
+- The architecture contract is docs/cli-first-architecture.md (GitHub + agent-stack CLI + Cursor/Claude/Codex skills primary; MCP optional; Slack deferred).
+- The operator runbook is docs/issue-stack-supervisor-runbook.md; the live skill is .cursor/skills/agent-pipeline-supervisor/SKILL.md.
 - Scope work into GitHub issues with clear user stories, acceptance criteria, technical scope, and verification plan.
 - Mark ready tickets with agent:ready-for-dev.
-- Run tickets through the Codex pipeline targeting feat/multi-provider-pipeline.
-- Open PRs against feat/multi-provider-pipeline.
+- Run tickets through agent-stack (submit/reconcile/status), targeting a feature branch; child PRs merge into the feature branch, the final PR targets main.
+- Always run agent-stack preflight before submit/reconcile.
 - Review PRs, verify CI/local gates, merge only when safe.
 - If review output lands in manual_review, manually inspect, recover only with an audit note, and continue.
-- Keep /tmp/agent-pipeline-dogfood/state and worktrees as the local dogfood state area.
-- Do not touch k8s-control PR #66 unless explicitly asked.
+- Keep AGENT_STATE_DIR and the worktree parent outside the repo as the local dogfood state area.
 
-Current baseline:
-- feat/multi-provider-pipeline is clean and synced.
-- Product spec lives at docs/product-spec.md.
-- ReviewVerdict malformed/prose/string-wrapper bug was fixed in PR #60.
-- No open agent-pipeline-go issues or PRs.
-- k8s-control PR #66 is the draft deployment envelope.
-
-Start by checking git status, open issues/PRs, and existing dogfood state. Then wait for my next ticket or help me create one.
+Start by checking git status, open issues/PRs, and existing dogfood state with agent-stack status. Then wait for my next ticket or help me create one.
 ```
 
 ## Workspace Registry
@@ -410,6 +454,12 @@ trigger listens for `issues.labeled`, `issues.edited`, and
 `agent:intake-ready` or the configured ready label is present.
 
 ## Slack HTTP Server
+
+> **Deferred future adapter.** Slack is deferred under
+> [`docs/cli-first-architecture.md`](./docs/cli-first-architecture.md) and is not
+> required for the primary CLI/Git path. The reference below is retained for future
+> Slack work. See [`docs/slack-production-install.md`](./docs/slack-production-install.md)
+> for the full (deferred) runbook.
 
 `cmd/agent-slack-server` exposes the production HTTP surface for Slack callbacks
 and Kubernetes deployment. It verifies Slack's v0 request signature on every
@@ -505,6 +555,30 @@ agent_supervisor_run(repo="teslashibe/agent-pipeline-go", dry_run=true)
 
 The same report shape feeds the dashboard supervisor summary and future Slack
 status messages.
+
+## Cleanup
+
+`agent-stack cleanup` reclaims stale agent-managed worktrees, completed local
+branches, and terminal pipeline/stack state. It is dry-run by default and
+conservative: dirty worktrees, unmerged/unknown branches, and remote refs are
+never deleted without explicit intent.
+
+```bash
+# Preview (dry-run, nothing deleted):
+bin/agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -base-branch main
+
+# Execute local cleanup and prune terminal state:
+bin/agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -execute -prune-state
+
+# Opt-in, irreversible remote branch deletion:
+bin/agent-stack cleanup -repo-dir "$AGENT_REPO_DIR" -repo owner/name \
+  -execute -include-remote -confirm-remote
+```
+
+The JSON output lists each delete candidate and each skipped item with a reason.
+Use `-force` only after reviewing the dry-run; it can remove unrelated work. See
+[`docs/issue-stack-supervisor-runbook.md`](./docs/issue-stack-supervisor-runbook.md)
+for full safe-usage guidance.
 
 ## License
 

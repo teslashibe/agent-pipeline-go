@@ -14,6 +14,9 @@ boundary.
 
 ## Current workflow
 
+- The docs entry point is the landing page [`docs/README.md`](./docs/README.md).
+  It sorts every doc into current operator docs, architecture docs, historical
+  specs, and deferred Slack / optional MCP notes.
 - The current architecture contract is
   [`docs/cli-first-architecture.md`](./docs/cli-first-architecture.md). It
   defines the CLI-first modular direction (Git/GitHub + CLI + Cursor/Claude/Codex
