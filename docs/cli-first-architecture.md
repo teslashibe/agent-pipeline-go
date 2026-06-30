@@ -120,7 +120,19 @@ function signatures, so the contract survives internal moves.
   CI-enforced isolation boundary (`mcp_boundary_test.go`).
 - **Slack (deferred):** `cmd/agent-slack-server`, `slack_*.go`, and the intake
   path (`intake.go`, `intake_*.go`) are deferred adapters. Kept compiling and
-  tested, but not a hardening focus and not expanded.
+  tested, but not a hardening focus and not expanded. Slack is a **future
+  adapter** that should sit on top of the simplified CLI/Git core, not a
+  required entrypoint for it.
+  - The Slack-named seams that leak into the core/MCP path — `pipeline.SlackActor`,
+    the intake disk store, and the intake commands shared via
+    `agent_pipeline_command` — default to non-Slack actors (e.g. an actor whose
+    `slack_user_id` defaults to `"mcp"`), so they are **operator-optional** today.
+    These abstractions are the intended foundation for a future Slack adapter and
+    are preserved as the seam, **not expanded** under hardening.
+  - Future Slack persona exploration (the Scope Cat / Pipeline Cat / Review Cat
+    persona display-identity model) is tracked in
+    [issue #78](https://github.com/teslashibe/agent-pipeline-go/issues/78). That is
+    **future** work and explicitly does not block CLI/Git/Cursor hardening.
 
 ## Non-goals
 
@@ -146,7 +158,15 @@ node** and treat this doc as a contract:
 - **"Optional dashboard" means**: the read-only dashboard can be absent without
   affecting the pipeline or stack state machines.
 - **"Deferred Slack" means**: Slack code keeps compiling and its tests keep
-  passing, but no new Slack/intake capability is added under hardening.
+  passing, but no new Slack/intake capability is added under hardening. Slack is
+  an operator-optional **future adapter**: the core library + CLI build, vet, and
+  test green without invoking any Slack surface, and the Slack-named seams
+  (`pipeline.SlackActor`, the intake disk store, intake commands shared via
+  `agent_pipeline_command`) default to non-Slack actors. Those seams are
+  preserved as the foundation for a future Slack adapter and must not be expanded
+  under hardening. Future Slack persona scope lives in
+  [issue #78](https://github.com/teslashibe/agent-pipeline-go/issues/78) and does
+  not block CLI/Git/Cursor work.
 - **CI invariant** (from `AGENTS.md`): the full build/vet/test must pass
   **without any provider login or network access**. Any module seam introduced
   by a hardening ticket must hold this line.

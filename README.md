@@ -28,7 +28,9 @@ This repo now contains the generic pipeline library plus the `agent-mcp`,
 [`docs/cli-first-architecture.md`](./docs/cli-first-architecture.md) — the
 CLI-first modular architecture doc that supersedes `docs/specs/` for the current
 hardening refactor (Git/GitHub + CLI + Cursor/Claude/Codex skills primary; MCP
-optional; Slack deferred).
+optional; Slack deferred). Slack and the `agent-slack-server` binary are a
+**deferred future adapter** that sits on top of the simplified CLI/Git core; they
+are not required for the primary CLI path.
 
 ## Providers
 
@@ -362,6 +364,12 @@ trigger listens for `issues.labeled`, `issues.edited`, and
 `agent:intake-ready` or the configured ready label is present.
 
 ## Slack HTTP Server
+
+> **Deferred future adapter.** Slack is deferred under
+> [`docs/cli-first-architecture.md`](./docs/cli-first-architecture.md) and is not
+> required for the primary CLI/Git path. The reference below is retained for future
+> Slack work. See [`docs/slack-production-install.md`](./docs/slack-production-install.md)
+> for the full (deferred) runbook.
 
 `cmd/agent-slack-server` exposes the production HTTP surface for Slack callbacks
 and Kubernetes deployment. It verifies Slack's v0 request signature on every
