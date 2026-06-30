@@ -133,6 +133,53 @@ func TestRunStatusCancelReconcile(t *testing.T) {
 	}
 }
 
+func TestRunPreflightParsesFlagsEnvAndExitCodes(t *testing.T) {
+	orig := preflightHook
+	defer func() { preflightHook = orig }()
+
+	t.Setenv("AGENT_REPO_DIR", "/env/repo")
+	t.Setenv("AGENT_STATE_DIR", "/env/state")
+	t.Setenv("AGENT_WORKTREE_PARENT", "/env/worktrees")
+	t.Setenv("AGENT_WORKER_BIN", "/env/bin/agent-mcp-worker")
+
+	var capturedRepo, capturedState string
+	preflightHook = func(_ context.Context, repoDir, stateDir string) (PreflightHookResult, error) {
+		capturedRepo = repoDir
+		capturedState = stateDir
+		return PreflightHookResult{OK: true, Messages: []string{"[ok] integrated preflight"}}, nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"preflight"}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} })
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	if capturedRepo != "/env/repo" || capturedState != "/env/state" {
+		t.Fatalf("env fallback not applied: repo=%q state=%q", capturedRepo, capturedState)
+	}
+	if !strings.Contains(stdout.String(), "integrated preflight") {
+		t.Fatalf("stdout = %s", stdout.String())
+	}
+
+	preflightHook = func(_ context.Context, repoDir, stateDir string) (PreflightHookResult, error) {
+		capturedRepo = repoDir
+		capturedState = stateDir
+		return PreflightHookResult{OK: false, Messages: []string{"[FAIL] dirty repo"}}, nil
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"preflight", "--repo-dir", "/explicit/repo", "--state-dir", "/explicit/state"}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} })
+	if code != 1 {
+		t.Fatalf("failing hook exit = %d", code)
+	}
+	if capturedRepo != "/explicit/repo" || capturedState != "/explicit/state" {
+		t.Fatalf("explicit flags not applied: repo=%q state=%q", capturedRepo, capturedState)
+	}
+	if !strings.Contains(stdout.String(), "dirty repo") {
+		t.Fatalf("failing stdout = %s", stdout.String())
+	}
+}
+
 func TestRunWritesStructuredErrors(t *testing.T) {
 	fake := &fakeStackService{err: pipeline.NewIssueStackError(pipeline.IssueStackErrorNotFound, "missing", nil)}
 	var stdout, stderr bytes.Buffer

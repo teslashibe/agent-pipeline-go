@@ -89,6 +89,40 @@ go vet ./...
 go build ./...
 ```
 
+## Preflight
+
+Before submitting or reconciling a stack, run the preflight command to catch
+operator setup mistakes before provider agents start work:
+
+```bash
+agent-stack preflight \
+  --repo teslashibe/agent-pipeline-go \
+  --base-branch main \
+  --feature-branch feature/my-stack \
+  --provider claude \
+  --check-provider
+```
+
+Preflight checks (each reported with a `pass`, `warn`, `fail`, or `skip`
+status, an operator-facing message, and a remediation hint):
+
+- the repo (`--repo-dir`/`AGENT_REPO_DIR`) exists and is a clean checkout
+  (skip the clean requirement with `--allow-dirty`);
+- `AGENT_STATE_DIR` is outside `AGENT_REPO_DIR`;
+- `AGENT_WORKTREE_PARENT` exists or can be created;
+- the target feature branch is unique and not checked out by another worktree;
+- `gh` is authenticated and can access the target repo;
+- the base branch is reachable on the remote (and the local `origin/<base>` ref
+  is fresh — a stale ref is a `warn`, not a failure);
+- merge / `--admin` merge permissions are detected or clearly reported;
+- with `--check-provider`, the selected provider binary is installed and
+  authenticated.
+
+Flags fall back to the matching `AGENT_*` env vars: `--repo-dir`
+(`AGENT_REPO_DIR`), `--state-dir` (`AGENT_STATE_DIR`), and `--worktree-parent`
+(`AGENT_WORKTREE_PARENT`). The command prints a JSON report and exits `0` when
+no check fails, `1` when at least one check fails, and `2` on flag errors.
+
 ## State Directories
 
 Pipeline states are stored directly under `AGENT_STATE_DIR`.
