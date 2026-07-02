@@ -117,6 +117,13 @@ func runProviderStage(ctx context.Context, cfg PipelineConfig, stage, workDir, p
 	}
 	opts = append(opts, codegen.WithTimeout(cfg.StageTimeout))
 
+	// Set per-stage effort for Claude Code via env var (takes precedence over /effort).
+	if effort := effortForStage(cfg, stage); effort != "" {
+		prev := os.Getenv("CLAUDE_CODE_EFFORT_LEVEL")
+		os.Setenv("CLAUDE_CODE_EFFORT_LEVEL", effort)
+		defer os.Setenv("CLAUDE_CODE_EFFORT_LEVEL", prev)
+	}
+
 	if stage == "review" {
 		return runReviewStage(ctx, cfg, agent, prompt, workDir, opts...)
 	}

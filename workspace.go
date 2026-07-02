@@ -59,6 +59,11 @@ type WorkspacePipelineDefaults struct {
 	CodeModel           string   `yaml:"code_model,omitempty"`
 	ReviewModel         string   `yaml:"review_model,omitempty"`
 	FixModel            string   `yaml:"fix_model,omitempty"`
+	Effort              string   `yaml:"effort,omitempty"`
+	PlanEffort          string   `yaml:"plan_effort,omitempty"`
+	CodeEffort          string   `yaml:"code_effort,omitempty"`
+	ReviewEffort        string   `yaml:"review_effort,omitempty"`
+	FixEffort           string   `yaml:"fix_effort,omitempty"`
 	MaxReviewIterations int      `yaml:"max_review_iterations"`
 }
 
