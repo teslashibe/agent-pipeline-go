@@ -45,6 +45,13 @@ type PipelineCommandInput struct {
 	Body     string
 	Slack    SlackThreadRef
 	Now      time.Time
+
+	// ObservedBranchHead is the branch head the caller observed at command time
+	// (independently of any stored Handoff diagnostics). The recover command
+	// compares it against the diagnosis's recorded head to invalidate a stale
+	// diagnosis when newer commits landed after it was produced (#135). Empty
+	// means "not observed" and never triggers invalidation.
+	ObservedBranchHead string
 }
 
 type PipelineApprovalState struct {
@@ -144,6 +151,21 @@ func HandlePipelineCommand(state *PipelineState, input PipelineCommandInput) (Pi
 		recordPipelineEvent(state, PipelineEventStageChanged, "pipeline resume requested from Slack", now)
 		result.Resume = true
 	case PipelineCommandRecover:
+		// #135: a diagnosis produced before a root-cause correction (newer branch
+		// commits) must be invalidated by an explicit staleness event rather than
+		// silently preserved as recovery evidence. Prefer the head the caller
+		// observed at command time (independent of any stored Handoff); fall back
+		// to the last head the worker recorded. If it differs from what the
+		// diagnosis was produced against, mark it stale before recording recovery.
+		obsHead := strings.TrimSpace(input.ObservedBranchHead)
+		if obsHead == "" {
+			if obs := pipelineObservedFreshness(state); obs != nil {
+				obsHead = obs.BranchHead
+			}
+		}
+		if obsHead != "" {
+			invalidateStaleDiagnosis(state, &DiagnosisFreshness{BranchHead: obsHead}, now)
+		}
 		markPipelineTerminal(state, PipelineStatusRecovered, "", now)
 		state.Error = firstNonEmptyIntake(strings.TrimSpace(input.Body), "manual recovery recorded")
 		state.Recovery = &PipelineRecovery{
