@@ -27,7 +27,7 @@ func TestIssueStackSupervisorEscalatesAfterBlockedTicksAndClears(t *testing.T) {
 	}
 	stack.Provider = ProviderCodex
 	attachIssueStackPipelineConfigs(stack, ProviderCodex)
-	stack.Supervisor.Escalation = IssueStackEscalationPolicy{AfterBlockedTicks: 2, Mention: "operator"}
+	stack.Supervisor.Policy.Escalation = SupervisorEscalationPolicy{AfterBlockedTicks: 2, Mention: "operator"}
 	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{Status: IssueStackNodeBlocked, BlockingReason: "needs human input"}, now); err != nil {
 		t.Fatalf("mark blocked: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestIssueStackSupervisorEscalatesAfterBlockedTicksAndClears(t *testing.T) {
 func TestIssueStackSupervisorDeletesMergedChildBranch(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
-	stack.Supervisor.Cleanup.OnNodeMerge = IssueStackCleanupDeleteRemoteBranch
+	stack.Supervisor.Policy.Cleanup.OnNodeMerge = SupervisorCleanupDeleteRemoteBranch
 	store := newMemoryIssueStackStore(stack)
 	starter := &fakePipelineStarter{ids: []string{"pipe-88", "pipe-89"}}
 	states := &mutablePipelineStateReader{states: map[string]*PipelineState{}}
@@ -139,7 +139,7 @@ func TestIssueStackSupervisorDeletesMergedChildBranch(t *testing.T) {
 func TestFinalPRBodyClosesLinesPerNode(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
-	stack.Supervisor.Cleanup.FinalPRClosesIssues = true
+	stack.Supervisor.Policy.Cleanup.FinalPRClosesIssues = true
 
 	body := RenderIssueStackFinalPRBody(stack)
 	if got := strings.Count(body, "Closes #"); got != len(stack.Nodes) {
@@ -150,7 +150,7 @@ func TestFinalPRBodyClosesLinesPerNode(t *testing.T) {
 	}
 
 	// Disabled by default: no Closes section.
-	stack.Supervisor.Cleanup.FinalPRClosesIssues = false
+	stack.Supervisor.Policy.Cleanup.FinalPRClosesIssues = false
 	if strings.Contains(RenderIssueStackFinalPRBody(stack), "Closes #") {
 		t.Fatal("Closes lines must be absent when policy disabled")
 	}
@@ -162,7 +162,7 @@ func TestCleanupFailureEscalatesAndKeepsStatus(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
 	stack.Status = IssueStackStatusCompleted
-	stack.Supervisor.Cleanup.OnStackComplete = IssueStackCleanupPrune
+	stack.Supervisor.Policy.Cleanup.OnStackComplete = SupervisorCleanupPrune
 	gh := &fakeIssueStackGitHub{}
 	supervisor := IssueStackSupervisor{
 		GitHub: gh,
@@ -194,7 +194,7 @@ func TestCleanupOnCompleteScopedToStack(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
 	stack.Status = IssueStackStatusCompleted
-	stack.Supervisor.Cleanup.OnStackComplete = IssueStackCleanupPrune
+	stack.Supervisor.Policy.Cleanup.OnStackComplete = SupervisorCleanupPrune
 	stack.Nodes[0].PipelineID = "pipe-88"
 	var got CleanupOptions
 	supervisor := IssueStackSupervisor{

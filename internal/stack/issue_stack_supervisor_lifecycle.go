@@ -296,7 +296,7 @@ func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNod
 		BaseBranch: "", CIStatus: "", LocalVerificationStatus: "passed",
 		LinkedIssue: node.IssueNumber, BranchFresh: false,
 		ReviewPresent: st.Review != nil, ReviewAllMet: st.Review != nil && st.Review.AllMet,
-		Approved: stack.Supervisor.AllowSupervisorAutoApproval || (st.Approval != nil && st.Approval.Status == PipelineApprovalApproved),
+		Approved: stack.Supervisor.AllowSupervisorAutoApproval || stack.Supervisor.Policy.SupervisorAutoApproves() || (st.Approval != nil && st.Approval.Status == PipelineApprovalApproved),
 	}
 	if st.Checks != nil {
 		if st.Checks.Passed {

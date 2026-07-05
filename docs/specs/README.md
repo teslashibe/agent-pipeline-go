@@ -25,6 +25,7 @@
 | [`gitops.md`](./gitops.md) | `internal/gitops/` (`worktree.go`, `github.go`, `worker_start*.go`, `proc.go`), `orchestration.go`, `handoff_start.go` (core) | Worktree/branch/PR operations, worker liveness, and the git/gh side-effect seams. |
 | [`cleanup-validation.md`](./cleanup-validation.md) | `cleanup.go`, `preflight.go`, `branch_validation.go`, `branch_validation_store.go`, `final_validation.go`, `cmd/agent-stack` | Cleanup, preflight, and final branch validation. |
 | [`retry-strategy.md`](./retry-strategy.md) | `retry.go`, `pipeline.go` | Provider-failure taxonomy (rate-limit / transient / deterministic / auth) and capped exponential backoff with full jitter (#141). |
+| [`../../specs/supervisor-policy.md`](../../specs/supervisor-policy.md) | `supervisor_policy.go`, `issue_stack.go`, `internal/stack/issue_stack_service.go`, `internal/stack/issue_stack_supervisor_lifecycle.go`, `cmd/agent-stack` | One declarative `SupervisorPolicy` (merge/review/escalation/operator/cleanup) set at submit, layered defaults→file→env, persisted in stack state and echoed by status (#153). |
 
 ## Hook contract (shared invariant)
 

@@ -43,6 +43,64 @@ func TestDeleteRemoteBranch(t *testing.T) {
 	})
 }
 
+func TestFetchIssueComments(t *testing.T) {
+	t.Run("absent comments degrade gracefully", func(t *testing.T) {
+		orig := GHRun
+		GHRun = func(_ context.Context, _ string, _ ...string) (string, error) {
+			return `{"number":135,"title":"t","body":"b","state":"OPEN","url":"u","labels":[],"author":{"login":"alice"}}`, nil
+		}
+		defer func() { GHRun = orig }()
+		issue, err := NewGH("gh").FetchIssue(context.Background(), "owner/name", 135)
+		if err != nil {
+			t.Fatalf("FetchIssue: %v", err)
+		}
+		if len(issue.Comments) != 0 {
+			t.Fatalf("expected no comments, got %#v", issue.Comments)
+		}
+	})
+
+	t.Run("populated comments preserve order and mapping", func(t *testing.T) {
+		orig := GHRun
+		GHRun = func(_ context.Context, _ string, _ ...string) (string, error) {
+			return `{"number":135,"title":"t","body":"b","state":"OPEN","url":"u","labels":[],"author":{"login":"alice"},
+				"comments":[
+					{"author":{"login":"bob"},"createdAt":"2026-07-01T10:00:00Z","body":"first"},
+					{"author":{"login":"carol"},"createdAt":"2026-07-02T10:00:00Z","body":"second"}
+				]}`, nil
+		}
+		defer func() { GHRun = orig }()
+		issue, err := NewGH("gh").FetchIssue(context.Background(), "owner/name", 135)
+		if err != nil {
+			t.Fatalf("FetchIssue: %v", err)
+		}
+		if len(issue.Comments) != 2 {
+			t.Fatalf("expected 2 comments, got %d", len(issue.Comments))
+		}
+		if issue.Comments[0].Author != "bob" || issue.Comments[0].Body != "first" || issue.Comments[0].CreatedAt != "2026-07-01T10:00:00Z" {
+			t.Fatalf("first comment mismapped: %#v", issue.Comments[0])
+		}
+		if issue.Comments[1].Author != "carol" || issue.Comments[1].Body != "second" {
+			t.Fatalf("second comment mismapped: %#v", issue.Comments[1])
+		}
+	})
+
+	t.Run("requests comments in the json field list", func(t *testing.T) {
+		var got []string
+		orig := GHRun
+		GHRun = func(_ context.Context, _ string, args ...string) (string, error) {
+			got = args
+			return `{"number":1}`, nil
+		}
+		defer func() { GHRun = orig }()
+		if _, err := NewGH("gh").FetchIssue(context.Background(), "owner/name", 1); err != nil {
+			t.Fatalf("FetchIssue: %v", err)
+		}
+		if !strings.Contains(strings.Join(got, " "), "comments") {
+			t.Fatalf("expected comments in json fields, got %v", got)
+		}
+	})
+}
+
 func TestPRNumberFromURL(t *testing.T) {
 	t.Parallel()
 	n, err := prNumberFromURL(context.Background(), NewGH("gh"), "teslashibe/agent-pipeline-go", "https://github.com/teslashibe/agent-pipeline-go/pull/123")

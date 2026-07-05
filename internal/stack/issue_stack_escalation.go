@@ -18,7 +18,7 @@ import (
 // status is determined for the tick. Deduplication is persisted on
 // stack.Escalation so a restart or crash mid-tick never re-notifies.
 func (s IssueStackSupervisor) reconcileEscalation(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) {
-	policy := stack.Supervisor.Escalation
+	policy := stack.Supervisor.Policy.Escalation
 	if stack.Escalation == nil {
 		stack.Escalation = &IssueStackEscalationState{}
 	}
@@ -82,7 +82,7 @@ func escalationTarget(stack *IssueStack) (isPR bool, number int) {
 	return false, 0
 }
 
-func escalationMention(policy IssueStackEscalationPolicy) string {
+func escalationMention(policy SupervisorEscalationPolicy) string {
 	mention := strings.TrimSpace(policy.Mention)
 	if mention == "" {
 		return ""
@@ -93,7 +93,7 @@ func escalationMention(policy IssueStackEscalationPolicy) string {
 	return mention
 }
 
-func (s IssueStackSupervisor) postEscalationComment(ctx context.Context, stack *IssueStack, policy IssueStackEscalationPolicy, now time.Time) (string, error) {
+func (s IssueStackSupervisor) postEscalationComment(ctx context.Context, stack *IssueStack, policy SupervisorEscalationPolicy, now time.Time) (string, error) {
 	if s.GitHub == nil {
 		return "", fmt.Errorf("issue stack supervisor: github client is required for escalation")
 	}
@@ -121,7 +121,7 @@ func (s IssueStackSupervisor) postEscalationComment(ctx context.Context, stack *
 	return fmt.Sprintf("issue#%d", number), nil
 }
 
-func (s IssueStackSupervisor) postEscalationClearedComment(ctx context.Context, stack *IssueStack, policy IssueStackEscalationPolicy, now time.Time) error {
+func (s IssueStackSupervisor) postEscalationClearedComment(ctx context.Context, stack *IssueStack, policy SupervisorEscalationPolicy, now time.Time) error {
 	if s.GitHub == nil {
 		return fmt.Errorf("issue stack supervisor: github client is required for escalation")
 	}
@@ -197,7 +197,7 @@ func (s IssueStackSupervisor) escalateCleanupFailure(ctx context.Context, stack 
 		return
 	}
 	body := fmt.Sprintf("Cleanup step `%s` failed for stack `%s` (fail-open, stack status unchanged: %s):\n\n```\n%s\n```\n", context, stack.StackID, stack.Status, cause.Error())
-	if mention := escalationMention(stack.Supervisor.Escalation); mention != "" {
+	if mention := escalationMention(stack.Supervisor.Policy.Escalation); mention != "" {
 		body = mention + " — " + body
 	}
 	if isPR {
@@ -211,7 +211,7 @@ func (s IssueStackSupervisor) escalateCleanupFailure(ctx context.Context, stack 
 // cleanup.on_node_merge policy. Fail-open: an error is logged/escalated, never
 // blocking the merge. childBranch is the PR's head ref (not the feature branch).
 func (s IssueStackSupervisor) cleanupMergedNodeBranch(ctx context.Context, stack *IssueStack, node *IssueStackNode, childBranch string, now time.Time) {
-	if stack.Supervisor.Cleanup.OnNodeMerge != IssueStackCleanupDeleteRemoteBranch {
+	if stack.Supervisor.Policy.Cleanup.OnNodeMerge != SupervisorCleanupDeleteRemoteBranch {
 		return
 	}
 	childBranch = strings.TrimSpace(childBranch)
@@ -234,7 +234,7 @@ func (s IssueStackSupervisor) cleanupMergedNodeBranch(ctx context.Context, stack
 // cleanupOnStackComplete runs the cleanup engine scoped to this stack with
 // -execute -prune-state semantics per cleanup.on_stack_complete=prune. Fail-open.
 func (s IssueStackSupervisor) cleanupOnStackComplete(ctx context.Context, stack *IssueStack, now time.Time) {
-	if stack.Supervisor.Cleanup.OnStackComplete != IssueStackCleanupPrune {
+	if stack.Supervisor.Policy.Cleanup.OnStackComplete != SupervisorCleanupPrune {
 		return
 	}
 	if stack.Status != IssueStackStatusCompleted {

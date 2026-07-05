@@ -27,16 +27,26 @@ func NewGH(bin string) *GHClient {
 	return &GHClient{bin: bin}
 }
 
+// IssueComment is a single comment on a GitHub issue. Comments carry
+// corrections the author posts after the body is written (the #135 failure),
+// so the pipeline surfaces them to the plan and review stages.
+type IssueComment struct {
+	Author    string `json:"author"`
+	CreatedAt string `json:"createdAt"`
+	Body      string `json:"body"`
+}
+
 // Issue is the subset of a GitHub issue the pipeline needs.
 type Issue struct {
-	Number  int      `json:"number"`
-	Title   string   `json:"title"`
-	Body    string   `json:"body"`
-	State   string   `json:"state"`
-	HTMLURL string   `json:"html_url"`
-	URL     string   `json:"url"`
-	Labels  []string `json:"labels"`
-	Author  string   `json:"author"`
+	Number   int            `json:"number"`
+	Title    string         `json:"title"`
+	Body     string         `json:"body"`
+	State    string         `json:"state"`
+	HTMLURL  string         `json:"html_url"`
+	URL      string         `json:"url"`
+	Labels   []string       `json:"labels"`
+	Author   string         `json:"author"`
+	Comments []IssueComment `json:"comments"`
 }
 
 // IssueListOptions controls read-only GitHub issue list queries.
@@ -179,7 +189,7 @@ func (g *GHClient) FetchIssue(ctx context.Context, repo string, number int) (*Is
 		return nil, errors.New("gh: repo is required")
 	}
 	out, err := g.run(ctx, "issue", "view", fmt.Sprintf("%d", number),
-		"-R", repo, "--json", "number,title,body,state,url,labels,author")
+		"-R", repo, "--json", "number,title,body,state,url,labels,author,comments")
 	if err != nil {
 		return nil, err
 	}
@@ -195,6 +205,13 @@ func (g *GHClient) FetchIssue(ctx context.Context, repo string, number int) (*Is
 		Author struct {
 			Login string `json:"login"`
 		} `json:"author"`
+		Comments []struct {
+			Author struct {
+				Login string `json:"login"`
+			} `json:"author"`
+			CreatedAt string `json:"createdAt"`
+			Body      string `json:"body"`
+		} `json:"comments"`
 	}
 	if err := json.Unmarshal([]byte(out), &raw); err != nil {
 		return nil, fmt.Errorf("gh: parse issue: %w", err)
@@ -203,15 +220,26 @@ func (g *GHClient) FetchIssue(ctx context.Context, repo string, number int) (*Is
 	for _, l := range raw.Labels {
 		labels = append(labels, l.Name)
 	}
+	// gh returns comments oldest-first; preserve that order. An absent comments
+	// key leaves raw.Comments nil, which yields a nil slice and no error.
+	var comments []IssueComment
+	for _, c := range raw.Comments {
+		comments = append(comments, IssueComment{
+			Author:    c.Author.Login,
+			CreatedAt: c.CreatedAt,
+			Body:      c.Body,
+		})
+	}
 	return &Issue{
-		Number:  raw.Number,
-		Title:   raw.Title,
-		Body:    raw.Body,
-		State:   raw.State,
-		HTMLURL: raw.URL,
-		URL:     raw.URL,
-		Labels:  labels,
-		Author:  raw.Author.Login,
+		Number:   raw.Number,
+		Title:    raw.Title,
+		Body:     raw.Body,
+		State:    raw.State,
+		HTMLURL:  raw.URL,
+		URL:      raw.URL,
+		Labels:   labels,
+		Author:   raw.Author.Login,
+		Comments: comments,
 	}, nil
 }
 

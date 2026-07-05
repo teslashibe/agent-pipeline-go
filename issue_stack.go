@@ -27,15 +27,6 @@ const (
 	IssueStackNodeFailed    = "failed"
 )
 
-const (
-	// IssueStackCleanupDeleteRemoteBranch is the cleanup.on_node_merge policy
-	// that deletes a merged child PR's remote branch.
-	IssueStackCleanupDeleteRemoteBranch = "delete_remote_branch"
-	// IssueStackCleanupPrune is the cleanup.on_stack_complete policy that runs
-	// the cleanup engine with -execute -prune-state scoped to the stack.
-	IssueStackCleanupPrune = "prune"
-)
-
 // DefaultIssueStackProvider is the provider used for issue-stack nodes when a
 // node does not specify one. It lives in core because both the core issue-stack
 // model and the extracted internal/stack orchestration select it.
@@ -123,36 +114,9 @@ type IssueStack struct {
 }
 
 type IssueStackSupervisorPolicy struct {
-	AllowSupervisorAutoApproval bool                       `json:"allow_supervisor_auto_approval,omitempty"`
-	QARuntimePolicy             QARuntimeGatePolicy        `json:"qa_runtime_policy,omitempty"`
-	Escalation                  IssueStackEscalationPolicy `json:"escalation,omitempty"`
-	Cleanup                     IssueStackCleanupPolicy    `json:"cleanup,omitempty"`
-}
-
-// IssueStackEscalationPolicy controls when and how the supervisor escalates a
-// persistently blocked stack outward to GitHub. Zero values disable escalation
-// so existing stacks deserialize and behave unchanged.
-type IssueStackEscalationPolicy struct {
-	// AfterBlockedTicks is the number of consecutive blocked reconcile ticks
-	// after which one escalation comment is posted. Zero disables escalation.
-	AfterBlockedTicks int `json:"after_blocked_ticks,omitempty"`
-	// Mention is the @handle (with or without a leading @) mentioned in the
-	// escalation comment.
-	Mention string `json:"mention,omitempty"`
-}
-
-// IssueStackCleanupPolicy controls fail-open cleanup side effects driven by the
-// supervisor. Zero values disable each hook.
-type IssueStackCleanupPolicy struct {
-	// OnNodeMerge, when set to delete_remote_branch, deletes a merged child
-	// PR's remote branch.
-	OnNodeMerge string `json:"on_node_merge,omitempty"`
-	// OnStackComplete, when set to prune, runs the cleanup engine with
-	// -execute -prune-state scoped to this stack on completion.
-	OnStackComplete string `json:"on_stack_complete,omitempty"`
-	// FinalPRClosesIssues, when true, generates a Closes #N line per stack node
-	// in the final PR body so issues close on merge to main.
-	FinalPRClosesIssues bool `json:"final_pr_closes_issues,omitempty"`
+	AllowSupervisorAutoApproval bool                `json:"allow_supervisor_auto_approval,omitempty"`
+	QARuntimePolicy             QARuntimeGatePolicy `json:"qa_runtime_policy,omitempty"`
+	Policy                      SupervisorPolicy    `json:"policy,omitempty"`
 }
 
 // IssueStackEscalationState is the persisted escalation-tracking state on a
@@ -163,6 +127,27 @@ type IssueStackEscalationState struct {
 	Active                  bool   `json:"active,omitempty"`
 	Notified                bool   `json:"notified,omitempty"`
 	CommentRef              string `json:"comment_ref,omitempty"`
+}
+
+// NormalizeSupervisorPolicy migrates legacy autonomy knobs onto the declarative
+// SupervisorPolicy, fills defaults, and keeps the legacy
+// AllowSupervisorAutoApproval field in sync so downstream merge-gate logic
+// behaves identically whether a run was submitted before or after the policy
+// migration. It is idempotent and safe to call on load and on submit.
+func (s *IssueStack) NormalizeSupervisorPolicy() {
+	if s == nil {
+		return
+	}
+	sup := &s.Supervisor
+	// Legacy migration: an old stack with allow_supervisor_auto_approval=true
+	// and no merge.child_prs maps to merge.child_prs=supervisor.
+	if strings.TrimSpace(sup.Policy.Merge.ChildPRs) == "" && sup.AllowSupervisorAutoApproval {
+		sup.Policy.Merge.ChildPRs = SupervisorMergeSupervisor
+	}
+	sup.Policy.Normalize()
+	// Keep the legacy field as the single source of truth for the merge gate:
+	// supervisor authority over child PRs == auto-approval.
+	sup.AllowSupervisorAutoApproval = sup.Policy.SupervisorAutoApproves()
 }
 
 type IssueStackNode struct {

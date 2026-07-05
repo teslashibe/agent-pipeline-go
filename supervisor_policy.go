@@ -1,0 +1,274 @@
+package pipeline
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
+	yaml "gopkg.in/yaml.v3"
+)
+
+// SupervisorPolicy is the single declarative policy that collects every
+// autonomy knob for a stack run — merge authority, review policy, escalation,
+// operator settings, and cleanup — so an operator can declare (and audit)
+// exactly how much authority a run has instead of scattering booleans across
+// stack JSON, env vars, and bash conventions. See specs/supervisor-policy.md.
+type SupervisorPolicy struct {
+	Merge      SupervisorMergePolicy      `json:"merge" yaml:"merge"`
+	Review     SupervisorReviewPolicy     `json:"review" yaml:"review"`
+	Escalation SupervisorEscalationPolicy `json:"escalation" yaml:"escalation"`
+	Operator   SupervisorOperatorPolicy   `json:"operator" yaml:"operator"`
+	Cleanup    SupervisorCleanupPolicy    `json:"cleanup" yaml:"cleanup"`
+
+	// cleanupFinalPRClosesIssuesSet records that FinalPRClosesIssues was set
+	// explicitly by a file/env layer, so Normalize does not clobber an
+	// explicit false back to the default true. It carries no json/yaml tag,
+	// so both codecs ignore it and it never serializes into stack state.
+	cleanupFinalPRClosesIssuesSet bool
+}
+
+// SupervisorMergePolicy governs who holds merge authority.
+type SupervisorMergePolicy struct {
+	// ChildPRs is the authority that may merge child PRs into the feature
+	// branch: supervisor (auto-approve) or human.
+	ChildPRs string `json:"child_prs" yaml:"child_prs"`
+	// FinalPR is the authority that may merge the final PR. Always human.
+	FinalPR string `json:"final_pr" yaml:"final_pr"`
+}
+
+// SupervisorReviewPolicy governs the review loop.
+type SupervisorReviewPolicy struct {
+	MaxIterations int `json:"max_iterations" yaml:"max_iterations"`
+	// DeferredACs controls whether deferred acceptance criteria allow or
+	// block a merge: allow or block.
+	DeferredACs string `json:"deferred_acs" yaml:"deferred_acs"`
+}
+
+// SupervisorEscalationPolicy governs when and how a blocked run escalates.
+type SupervisorEscalationPolicy struct {
+	AfterBlockedTicks int    `json:"after_blocked_ticks" yaml:"after_blocked_ticks"`
+	Channel           string `json:"channel,omitempty" yaml:"channel,omitempty"`
+	Mention           string `json:"mention,omitempty" yaml:"mention,omitempty"`
+}
+
+// SupervisorOperatorPolicy governs the operator (supervise daemon) settings.
+type SupervisorOperatorPolicy struct {
+	Mode      string   `json:"mode" yaml:"mode"`
+	Authority []string `json:"authority,omitempty" yaml:"authority,omitempty"`
+	Budget    string   `json:"budget,omitempty" yaml:"budget,omitempty"`
+	Provider  string   `json:"provider,omitempty" yaml:"provider,omitempty"`
+	Model     string   `json:"model,omitempty" yaml:"model,omitempty"`
+	Effort    string   `json:"effort,omitempty" yaml:"effort,omitempty"`
+}
+
+// SupervisorCleanupPolicy governs post-merge / post-stack cleanup. In this
+// ticket it is schema + defaults only; execution lands with the supervise
+// daemon ticket.
+type SupervisorCleanupPolicy struct {
+	OnNodeMerge         string `json:"on_node_merge" yaml:"on_node_merge"`
+	OnStackComplete     string `json:"on_stack_complete" yaml:"on_stack_complete"`
+	IncludeRemote       bool   `json:"include_remote" yaml:"include_remote"`
+	FinalPRClosesIssues bool   `json:"final_pr_closes_issues" yaml:"final_pr_closes_issues"`
+}
+
+// Merge authority values.
+const (
+	SupervisorMergeSupervisor = "supervisor"
+	SupervisorMergeHuman      = "human"
+)
+
+// Review deferred-AC values.
+const (
+	SupervisorDeferredACsAllow = "allow"
+	SupervisorDeferredACsBlock = "block"
+)
+
+// Operator mode values.
+const (
+	SupervisorOperatorModeOff    = "off"
+	SupervisorOperatorModeDaemon = "daemon"
+)
+
+// Cleanup values.
+const (
+	SupervisorCleanupDeleteRemoteBranch = "delete_remote_branch"
+	SupervisorCleanupNone               = "none"
+	SupervisorCleanupPrune              = "prune"
+)
+
+// DefaultSupervisorPolicy returns the fully-defaulted policy applied when no
+// file or env override is present.
+func DefaultSupervisorPolicy() SupervisorPolicy {
+	p := SupervisorPolicy{}
+	p.Normalize()
+	return p
+}
+
+// Normalize fills unset fields with their documented defaults. It is
+// idempotent, so it is safe to call on load, on submit, and after env
+// overlays.
+func (p *SupervisorPolicy) Normalize() {
+	if p == nil {
+		return
+	}
+	if strings.TrimSpace(p.Merge.ChildPRs) == "" {
+		p.Merge.ChildPRs = SupervisorMergeHuman
+	}
+	if strings.TrimSpace(p.Merge.FinalPR) == "" {
+		p.Merge.FinalPR = SupervisorMergeHuman
+	}
+	if p.Review.MaxIterations <= 0 {
+		p.Review.MaxIterations = 5
+	}
+	if strings.TrimSpace(p.Review.DeferredACs) == "" {
+		p.Review.DeferredACs = SupervisorDeferredACsBlock
+	}
+	if p.Escalation.AfterBlockedTicks < 0 {
+		p.Escalation.AfterBlockedTicks = 0
+	}
+	if p.Escalation.AfterBlockedTicks == 0 {
+		p.Escalation.AfterBlockedTicks = 3
+	}
+	if strings.TrimSpace(p.Operator.Mode) == "" {
+		p.Operator.Mode = SupervisorOperatorModeOff
+	}
+	// A fresh cleanup block (both mode fields empty) has never been persisted,
+	// so we apply the full defaults including FinalPRClosesIssues=true. Once
+	// the block is non-empty (i.e. round-tripped through stack state) Normalize
+	// leaves the stored FinalPRClosesIssues alone, preserving an explicit
+	// false.
+	cleanupFresh := strings.TrimSpace(p.Cleanup.OnNodeMerge) == "" &&
+		strings.TrimSpace(p.Cleanup.OnStackComplete) == ""
+	if strings.TrimSpace(p.Cleanup.OnNodeMerge) == "" {
+		p.Cleanup.OnNodeMerge = SupervisorCleanupDeleteRemoteBranch
+	}
+	if strings.TrimSpace(p.Cleanup.OnStackComplete) == "" {
+		p.Cleanup.OnStackComplete = SupervisorCleanupPrune
+	}
+	if cleanupFresh && !p.cleanupFinalPRClosesIssuesSet {
+		p.Cleanup.FinalPRClosesIssues = true
+	}
+}
+
+// SupervisorAutoApproves reports whether the policy grants the supervisor
+// authority to auto-approve/merge child PRs.
+func (p SupervisorPolicy) SupervisorAutoApproves() bool {
+	return strings.EqualFold(strings.TrimSpace(p.Merge.ChildPRs), SupervisorMergeSupervisor)
+}
+
+// LoadSupervisorPolicyFile reads a YAML policy file. Only fields present in the
+// file are set; the caller is expected to Normalize afterwards.
+func LoadSupervisorPolicyFile(path string) (SupervisorPolicy, error) {
+	var p SupervisorPolicy
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return SupervisorPolicy{}, fmt.Errorf("supervisor policy: read %q: %w", path, err)
+	}
+	if err := yaml.Unmarshal(raw, &p); err != nil {
+		return SupervisorPolicy{}, fmt.Errorf("supervisor policy: parse %q: %w", path, err)
+	}
+	// A present cleanup.final_pr_closes_issues (even false) counts as set.
+	if strings.Contains(string(raw), "final_pr_closes_issues") {
+		p.cleanupFinalPRClosesIssuesSet = true
+	}
+	return p, nil
+}
+
+// ResolveSupervisorPolicy layers defaults -> file -> env, with env winning over
+// file values, and returns the normalized policy. An empty path skips the file
+// layer.
+func ResolveSupervisorPolicy(path string) (SupervisorPolicy, error) {
+	var p SupervisorPolicy
+	if strings.TrimSpace(path) != "" {
+		loaded, err := LoadSupervisorPolicyFile(path)
+		if err != nil {
+			return SupervisorPolicy{}, err
+		}
+		p = loaded
+	}
+	applySupervisorPolicyEnv(&p)
+	p.Normalize()
+	return p, nil
+}
+
+// applySupervisorPolicyEnv overlays AGENT_STACK_* env vars onto the policy.
+// Env vars win over file values because they are applied last. Existing vars
+// (AGENT_STACK_MAX_REVIEW_ITERATIONS, AGENT_STACK_EFFORT) keep working and map
+// onto the corresponding policy fields.
+func applySupervisorPolicyEnv(p *SupervisorPolicy) {
+	if p == nil {
+		return
+	}
+	if v := envTrim("AGENT_STACK_MERGE_CHILD_PRS"); v != "" {
+		p.Merge.ChildPRs = v
+	}
+	if v := envTrim("AGENT_STACK_MERGE_FINAL_PR"); v != "" {
+		p.Merge.FinalPR = v
+	}
+	if v := envTrim("AGENT_STACK_MAX_REVIEW_ITERATIONS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.Review.MaxIterations = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_DEFERRED_ACS"); v != "" {
+		p.Review.DeferredACs = v
+	}
+	if v := envTrim("AGENT_STACK_ESCALATION_AFTER_BLOCKED_TICKS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			p.Escalation.AfterBlockedTicks = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_ESCALATION_CHANNEL"); v != "" {
+		p.Escalation.Channel = v
+	}
+	if v := envTrim("AGENT_STACK_ESCALATION_MENTION"); v != "" {
+		p.Escalation.Mention = v
+	}
+	if v := envTrim("AGENT_STACK_OPERATOR_MODE"); v != "" {
+		p.Operator.Mode = v
+	}
+	if v := envTrim("AGENT_STACK_OPERATOR_AUTHORITY"); v != "" {
+		parts := strings.Split(v, ",")
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		p.Operator.Authority = out
+	}
+	if v := envTrim("AGENT_STACK_OPERATOR_BUDGET"); v != "" {
+		p.Operator.Budget = v
+	}
+	if v := envTrim("AGENT_STACK_OPERATOR_PROVIDER"); v != "" {
+		p.Operator.Provider = v
+	}
+	if v := envTrim("AGENT_STACK_OPERATOR_MODEL"); v != "" {
+		p.Operator.Model = v
+	}
+	if v := envTrim("AGENT_STACK_EFFORT"); v != "" {
+		p.Operator.Effort = v
+	}
+	if v := envTrim("AGENT_STACK_CLEANUP_ON_NODE_MERGE"); v != "" {
+		p.Cleanup.OnNodeMerge = v
+	}
+	if v := envTrim("AGENT_STACK_CLEANUP_ON_STACK_COMPLETE"); v != "" {
+		p.Cleanup.OnStackComplete = v
+	}
+	if v := envTrim("AGENT_STACK_CLEANUP_INCLUDE_REMOTE"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			p.Cleanup.IncludeRemote = b
+		}
+	}
+	if v := envTrim("AGENT_STACK_FINAL_PR_CLOSES_ISSUES"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			p.Cleanup.FinalPRClosesIssues = b
+			p.cleanupFinalPRClosesIssuesSet = true
+		}
+	}
+}
+
+func envTrim(key string) string {
+	return strings.TrimSpace(os.Getenv(key))
+}

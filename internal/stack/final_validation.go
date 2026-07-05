@@ -784,7 +784,7 @@ func RenderIssueStackFinalPRBody(stack *IssueStack) string {
 // every stack issue instead of relying on hand-written PR bodies. Returns "" when
 // the policy is disabled.
 func renderIssueStackClosesLines(stack *IssueStack) string {
-	if stack == nil || !stack.Supervisor.Cleanup.FinalPRClosesIssues {
+	if stack == nil || !stack.Supervisor.Policy.Cleanup.FinalPRClosesIssues {
 		return ""
 	}
 	var b strings.Builder
