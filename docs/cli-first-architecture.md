@@ -101,9 +101,16 @@ function signatures, so the contract survives internal moves.
 
 - **Pipeline paths:** `pipeline.go`, `state.go`, `pipeline_events.go`,
   `pipeline_commands.go`.
-- **Stack paths:** `issue_stack.go`, `issue_stack_service.go`,
-  `issue_stack_store.go`, `issue_stack_supervisor.go`,
-  `issue_stack_final_branch.go`, `issue_stack_errors.go`.
+- **Stack domain (core `pipeline`):** `issue_stack.go`, `issue_stack_store.go`,
+  `issue_stack_errors.go`, and the pure transitions in `state_transitions.go`;
+  `stack_exports.go` exposes the one-way handles the stack layer consumes.
+- **Stack orchestration (`internal/stack`, `package stack`):**
+  `issue_stack_service.go`, `issue_stack_supervisor.go` (+ `_lifecycle.go` /
+  `_config.go` splits), `final_validation.go`, `issue_stack_final_branch.go`,
+  `evidence.go`, `shim.go`. The dependency is strictly one-way —
+  `internal/stack` imports the core `pipeline` package; the core never imports
+  `internal/stack` (mirrors the `internal/slack` seam), so the core builds
+  without the stack package. `cmd/agent-stack` consumes `internal/stack`.
 - **Responsibility:** drive plan → code → review/fix → PR for single issues and
   orchestrate issue DAGs / feature-branch stacks with reconcile-driven
   progression. State persistence stays separable from the state machine so

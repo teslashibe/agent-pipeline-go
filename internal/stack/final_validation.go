@@ -1,11 +1,10 @@
-package pipeline
+package stack
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"sort"
 	"strings"
 	"time"
@@ -86,7 +85,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	fv.BaseBranch = stack.BaseBranch
 	fv.StartedAt = firstNonZeroTime(fv.StartedAt, now)
 	fv.UpdatedAt = now
-	stack.appendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, fmt.Sprintf("started final validation iteration %d for %s", fv.Iteration, stack.FeatureBranch), now)
+	stack.AppendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, fmt.Sprintf("started final validation iteration %d for %s", fv.Iteration, stack.FeatureBranch), now)
 
 	if err := s.prepareFinalBranch(ctx, stack); err != nil {
 		return err
@@ -108,7 +107,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 			Type: SupervisorDecisionQARuntimeGate, Action: SupervisorRecoveryRequestHumanInput,
 			Repo: stack.Repo, Severity: "info", Reason: stack.BlockingReason, CreatedAt: now,
 		})
-		stack.appendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, "QA/runtime gate blocked final validation: "+stack.BlockingReason, now)
+		stack.AppendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, "QA/runtime gate blocked final validation: "+stack.BlockingReason, now)
 		return nil
 	}
 
@@ -132,7 +131,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 			Type: SupervisorDecisionHumanInput, Action: SupervisorRecoveryRequestHumanInput,
 			Repo: stack.Repo, Severity: "info", Reason: stack.BlockingReason, CreatedAt: now,
 		})
-		stack.appendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, stack.BlockingReason, now)
+		stack.AppendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, stack.BlockingReason, now)
 		return nil
 	}
 
@@ -162,7 +161,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 			Type: SupervisorDecisionHumanInput, Action: SupervisorRecoveryRequestHumanInput,
 			Repo: stack.Repo, Severity: "info", Reason: stack.BlockingReason, CreatedAt: now,
 		})
-		stack.appendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, stack.BlockingReason, now)
+		stack.AppendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, stack.BlockingReason, now)
 		return nil
 	}
 
@@ -175,7 +174,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	fv.CompletedAt = &completed
 	applyFinalValidationPhase(stack, now)
 	stack.UpdatedAt = now
-	stack.appendAudit(IssueStackAuditFinalPR, "", "", fv.Phase, fmt.Sprintf("final PR ready: #%d %s", pr.Number, pr.URL), now)
+	stack.AppendAudit(IssueStackAuditFinalPR, "", "", fv.Phase, fmt.Sprintf("final PR ready: #%d %s", pr.Number, pr.URL), now)
 	return nil
 }
 
@@ -411,16 +410,6 @@ func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, 
 func runFinalGit(ctx context.Context, dir string, args ...string) error {
 	_, err := runFinalGitOutput(ctx, dir, args...)
 	return err
-}
-
-func runFinalGitOutput(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return string(out), fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return string(out), nil
 }
 
 type issueStackFinalGHClient struct {
@@ -680,7 +669,7 @@ func finalValidationReviewBlocksRelease(fv *IssueStackFinalValidation) bool {
 
 func recordFinalValidationFindings(stack *IssueStack, fv *IssueStackFinalValidation, findings []IssueStackFinalFinding, now time.Time) {
 	for _, finding := range findings {
-		stack.appendAudit(IssueStackAuditFinalFinding, "", "", finding.Status, fmt.Sprintf("%s %s: %s", finding.Kind, finding.ID, finding.Title), now)
+		stack.AppendAudit(IssueStackAuditFinalFinding, "", "", finding.Status, fmt.Sprintf("%s %s: %s", finding.Kind, finding.ID, finding.Title), now)
 	}
 }
 

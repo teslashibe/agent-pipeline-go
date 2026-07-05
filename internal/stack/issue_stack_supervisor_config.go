@@ -1,4 +1,4 @@
-package pipeline
+package stack
 
 import (
 	"context"
@@ -8,6 +8,96 @@ import (
 	"strings"
 	"time"
 )
+
+// issue_stack_supervisor_config.go holds the supervisor config/env accessors and
+// collaborator construction (pipeline starter, worker starter, branch manager,
+// and defaultIssueStackSupervisor wiring).
+
+func (s IssueStackSupervisor) boundedContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := s.Timeout
+	if timeout <= 0 {
+		timeout = DefaultIssueStackTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func (s IssueStackSupervisor) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s IssueStackSupervisor) staleAfter() time.Duration {
+	if s.StaleAfter > 0 {
+		return s.StaleAfter
+	}
+	return defaultIssueStackStaleAfter
+}
+
+func (s IssueStackSupervisor) hardeningThreshold() int {
+	if s.HardeningThreshold > 0 {
+		return s.HardeningThreshold
+	}
+	return defaultSupervisorHardeningThreshold
+}
+
+func (s IssueStackSupervisor) workerAlive(pid int) bool {
+	if s.WorkerAlive != nil {
+		return s.WorkerAlive(pid)
+	}
+	return WorkerAlive(pid)
+}
+
+func safeIssueStackPausedResume(st *PipelineState) bool {
+	if st == nil || st.Status != PipelineStatusPaused {
+		return false
+	}
+	text := strings.ToLower(strings.Join([]string{st.Error, st.Stage}, " "))
+	if strings.Contains(text, "manual") || strings.Contains(text, "human") ||
+		strings.Contains(text, "approval") || strings.Contains(text, "changes requested") ||
+		strings.Contains(text, "provider output") {
+		return false
+	}
+	return strings.Contains(text, "rate limit") || strings.Contains(text, "rate-limit") ||
+		strings.Contains(text, "rate_limited") || strings.Contains(text, "too many requests") ||
+		strings.Contains(text, "quota")
+}
+
+func auditKey(parts ...string) string {
+	clean := make([]string, 0, len(parts)+1)
+	clean = append(clean, "key")
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			clean = append(clean, strings.NewReplacer(" ", "_", "\n", "_").Replace(trimmed))
+		}
+	}
+	return strings.Join(clean, ":")
+}
+
+func issueStackNodeByIDMutable(stack *IssueStack, id string) *IssueStackNode {
+	if stack == nil {
+		return nil
+	}
+	for i := range stack.Nodes {
+		if stack.Nodes[i].ID == id {
+			return &stack.Nodes[i]
+		}
+	}
+	return nil
+}
+
+func firstPositiveIssueStackInt(values ...int) int {
+	for _, value := range values {
+		if value > 0 {
+			return value
+		}
+	}
+	return 0
+}
 
 type IssueStackDiskPipelineStarter struct {
 	Store  *DiskStore
@@ -68,7 +158,7 @@ func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, ti
 		finalBranchPreparer = GitIssueStackFinalBranchPreparer{RepoDir: repoDir}
 	}
 	return IssueStackSupervisor{
-		Store: store, BranchManager: IssueStackGitBranchManager{GitHub: gh}, FinalBranchPreparer: finalBranchPreparer, GitHub: gh,
+		Store: store, BranchManager: IssueStackGitBranchManager{GitHub: gh}, FinalBranchPreparer: finalBranchPreparer, GitHub: NewGitHubEvidenceClient(gh),
 		PipelineStore: pipelineStore, Starter: IssueStackDiskPipelineStarter{Store: pipelineStore, Worker: worker},
 		WorkerStarter: worker, FinalValidator: IssueStackFinalValidationService{
 			QARunner:       DefaultIssueStackFinalQARunner{RepoDir: repoDir, Timeout: timeout},

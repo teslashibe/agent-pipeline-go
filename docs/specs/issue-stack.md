@@ -15,17 +15,30 @@ final validation, and converge idempotently across repeated `reconcile` ticks.
 
 ## Owning paths
 
+The DAG orchestration (service + supervisor + final validation) lives in the
+`internal/stack` package (`package stack`); the domain model, store, errors, and
+pure transitions stay in the core `pipeline` package. The dependency is one-way:
+`internal/stack` imports `pipeline`; the core never imports `internal/stack`
+(mirrors the `internal/slack` seam in AGENTS.md). Core files that read stack
+state (`cleanup.go`, `branch_validation*.go`) keep working against the in-core
+domain model, so the core still builds without the stack package.
+
 | Path | Responsibility |
 |---|---|
-| `issue_stack.go` | Domain model (`IssueStack`/`IssueStackNode`/`IssueStackEdge`), validation, topological order, readiness (`NextRunnable`), status derivation. |
-| `issue_stack_service.go` | API surface: `Submit`, `Status`, `Cancel`, `AcceptResidualRisk`, `Reconcile`; `DefaultIssueStackProvider = ProviderCodex`. |
-| `issue_stack_supervisor.go` | The reconcile engine (`IssueStackSupervisor.Reconcile`): refresh, recover, merge-gate, start-runnable. |
-| `issue_stack_supervisor_followup.go` | Follow-up hardening-issue creation/reconciliation split out of the supervisor (`createFollowUpIssues`, `finalValidationFollowUpPlans`). |
-| `issue_stack_supervisor_defaults.go` | Default supervisor wiring and starters (`defaultIssueStackSupervisor`, `IssueStackDiskPipelineStarter`, `IssueStackDefaultWorkerStarter`, `IssueStackGitBranchManager`). |
-| `issue_stack_store.go` | `IssueStackDiskStore` persistence; `IssueStackStateDir()` (`AGENT_ISSUE_STACK_STATE_DIR`). |
-| `issue_stack_final_branch.go` | `PrepareFinalBranch` — mirror the local checkout to `origin/<featureBranch>`. |
-| `issue_stack_errors.go` | Typed `IssueStackError` codes and idempotent-retry hints. |
-| `orchestration.go` | A separate intake-driven DAG (`OrchestrationService`) with the same readiness/blocking shape. |
+| `issue_stack.go` (core) | Domain model (`IssueStack`/`IssueStackNode`/`IssueStackEdge`), validation, topological order, readiness (`NextRunnable`), status derivation, `DefaultIssueStackProvider = ProviderCodex`. |
+| `issue_stack_store.go` (core) | `IssueStackDiskStore` persistence; `IssueStackStateDir()` (`AGENT_ISSUE_STACK_STATE_DIR`). |
+| `issue_stack_errors.go` (core) | Typed `IssueStackError` codes and idempotent-retry hints. |
+| `state_transitions.go` (core) | Pure transitions the stack consumes: `SetNodeBlocked`, `ApplyFinalValidationPhase`, `PipelineIsTerminalSuccess`, `PipelineNeedsManualReview`. |
+| `stack_exports.go` (core) | Exported handles (`AppendAudit`, `UpdateIssueStackStatus`, …) that `internal/stack` consumes one-way. |
+| `internal/stack/issue_stack_service.go` | API surface: `Submit`, `Status`, `Cancel`, `AcceptResidualRisk`, `Reconcile`. |
+| `internal/stack/issue_stack_supervisor.go` | Reconcile engine top loop (`IssueStackSupervisor.Reconcile`): refresh + dispatch. |
+| `internal/stack/issue_stack_supervisor_lifecycle.go` | Node lifecycle: recover, merge-gate, dependency block/unblock, hardening follow-ups. |
+| `internal/stack/issue_stack_supervisor_config.go` | Config/env accessors and collaborator construction (`defaultIssueStackSupervisor`). |
+| `internal/stack/final_validation.go` | Final production-readiness validation (`ReconcileFinalValidation`). |
+| `internal/stack/issue_stack_final_branch.go` | `PrepareFinalBranch` — mirror the local checkout to `origin/<featureBranch>`. |
+| `internal/stack/evidence.go` | `GitHubEvidenceClient` adapter over `pipeline.GHClient` (PR evidence + merge), keeping `IssueStack*` types out of the core gh client. |
+| `internal/stack/shim.go` | Alias seam re-exporting the core `pipeline` symbols the stack code reads. |
+| `orchestration.go` (core) | A separate intake-driven DAG (`OrchestrationService`) with the same readiness/blocking shape. |
 
 ## DAG representation and scheduling
 
