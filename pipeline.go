@@ -37,8 +37,13 @@ type PipelineConfig struct {
 	ReviewModel string `json:"review_model,omitempty"`
 	FixModel    string `json:"fix_model,omitempty"`
 
-	// Effort is reserved for provider presets that expose an effort/variant knob.
-	Effort string `json:"effort,omitempty"`
+	// Effort controls adaptive reasoning depth for Claude Code (low/medium/high/xhigh/max).
+	// A single Effort value applies to all stages; per-stage overrides take precedence.
+	Effort       string `json:"effort,omitempty"`
+	PlanEffort   string `json:"plan_effort,omitempty"`
+	CodeEffort   string `json:"code_effort,omitempty"`
+	ReviewEffort string `json:"review_effort,omitempty"`
+	FixEffort    string `json:"fix_effort,omitempty"`
 
 	// Loop bounds.
 	MaxReviewIterations int           `json:"max_review_iterations,omitempty"` // default 3
@@ -1452,6 +1457,31 @@ func modelForStage(cfg PipelineConfig, stage string) string {
 		return cfg.CodeModel
 	}
 	return ""
+}
+
+func effortForStage(cfg PipelineConfig, stage string) string {
+	switch stage {
+	case "plan":
+		if cfg.PlanEffort != "" {
+			return cfg.PlanEffort
+		}
+	case "code":
+		if cfg.CodeEffort != "" {
+			return cfg.CodeEffort
+		}
+	case "review":
+		if cfg.ReviewEffort != "" {
+			return cfg.ReviewEffort
+		}
+	case "fix":
+		if cfg.FixEffort != "" {
+			return cfg.FixEffort
+		}
+		if cfg.CodeEffort != "" {
+			return cfg.CodeEffort
+		}
+	}
+	return cfg.Effort
 }
 
 func injectRules(prompt string, cfg PipelineConfig, _ string) string {
