@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -284,6 +285,48 @@ func TestRecoverInvalidatesStaleDiagnosis(t *testing.T) {
 		t.Fatal("recovered run must not carry an actionable stale diagnosis (#135)")
 	}
 }
+
+// TestReviewOutputFailureStampsObservedHead proves the production wiring is not
+// inert: recordReviewOutputFailure stamps the diagnosis with the branch head the
+// worker recorded at the code/fix handoff (LastObservedHead), which survives the
+// successful handoff that clears Handoff. Without a real stamped head, no later
+// staleness/recover event could ever invalidate the diagnosis (#135).
+func TestReviewOutputFailureStampsObservedHead(t *testing.T) {
+	t.Parallel()
+
+	state := &PipelineState{
+		ID:     "agent-pipe-codex-135b",
+		Status: PipelineStatusRunning,
+		Stage:  "review",
+		// The code-stage handoff succeeded (Handoff is nil) but recorded the head.
+		LastObservedHead: "aaaaaaaaaaaa1111",
+	}
+	recordReviewOutputFailure(state, &StageResult{Output: "not json"}, errReviewUnparsable, nil)
+
+	if state.ReviewOutput == nil || state.ReviewOutput.Freshness == nil {
+		t.Fatalf("diagnosis freshness was not stamped: %#v", state.ReviewOutput)
+	}
+	if got := state.ReviewOutput.Freshness.BranchHead; got != "aaaaaaaaaaaa1111" {
+		t.Fatalf("stamped BranchHead = %q, want the observed head", got)
+	}
+	if !pipelineHasActionableDiagnosis(state) {
+		t.Fatal("a freshly recorded diagnosis should be actionable")
+	}
+
+	// A recover that observes a newer head must now invalidate it end-to-end.
+	got, actions := applyPipelineTransition(*state, PipelineTransitionEvent{
+		Kind:     TransitionProviderOutputStale,
+		Observed: &DiagnosisFreshness{BranchHead: "bbbbbbbbbbbb2222"},
+	}, time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC))
+	if got.ReviewOutput == nil || !got.ReviewOutput.Invalidated {
+		t.Fatal("stamped diagnosis should be invalidated once a newer head is observed")
+	}
+	if !hasAction(actions, ActionPersistState) {
+		t.Fatal("invalidation should persist")
+	}
+}
+
+var errReviewUnparsable = fmt.Errorf("unparsable ReviewVerdict output")
 
 func TestPipelineNeedsManualReview(t *testing.T) {
 	t.Parallel()

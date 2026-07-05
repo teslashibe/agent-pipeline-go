@@ -51,6 +51,7 @@ func ensureRemoteBranchReady(ctx context.Context, gh branchCommitChecker, cfg Pi
 	}
 
 	hasCommits, diagnostics := verifyBranchHandoff(ctx, gh, cfg, wt.Path, branch, stage, issue)
+	recordObservedHead(state, diagnostics)
 	if hasCommits {
 		state.Handoff = nil
 		return nil
@@ -78,10 +79,27 @@ func branchHasCommitsWithRetry(ctx context.Context, gh branchCommitChecker, cfg 
 		return false, nil
 	}
 	hasCommits, diagnostics := verifyBranchHandoff(ctx, gh, cfg, wt.Path, branch, stage, issue)
+	recordObservedHead(state, diagnostics)
 	if hasCommits {
 		state.Handoff = nil
 	}
 	return hasCommits, diagnostics
+}
+
+// recordObservedHead persists the local branch head observed at a handoff onto
+// the run so a provider-output diagnosis carries a real BranchHead and the
+// recover path has an always-available head to compare against, even after
+// Handoff is cleared on a successful handoff (#135). It ignores placeholder
+// error strings and empty values so a missing signal never overwrites a good one.
+func recordObservedHead(state *PipelineState, diagnostics *HandoffDiagnostics) {
+	if state == nil || diagnostics == nil {
+		return
+	}
+	head := strings.TrimSpace(diagnostics.LocalHead)
+	if head == "" || strings.HasPrefix(head, "error:") {
+		return
+	}
+	state.LastObservedHead = head
 }
 
 func verifyBranchHandoff(ctx context.Context, gh branchCommitChecker, cfg PipelineConfig, worktreePath, branch, stage string, issue *Issue) (bool, *HandoffDiagnostics) {

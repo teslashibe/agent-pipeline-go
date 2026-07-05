@@ -110,11 +110,19 @@ stack/node `manual_review` — `manual_review` is a pipeline-only status.
 
 A provider-output diagnosis (`ReviewOutputDiagnostics`) is stamped with a
 `DiagnosisFreshness` (branch head, issue revision, provider-output id) when it is
-recorded (`recordReviewOutputFailure`). A `TransitionProviderOutputStale` event
-carries the currently-observed freshness; `invalidateStaleDiagnosis` compares the
-two and, when any shared field differs, marks the diagnosis `Invalidated`, records
+recorded (`recordReviewOutputFailure`). The branch head comes from
+`PipelineState.LastObservedHead` — the local head the worker records at every
+code/fix handoff (`recordObservedHead`), which **survives the successful handoff
+that clears `Handoff`**, so a diagnosis produced during the review stage still
+carries a real head (without this the fix is inert, since `Handoff` is nil in the
+review stage). A `TransitionProviderOutputStale` event carries the
+currently-observed freshness; `invalidateStaleDiagnosis` compares the two and,
+when any shared field differs, marks the diagnosis `Invalidated`, records
 `InvalidatedReason`, and clears the `provider_output` `FailureKind` so the run is
-no longer pinned in `manual_review` on outdated evidence.
+no longer pinned in `manual_review` on outdated evidence. The `recover` command
+observes the current branch head independently of `Handoff`:
+`DiskStore.ApplyPipelineCommand` runs `git rev-parse HEAD` on the worktree and
+passes it as `PipelineCommandInput.ObservedBranchHead`.
 `pipelineHasActionableDiagnosis` is the predicate recovery logic uses to ignore
 invalidated diagnoses. Empty/missing signals never trigger invalidation (no
 over-invalidation on absent data). The freshness fields are additive/`omitempty`,

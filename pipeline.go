@@ -41,6 +41,15 @@ type PipelineState struct {
 	Handoff *HandoffDiagnostics `json:"handoff,omitempty"`
 	Release *ReleaseState       `json:"release,omitempty"`
 
+	// LastObservedHead is the local branch head SHA the worker most recently
+	// observed at a code/fix handoff (recorded on both success and failure,
+	// unlike Handoff which is cleared on success). It is the always-available
+	// root-cause signal a provider-output diagnosis is stamped against and that
+	// the recover path compares the current head to, so a diagnosis produced
+	// before newer branch commits can be invalidated as stale (#135).
+	// Additive/omitempty so existing state files load unchanged.
+	LastObservedHead string `json:"last_observed_head,omitempty"`
+
 	Slack            SlackThreadRef                   `json:"slack,omitempty"`
 	Checks           *PipelineCheckSummary            `json:"checks,omitempty"`
 	Approval         *PipelineApprovalState           `json:"approval,omitempty"`

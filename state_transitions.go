@@ -221,16 +221,23 @@ func pipelineHasActionableDiagnosis(state *PipelineState) bool {
 }
 
 // pipelineObservedFreshness derives the currently-observed root-cause inputs from
-// the run's latest handoff diagnostics (the branch head the worker last saw). It
-// returns nil when no head has been observed, so callers never invalidate on a
-// missing signal. This is the seam the recover command and stage runner use to
-// build a TransitionProviderOutputStale event.
+// the branch head the worker last recorded. It prefers LastObservedHead — which
+// is stamped at every code/fix handoff and survives the successful handoff that
+// clears Handoff — so a provider-output diagnosis produced during the review
+// stage still carries a real BranchHead (#135). It falls back to live
+// handoff-failure diagnostics when a head has not been recorded yet, and returns
+// nil when no head has been observed so callers never invalidate on a missing
+// signal. This is the seam the recover command and stage runner use to build a
+// TransitionProviderOutputStale event.
 func pipelineObservedFreshness(state *PipelineState) *DiagnosisFreshness {
-	if state == nil || state.Handoff == nil {
+	if state == nil {
 		return nil
 	}
-	head := firstNonEmptyIntake(state.Handoff.LocalHead, state.Handoff.RemoteHead)
-	if strings.TrimSpace(head) == "" {
+	head := strings.TrimSpace(state.LastObservedHead)
+	if head == "" && state.Handoff != nil {
+		head = strings.TrimSpace(firstNonEmptyIntake(state.Handoff.LocalHead, state.Handoff.RemoteHead))
+	}
+	if head == "" || strings.HasPrefix(head, "error:") {
 		return nil
 	}
 	return &DiagnosisFreshness{BranchHead: head}
