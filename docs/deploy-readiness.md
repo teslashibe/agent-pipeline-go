@@ -52,6 +52,10 @@ the checklist below.
 - [ ] Deploy `agent-slack-server` with `/healthz` wired to liveness and
   readiness probes.
 - [ ] Pin the container image by semver tag or immutable `sha-<git-sha>` tag.
+- [ ] Confirm the target image tag exists in GHCR before pinning. The container
+  workflow's post-publish verification step gates this automatically; do not
+  pin a tag whose publish job (or verification step) did not pass. See
+  [`docs/container.md`](./container.md) GHCR publish permissions and issue #83.
 - [ ] Run as the non-root image user.
 - [ ] Mount persistent writable volumes for `AGENT_STATE_DIR`,
   `AGENT_INTAKE_STATE_DIR`, `AGENT_WORKTREE_PARENT`, and provider auth/cache
