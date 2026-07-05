@@ -11,6 +11,14 @@
 GitHub-issue build specs for turning the Claude-only `claude-go` pipeline into a
 **multi-platform** (Claude / Codex / Gemini / OpenCode) autonomous dev pipeline.
 
+## Current supplementary specs
+
+- [`retry-strategy.md`](./retry-strategy.md) — provider-failure taxonomy
+  (rate-limit / transient / deterministic / auth) and the capped
+  exponential-backoff-with-full-jitter retry policy (issue #141). Unlike the
+  historical build specs below, this one documents current, shipped behaviour in
+  [`../../retry.go`](../../retry.go).
+
 These are written to be fed, one issue at a time, into the `claude-go` pipeline
 running **Opus 4.8 at high effort** (`claude_pipeline_run`). Each issue is
 self-contained, has numbered steps, code sketches, exact verified CLI flags, a
