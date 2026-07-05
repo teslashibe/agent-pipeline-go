@@ -1423,7 +1423,7 @@ func runStage(ctx context.Context, cfg PipelineConfig, store *pipelineStore, pid
 	var res *StageResult
 	err := policy.RunWithRetry(ctx, fmt.Sprintf("pipeline %s: stage %s", pid, stage), func() error {
 		var e error
-		res, e = runProviderStageFunc(stageCtx, cfg, stage, workDir, prompt)
+		res, e = RunProviderStageFunc(stageCtx, cfg, stage, workDir, prompt)
 		return e
 	}, log.Printf)
 	return res, err

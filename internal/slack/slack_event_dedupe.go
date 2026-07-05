@@ -1,4 +1,4 @@
-package pipeline
+package slack
 
 import (
 	"fmt"
@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-type SlackEventDedupe struct {
+type slackEventDedupe struct {
 	mu       sync.Mutex
 	ttl      time.Duration
 	max      int
@@ -16,17 +16,17 @@ type SlackEventDedupe struct {
 	now      func() time.Time
 }
 
-func NewSlackEventDedupe(max int, ttl time.Duration) *SlackEventDedupe {
+func newSlackEventDedupe(max int, ttl time.Duration) *slackEventDedupe {
 	if max <= 0 {
 		max = 1024
 	}
 	if ttl <= 0 {
 		ttl = 10 * time.Minute
 	}
-	return &SlackEventDedupe{ttl: ttl, max: max, seen: map[string]time.Time{}}
+	return &slackEventDedupe{ttl: ttl, max: max, seen: map[string]time.Time{}}
 }
 
-func (d *SlackEventDedupe) Seen(eventID, fallback string) bool {
+func (d *slackEventDedupe) Seen(eventID, fallback string) bool {
 	if d == nil {
 		return false
 	}
@@ -58,7 +58,7 @@ func (d *SlackEventDedupe) Seen(eventID, fallback string) bool {
 	return false
 }
 
-func (d *SlackEventDedupe) remember(key string, now time.Time) {
+func (d *slackEventDedupe) remember(key string, now time.Time) {
 	if _, ok := d.seen[key]; ok {
 		d.seen[key] = now
 		return
@@ -72,7 +72,7 @@ func (d *SlackEventDedupe) remember(key string, now time.Time) {
 	}
 }
 
-func (d *SlackEventDedupe) prune(now time.Time) {
+func (d *slackEventDedupe) prune(now time.Time) {
 	if d.ttl <= 0 {
 		return
 	}

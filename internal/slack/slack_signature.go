@@ -1,4 +1,4 @@
-package pipeline
+package slack
 
 import (
 	"crypto/hmac"
@@ -11,11 +11,11 @@ import (
 	"time"
 )
 
-const DefaultSlackReplayWindow = 5 * time.Minute
+const defaultSlackReplayWindow = 5 * time.Minute
 
-// VerifySlackSignature verifies Slack's v0 request signature and rejects stale
+// verifySlackSignature verifies Slack's v0 request signature and rejects stale
 // timestamps. Callers must pass the exact raw request body Slack signed.
-func VerifySlackSignature(headers http.Header, body []byte, signingSecret string, now time.Time, replayWindow time.Duration) error {
+func verifySlackSignature(headers http.Header, body []byte, signingSecret string, now time.Time, replayWindow time.Duration) error {
 	signingSecret = strings.TrimSpace(signingSecret)
 	if signingSecret == "" {
 		return fmt.Errorf("slack signature: signing secret is required")
@@ -24,7 +24,7 @@ func VerifySlackSignature(headers http.Header, body []byte, signingSecret string
 		now = time.Now()
 	}
 	if replayWindow <= 0 {
-		replayWindow = DefaultSlackReplayWindow
+		replayWindow = defaultSlackReplayWindow
 	}
 	tsValue := strings.TrimSpace(headers.Get("X-Slack-Request-Timestamp"))
 	if tsValue == "" {

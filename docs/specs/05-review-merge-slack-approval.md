@@ -338,7 +338,10 @@ Future `cmd/agent-mcp-worker` wiring should:
 
 ### Slack webhook package
 
-A future `slack` or `internal/slack` package should:
+The Slack HTTP transport now lives in the `internal/slack` package
+(`package slack`), consumed only by `cmd/agent-slack-server`; the core
+`pipeline` package must never import it (enforced by `TestSlackBoundary`). It
+should:
 
 - verify Slack signatures and reject replayed timestamps;
 - parse button, modal, and slash-command payloads into `PipelineCommand`;

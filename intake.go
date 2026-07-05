@@ -241,13 +241,13 @@ func (s IntakeService) OpenOrResumeSlackThread(req IntakeRequest) (*IntakeState,
 	if err := s.Store.WriteState(state); err != nil {
 		return nil, false, err
 	}
-	if err := s.Slack.PostReply(state.Slack, intakeScopingStatusReply(state)); err != nil {
+	if err := s.Slack.PostReply(state.Slack, IntakeScopingStatusReply(state)); err != nil {
 		return nil, false, err
 	}
 	return state, false, nil
 }
 
-func intakeScopingStatusReply(state *IntakeState) string {
+func IntakeScopingStatusReply(state *IntakeState) string {
 	if state == nil {
 		return "Scope Cat: I opened this issue thread. Next: clarify scope here so the team has one place to work from."
 	}

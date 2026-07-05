@@ -392,7 +392,7 @@ func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, 
 		return nil, nil, err
 	}
 	cfg := PipelineConfig{Provider: ProviderCodex, Repo: stack.Repo, BaseBranch: stack.FeatureBranch, RepoDir: firstNonEmptyIntake(r.RepoDir, "."), PlanModel: r.Model, StageTimeout: r.StageTimeout}
-	res, err := runProviderStageFunc(ctx, cfg, "plan", cfg.RepoDir, buildIssueStackFinalReviewPrompt(stack, qa))
+	res, err := RunProviderStageFunc(ctx, cfg, "plan", cfg.RepoDir, buildIssueStackFinalReviewPrompt(stack, qa))
 	if err != nil {
 		return nil, nil, err
 	}
