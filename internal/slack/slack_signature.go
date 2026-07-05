@@ -1,4 +1,4 @@
-package pipeline
+package slack
 
 import (
 	"crypto/hmac"

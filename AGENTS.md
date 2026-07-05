@@ -57,6 +57,13 @@ boundary.
 - Library package name: `pipeline`. Binaries include `cmd/agent-mcp`,
   `cmd/agent-mcp-worker`, `cmd/agent-stack`, `cmd/agent-slack-server`, and
   read-only dashboard/QA lanes.
+- The deferred Slack HTTP transport lives in `internal/slack` (`package slack`)
+  and is consumed only by `cmd/agent-slack-server`. The dependency is one-way:
+  `internal/slack` imports the core `pipeline` package; the core must never
+  import `internal/slack` (enforced by `TestSlackBoundary`). Slack/intake seams
+  the core and MCP worker genuinely use (`SlackActor`, `SlackThreadRef`,
+  `SlackWebClient`, `IntakeService`, the intake disk store/commands) stay in the
+  core `pipeline` package by design.
 - Keep the library testable: put side effects (`git`, `gh`, agent exec) behind
   small interfaces or overridable function vars so tests can fake them — mirror
   `codegen-go`'s `var claudeBinary` fake-binary pattern.

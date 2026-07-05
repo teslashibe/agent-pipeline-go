@@ -1,4 +1,6 @@
-package pipeline
+package slack
+
+import pipeline "github.com/teslashibe/agent-pipeline-go"
 
 import (
 	"context"
@@ -8,17 +10,17 @@ import (
 )
 
 type SlackTeamDeskClient interface {
-	PostTeamDeskReply(thread SlackThreadRef, text string, identity SlackPresentationIdentity) error
+	PostTeamDeskReply(thread pipeline.SlackThreadRef, text string, identity pipeline.SlackPresentationIdentity) error
 }
 
 type SlackTeamDeskService struct {
-	Discovery    IssueDiscoveryService
-	Intake       *IntakeService
-	Handoff      *HandoffService
-	HandoffInput HandoffInput
-	Identity     *SlackIdentityMapper
+	Discovery    pipeline.IssueDiscoveryService
+	Intake       *pipeline.IntakeService
+	Handoff      *pipeline.HandoffService
+	HandoffInput pipeline.HandoffInput
+	Identity     *pipeline.SlackIdentityMapper
 	Slack        SlackTeamDeskClient
-	Presentation SlackPresentationConfig
+	Presentation pipeline.SlackPresentationConfig
 	Logger       *slog.Logger
 }
 
@@ -34,19 +36,19 @@ type SlackTeamDeskEvent struct {
 type SlackTeamDeskResult struct {
 	Intent   string
 	Message  string
-	Started  []IssueCandidate
-	Resumed  []IssueCandidate
-	Launched []IssueCandidate
+	Started  []pipeline.IssueCandidate
+	Resumed  []pipeline.IssueCandidate
+	Launched []pipeline.IssueCandidate
 	Errors   []string
 }
 
 func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEvent) (SlackTeamDeskResult, error) {
 	text := stripSlackMentions(event.Text)
-	thread := SlackThreadRef{
+	thread := pipeline.SlackThreadRef{
 		TeamID:    event.TeamID,
 		ChannelID: event.ChannelID,
-		ParentTS:  firstNonEmptyIntake(event.ThreadTS, event.MessageTS),
-		ThreadTS:  firstNonEmptyIntake(event.ThreadTS, event.MessageTS),
+		ParentTS:  firstNonEmpty(event.ThreadTS, event.MessageTS),
+		ThreadTS:  firstNonEmpty(event.ThreadTS, event.MessageTS),
 	}
 	intent := classifyTeamDeskIntent(text)
 	var msg string
@@ -63,7 +65,7 @@ func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEve
 		msg = renderIssueDiscoverySlack(candidates)
 		result.Intent = intent
 	case "start":
-		selections := ParseSlackIssueSelections(text)
+		selections := pipeline.ParseSlackIssueSelections(text)
 		if len(selections) == 0 {
 			msg = "Scope Cat: I can start issues when you name them clearly, like `start issue 5` or `start smore#614`."
 			result.Intent = "unknown"
@@ -88,43 +90,43 @@ func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEve
 		result.Message = msg
 	}
 	if s.Slack != nil && thread.ChannelID != "" {
-		if err := s.Slack.PostTeamDeskReply(thread, result.Message, s.Presentation.Identity(IntakeRoleScopingAgent)); err != nil {
+		if err := s.Slack.PostTeamDeskReply(thread, result.Message, s.Presentation.Identity(pipeline.IntakeRoleScopingAgent)); err != nil {
 			return result, err
 		}
 	}
 	return result, nil
 }
 
-func (s SlackTeamDeskService) startSelections(ctx context.Context, event SlackTeamDeskEvent, selections []SlackIssueSelection) ([]IssueCandidate, []IssueCandidate, []IssueCandidate, error) {
+func (s SlackTeamDeskService) startSelections(ctx context.Context, event SlackTeamDeskEvent, selections []pipeline.SlackIssueSelection) ([]pipeline.IssueCandidate, []pipeline.IssueCandidate, []pipeline.IssueCandidate, error) {
 	if s.Intake == nil {
 		return nil, nil, nil, fmt.Errorf("team desk: intake service is required")
 	}
-	var started, resumed, launched []IssueCandidate
+	var started, resumed, launched []pipeline.IssueCandidate
 	for _, sel := range selections {
 		candidate, err := s.Discovery.FetchCandidate(ctx, sel)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		req := IntakeRequest{
-			Event:          IntakeRequestEvent,
-			SchemaVersion:  IntakeSchemaVersion,
+		req := pipeline.IntakeRequest{
+			Event:          pipeline.IntakeRequestEvent,
+			SchemaVersion:  pipeline.IntakeSchemaVersion,
 			IdempotencyKey: fmt.Sprintf("slack-team-desk:%s:%d", candidate.Repo, candidate.Number),
-			Source: IntakeSource{
+			Source: pipeline.IntakeSource{
 				Repo:        candidate.Repo,
 				IssueNumber: candidate.Number,
-				IssueURL:    firstNonEmptyIntake(candidate.URL, fmt.Sprintf("https://github.com/%s/issues/%d", candidate.Repo, candidate.Number)),
-				Title:       firstNonEmptyIntake(candidate.Title, fmt.Sprintf("%s#%d", candidate.Repo, candidate.Number)),
+				IssueURL:    firstNonEmpty(candidate.URL, fmt.Sprintf("https://github.com/%s/issues/%d", candidate.Repo, candidate.Number)),
+				Title:       firstNonEmpty(candidate.Title, fmt.Sprintf("%s#%d", candidate.Repo, candidate.Number)),
 				Labels:      candidate.Labels,
 			},
 			WorkspaceHint: candidate.Workspace,
-			RoutingHints:  IntakeRoutingHints{AppKey: candidate.Workspace, PrimaryRepo: candidate.Repo},
-			Enrichment:    IntakeEnrichment{Status: "slack_team_desk"},
+			RoutingHints:  pipeline.IntakeRoutingHints{AppKey: candidate.Workspace, PrimaryRepo: candidate.Repo},
+			Enrichment:    pipeline.IntakeEnrichment{Status: "slack_team_desk"},
 		}
 		state, wasResumed, err := s.Intake.OpenOrResumeSlackThread(req)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		candidate.URL = firstNonEmptyIntake(candidate.URL, state.SourceIssueURL)
+		candidate.URL = firstNonEmpty(candidate.URL, state.SourceIssueURL)
 		if state.Slack.Permalink != "" {
 			candidate.URL = state.Slack.Permalink
 		}
@@ -132,8 +134,8 @@ func (s SlackTeamDeskService) startSelections(ctx context.Context, event SlackTe
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if !didLaunch && wasResumed && state.Status != IntakeStatusApprovedForDev && s.Intake.Slack != nil {
-			if err := s.Intake.Slack.PostReply(state.Slack, intakeScopingStatusReply(state)); err != nil {
+		if !didLaunch && wasResumed && state.Status != pipeline.IntakeStatusApprovedForDev && s.Intake.Slack != nil {
+			if err := s.Intake.Slack.PostReply(state.Slack, pipeline.IntakeScopingStatusReply(state)); err != nil {
 				return nil, nil, nil, err
 			}
 		}
@@ -148,8 +150,8 @@ func (s SlackTeamDeskService) startSelections(ctx context.Context, event SlackTe
 	return started, resumed, launched, nil
 }
 
-func (s SlackTeamDeskService) maybeStartReadyWorkflow(ctx context.Context, event SlackTeamDeskEvent, state *IntakeState, candidate IssueCandidate) (bool, error) {
-	if s.Handoff == nil || state == nil || state.Status != IntakeStatusApprovedForDev {
+func (s SlackTeamDeskService) maybeStartReadyWorkflow(ctx context.Context, event SlackTeamDeskEvent, state *pipeline.IntakeState, candidate pipeline.IssueCandidate) (bool, error) {
+	if s.Handoff == nil || state == nil || state.Status != pipeline.IntakeStatusApprovedForDev {
 		return false, nil
 	}
 	if len(state.ScopePackets) == 0 || state.ScopedTicket == nil {
@@ -192,7 +194,7 @@ func classifyTeamDeskIntent(text string) string {
 		return "diagnostics"
 	}
 	if strings.Contains(lower, "start") || strings.Contains(lower, "get issue") || strings.Contains(lower, "kick off") || strings.Contains(lower, "going") {
-		if len(ParseSlackIssueSelections(lower)) > 0 {
+		if len(pipeline.ParseSlackIssueSelections(lower)) > 0 {
 			return "start"
 		}
 	}
@@ -200,7 +202,7 @@ func classifyTeamDeskIntent(text string) string {
 }
 
 func (s SlackTeamDeskService) renderDiagnostics(text string) string {
-	selections := ParseSlackIssueSelections(text)
+	selections := pipeline.ParseSlackIssueSelections(text)
 	if len(selections) == 0 {
 		return "Scope Cat: diagnostics are available when you name an issue, like `diagnostics issue 5`."
 	}
@@ -238,11 +240,11 @@ func (s SlackTeamDeskService) renderDiagnostics(text string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func renderIssueDiscoverySlack(candidates []IssueCandidate) string {
+func renderIssueDiscoverySlack(candidates []pipeline.IssueCandidate) string {
 	var b strings.Builder
 	b.WriteString("Scope Cat: Here are the best candidates I found.\n")
 	b.WriteString("Reply in this thread with `start issue 614`, `start 614`, `start #614`, or `start smore#614`.\n")
-	for _, readiness := range IssueReadinessOrder {
+	for _, readiness := range pipeline.IssueReadinessOrder {
 		items := candidatesForReadiness(candidates, readiness, 5)
 		b.WriteString("\n")
 		b.WriteString(readiness)
@@ -254,8 +256,8 @@ func renderIssueDiscoverySlack(candidates []IssueCandidate) string {
 		for _, c := range items {
 			b.WriteString(fmt.Sprintf("- #%d %s (%s/%s) — %s. Next: %s.\n",
 				c.Number,
-				firstNonEmptyIntake(c.Title, fmt.Sprintf("%s#%d", c.Repo, c.Number)),
-				firstNonEmptyIntake(c.Workspace, "workspace"),
+				firstNonEmpty(c.Title, fmt.Sprintf("%s#%d", c.Repo, c.Number)),
+				firstNonEmpty(c.Workspace, "workspace"),
 				c.Repo,
 				c.Readiness,
 				c.SuggestedAction))
@@ -292,7 +294,7 @@ func visibleSlackSelectionError(err error) string {
 	}
 }
 
-func renderIssueStartSummary(started, resumed, launched []IssueCandidate) string {
+func renderIssueStartSummary(started, resumed, launched []pipeline.IssueCandidate) string {
 	var b strings.Builder
 	b.WriteString("Scope Cat: done. ")
 	if len(launched) > 0 {
@@ -322,7 +324,7 @@ func renderIssueStartSummary(started, resumed, launched []IssueCandidate) string
 		}
 		b.WriteString(". ")
 	}
-	all := append(append(append([]IssueCandidate{}, launched...), started...), resumed...)
+	all := append(append(append([]pipeline.IssueCandidate{}, launched...), started...), resumed...)
 	if len(all) > 0 {
 		b.WriteString("Issue threads: ")
 		parts := make([]string, 0, len(all))
@@ -342,8 +344,8 @@ func renderIssueStartSummary(started, resumed, launched []IssueCandidate) string
 	return strings.TrimSpace(b.String())
 }
 
-func candidatesForReadiness(candidates []IssueCandidate, readiness string, limit int) []IssueCandidate {
-	var out []IssueCandidate
+func candidatesForReadiness(candidates []pipeline.IssueCandidate, readiness string, limit int) []pipeline.IssueCandidate {
+	var out []pipeline.IssueCandidate
 	for _, c := range candidates {
 		if c.Readiness == readiness {
 			out = append(out, c)

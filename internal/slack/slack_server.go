@@ -1,4 +1,6 @@
-package pipeline
+package slack
+
+import pipeline "github.com/teslashibe/agent-pipeline-go"
 
 import (
 	"context"
@@ -17,9 +19,9 @@ import (
 type SlackHTTPServer struct {
 	SigningSecret    string
 	ReplayWindow     time.Duration
-	Intake           SlackIntakeAdapter
-	Pipeline         SlackPipelineAdapter
-	IntakeService    *IntakeService
+	Intake           pipeline.SlackIntakeAdapter
+	Pipeline         pipeline.SlackPipelineAdapter
+	IntakeService    *pipeline.IntakeService
 	TeamDesk         *SlackTeamDeskService
 	Dedupe           *SlackEventDedupe
 	DiscoveryThreads *SlackDiscoveryThreadRegistry
@@ -28,33 +30,33 @@ type SlackHTTPServer struct {
 	Now              func() time.Time
 }
 
-func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
-	HandoffGitHubClient
-	ScopedTicketGitHubClient
-	IssueDiscoveryGitHubReader
+func NewSlackHTTPServerFromConfig(cfg pipeline.SlackServerConfig, gh interface {
+	pipeline.HandoffGitHubClient
+	pipeline.ScopedTicketGitHubClient
+	pipeline.IssueDiscoveryGitHubReader
 }) (*SlackHTTPServer, error) {
 	if err := cfg.ValidateRuntime(); err != nil {
 		return nil, err
 	}
-	intakeStore := NewIntakeDiskStore()
+	intakeStore := pipeline.NewIntakeDiskStore()
 	if err := intakeStore.EnsureDir(); err != nil {
 		return nil, err
 	}
-	pipelineStore := NewDiskStore()
+	pipelineStore := pipeline.NewDiskStore()
 	if err := pipelineStore.EnsureDir(); err != nil {
 		return nil, err
 	}
-	workspaces, err := LoadWorkspaceRegistry(cfg.WorkspaceRegistryPath)
+	workspaces, err := pipeline.LoadWorkspaceRegistry(cfg.WorkspaceRegistryPath)
 	if err != nil {
 		return nil, err
 	}
-	slackClient := SlackWebClient{
+	slackClient := pipeline.SlackWebClient{
 		BotToken:     cfg.BotToken,
 		PublicURL:    cfg.PublicURL,
 		Presentation: cfg.Presentation,
 	}
-	identity := NewSlackIdentityMapper(cfg.IdentityMappings)
-	starter := PipelineStarterFunc(func(ctx context.Context, pcfg PipelineConfig) (string, error) {
+	identity := pipeline.NewSlackIdentityMapper(cfg.IdentityMappings)
+	starter := pipeline.PipelineStarterFunc(func(ctx context.Context, pcfg pipeline.PipelineConfig) (string, error) {
 		pcfg.PipelineID = fmt.Sprintf("agent-pipe-%s-%d-%d", pcfg.Provider, pcfg.IssueNumber, time.Now().UnixNano())
 		if err := pipelineStore.EnsureDir(); err != nil {
 			return "", err
@@ -62,13 +64,13 @@ func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
 		if err := pipelineStore.WriteConfig(pcfg.PipelineID, pcfg); err != nil {
 			return "", err
 		}
-		if err := StartWorker(context.Background(), pcfg.PipelineID, false, WorkerStarterConfig{WorkerBin: cfg.WorkerBin}); err != nil {
+		if err := pipeline.StartWorker(context.Background(), pcfg.PipelineID, false, pipeline.WorkerStarterConfig{WorkerBin: cfg.WorkerBin}); err != nil {
 			return "", err
 		}
 		return pcfg.PipelineID, nil
 	})
-	scoped := &ScopedTicketService{GitHub: gh, Store: intakeStore}
-	handoff := &HandoffService{
+	scoped := &pipeline.ScopedTicketService{GitHub: gh, Store: intakeStore}
+	handoff := &pipeline.HandoffService{
 		GitHub:       gh,
 		Slack:        slackClient,
 		Store:        intakeStore,
@@ -76,7 +78,7 @@ func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
 		Starter:      starter,
 		Presentation: cfg.Presentation,
 	}
-	input := HandoffInput{
+	input := pipeline.HandoffInput{
 		RepoDir:                   cfg.RepoDir,
 		WorktreeParent:            cfg.WorktreeParent,
 		RulesDir:                  cfg.RulesDir,
@@ -88,28 +90,28 @@ func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
 	}
 	return &SlackHTTPServer{
 		SigningSecret: cfg.SigningSecret,
-		Intake: SlackIntakeAdapter{
+		Intake: pipeline.SlackIntakeAdapter{
 			Store:        intakeStore,
 			Identity:     identity,
 			ScopedTicket: scoped,
 			Handoff:      handoff,
 			HandoffInput: input,
 		},
-		Pipeline: SlackPipelineAdapter{Store: pipelineStore, Identity: identity},
-		IntakeService: &IntakeService{
+		Pipeline: pipeline.SlackPipelineAdapter{Store: pipelineStore, Identity: identity},
+		IntakeService: &pipeline.IntakeService{
 			Store:      intakeStore,
 			Workspaces: workspaces,
 			Slack:      slackClient,
 		},
 		TeamDesk: &SlackTeamDeskService{
-			Discovery: IssueDiscoveryService{
+			Discovery: pipeline.IssueDiscoveryService{
 				GitHub:        gh,
 				Workspaces:    workspaces,
 				IntakeStore:   intakeStore,
 				PipelineStore: pipelineStore,
-				Labels:        []string{DefaultIntakeReadyLabel, ScopedTicketLabel, ReadyForDevLabel, "agent:blocked", "agent:running", "needs-review"},
+				Labels:        []string{pipeline.DefaultIntakeReadyLabel, pipeline.ScopedTicketLabel, pipeline.ReadyForDevLabel, "agent:blocked", "agent:running", "needs-review"},
 			},
-			Intake: &IntakeService{
+			Intake: &pipeline.IntakeService{
 				Store:      intakeStore,
 				Workspaces: workspaces,
 				Slack:      slackClient,
@@ -123,7 +125,7 @@ func NewSlackHTTPServerFromConfig(cfg SlackServerConfig, gh interface {
 		Dedupe:           NewSlackEventDedupe(2048, 10*time.Minute),
 		DiscoveryThreads: NewSlackDiscoveryThreadRegistryAt(intakeStore.Dir(), 24*time.Hour),
 		StartWorker: func(ctx context.Context, id string, resume bool) error {
-			return StartWorker(context.Background(), id, resume, WorkerStarterConfig{WorkerBin: cfg.WorkerBin})
+			return pipeline.StartWorker(context.Background(), id, resume, pipeline.WorkerStarterConfig{WorkerBin: cfg.WorkerBin})
 		},
 	}, nil
 }
@@ -169,11 +171,11 @@ func (s *SlackHTTPServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		if route.Handled {
 			result, err := s.TeamDesk.Handle(r.Context(), route.Event)
 			if result.Intent == "discover" && s.DiscoveryThreads != nil {
-				s.DiscoveryThreads.Remember(SlackThreadRef{
+				s.DiscoveryThreads.Remember(pipeline.SlackThreadRef{
 					TeamID:    route.Event.TeamID,
 					ChannelID: route.Event.ChannelID,
-					ParentTS:  firstNonEmptyIntake(route.Event.ThreadTS, route.Event.MessageTS),
-					ThreadTS:  firstNonEmptyIntake(route.Event.ThreadTS, route.Event.MessageTS),
+					ParentTS:  firstNonEmpty(route.Event.ThreadTS, route.Event.MessageTS),
+					ThreadTS:  firstNonEmpty(route.Event.ThreadTS, route.Event.MessageTS),
 				})
 			}
 			if err != nil {
@@ -200,7 +202,7 @@ func (s *SlackHTTPServer) handleInteractivity(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	interaction, err := ParseSlackInteraction(body)
+	interaction, err := pipeline.ParseSlackInteraction(body)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, slackError(err))
 		return
@@ -373,7 +375,7 @@ func (s *SlackHTTPServer) dedupe() *SlackEventDedupe {
 
 func slackEventFallbackDedupeKey(payload slackEventEnvelope) string {
 	text := strings.ToLower(strings.Join(strings.Fields(stripSlackMentions(payload.Event.Text)), " "))
-	thread := firstNonEmptyIntake(payload.Event.ThreadTS, payload.Event.TS)
+	thread := firstNonEmpty(payload.Event.ThreadTS, payload.Event.TS)
 	return strings.Join([]string{
 		strings.TrimSpace(payload.TeamID),
 		strings.TrimSpace(payload.Event.Channel),
@@ -385,7 +387,7 @@ func slackEventFallbackDedupeKey(payload slackEventEnvelope) string {
 }
 
 func (s *SlackHTTPServer) isAgentPipelineThread(event SlackTeamDeskEvent) bool {
-	threadTS := firstNonEmptyIntake(event.ThreadTS, event.MessageTS)
+	threadTS := firstNonEmpty(event.ThreadTS, event.MessageTS)
 	if s.DiscoveryThreads != nil && s.DiscoveryThreads.Contains(event.TeamID, event.ChannelID, threadTS) {
 		return true
 	}
@@ -403,7 +405,7 @@ func (s *SlackHTTPServer) isAgentPipelineThread(event SlackTeamDeskEvent) bool {
 	return false
 }
 
-func slackThreadMatches(thread SlackThreadRef, teamID, channelID, threadTS string) bool {
+func slackThreadMatches(thread pipeline.SlackThreadRef, teamID, channelID, threadTS string) bool {
 	if strings.TrimSpace(thread.ChannelID) == "" || strings.TrimSpace(channelID) == "" {
 		return false
 	}
@@ -413,7 +415,7 @@ func slackThreadMatches(thread SlackThreadRef, teamID, channelID, threadTS strin
 	if thread.TeamID != "" && teamID != "" && thread.TeamID != teamID {
 		return false
 	}
-	want := firstNonEmptyIntake(thread.ThreadTS, thread.ParentTS)
+	want := firstNonEmpty(thread.ThreadTS, thread.ParentTS)
 	return want != "" && want == threadTS
 }
 
@@ -432,7 +434,7 @@ func (s *SlackHTTPServer) logSlackEventRoute(ctx context.Context, route slackEve
 
 func (s *SlackHTTPServer) logSlackTeamDeskResult(ctx context.Context, route slackEventRoute, result SlackTeamDeskResult) {
 	var selections []string
-	for _, c := range append(append(append([]IssueCandidate{}, result.Launched...), result.Started...), result.Resumed...) {
+	for _, c := range append(append(append([]pipeline.IssueCandidate{}, result.Launched...), result.Started...), result.Resumed...) {
 		selections = append(selections, fmt.Sprintf("%s#%d", c.Repo, c.Number))
 	}
 	var pipelineIDs []string
@@ -492,11 +494,11 @@ func (s *SlackHTTPServer) verifiedBody(w http.ResponseWriter, r *http.Request) (
 
 var slackCommandIssue = regexp.MustCompile(`^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)(?:\s+(.*))?$`)
 
-func intakeRequestFromSlackCommand(values url.Values) (IntakeRequest, error) {
+func intakeRequestFromSlackCommand(values url.Values) (pipeline.IntakeRequest, error) {
 	text := strings.TrimSpace(values.Get("text"))
 	matches := slackCommandIssue.FindStringSubmatch(text)
 	if len(matches) == 0 {
-		return IntakeRequest{}, fmt.Errorf("slack command: text must be owner/repo#number optional title")
+		return pipeline.IntakeRequest{}, fmt.Errorf("slack command: text must be owner/repo#number optional title")
 	}
 	number, _ := strconv.Atoi(matches[2])
 	title := strings.TrimSpace(matches[3])
@@ -507,11 +509,11 @@ func intakeRequestFromSlackCommand(values url.Values) (IntakeRequest, error) {
 	if appKey == "" {
 		appKey = strings.TrimSpace(values.Get("workspace"))
 	}
-	return IntakeRequest{
-		Event:          IntakeRequestEvent,
-		SchemaVersion:  IntakeSchemaVersion,
+	return pipeline.IntakeRequest{
+		Event:          pipeline.IntakeRequestEvent,
+		SchemaVersion:  pipeline.IntakeSchemaVersion,
 		IdempotencyKey: fmt.Sprintf("slack:%s:%s", strings.TrimSpace(values.Get("trigger_id")), text),
-		Source: IntakeSource{
+		Source: pipeline.IntakeSource{
 			Repo:        matches[1],
 			IssueNumber: number,
 			IssueURL:    fmt.Sprintf("https://github.com/%s/issues/%d", matches[1], number),
@@ -519,8 +521,8 @@ func intakeRequestFromSlackCommand(values url.Values) (IntakeRequest, error) {
 			Author:      strings.TrimSpace(values.Get("user_id")),
 		},
 		WorkspaceHint: appKey,
-		RoutingHints:  IntakeRoutingHints{AppKey: appKey},
-		Enrichment:    IntakeEnrichment{Status: "slack_submitted"},
+		RoutingHints:  pipeline.IntakeRoutingHints{AppKey: appKey},
+		Enrichment:    pipeline.IntakeEnrichment{Status: "slack_submitted"},
 	}, nil
 }
 
@@ -542,7 +544,7 @@ func slackCommandResponse(status, message string, result any) map[string]any {
 	if status == "duplicate" {
 		return map[string]any{"ok": true, "duplicate": true, "text": "already handled", "result": result}
 	}
-	return map[string]any{"ok": true, "text": firstNonEmptyIntake(message, "handled"), "result": result}
+	return map[string]any{"ok": true, "text": firstNonEmpty(message, "handled"), "result": result}
 }
 
 func slackError(err error) map[string]any {

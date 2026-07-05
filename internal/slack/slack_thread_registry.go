@@ -1,4 +1,6 @@
-package pipeline
+package slack
+
+import pipeline "github.com/teslashibe/agent-pipeline-go"
 
 import (
 	"encoding/json"
@@ -33,11 +35,11 @@ func NewSlackDiscoveryThreadRegistryAt(dir string, ttl time.Duration) *SlackDisc
 	return r
 }
 
-func (r *SlackDiscoveryThreadRegistry) Remember(thread SlackThreadRef) {
+func (r *SlackDiscoveryThreadRegistry) Remember(thread pipeline.SlackThreadRef) {
 	if r == nil {
 		return
 	}
-	key := slackThreadRegistryKey(thread.TeamID, thread.ChannelID, firstNonEmptyIntake(thread.ThreadTS, thread.ParentTS))
+	key := slackThreadRegistryKey(thread.TeamID, thread.ChannelID, firstNonEmpty(thread.ThreadTS, thread.ParentTS))
 	if key == "" {
 		return
 	}

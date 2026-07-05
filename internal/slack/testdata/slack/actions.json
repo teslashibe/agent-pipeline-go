@@ -1,0 +1,80 @@
+[
+  {
+    "type": "block_actions",
+    "team": {"id": "T123"},
+    "user": {"id": "U123"},
+    "channel": {"id": "C123"},
+    "message": {"ts": "1710000000.000100", "thread_ts": "1710000000.000100"},
+    "actions": [{
+      "action_id": "scope_button",
+      "value": "{\"intake_id\":\"intake-teslashibe-verum-123\",\"command\":\"scope_issue\",\"action_id\":\"act_scope\",\"version\":1,\"text\":\"refresh scope\"}"
+    }]
+  },
+  {
+    "type": "block_actions",
+    "team": {"id": "T123"},
+    "user": {"id": "U123"},
+    "channel": {"id": "C123"},
+    "message": {"ts": "1710000000.000100", "thread_ts": "1710000000.000100"},
+    "actions": [{
+      "action_id": "ask_codex_button",
+      "value": "{\"intake_id\":\"intake-teslashibe-verum-123\",\"command\":\"ask_scoping_agent\",\"action_id\":\"act_ask\",\"version\":2,\"text\":\"What repo owns this?\"}"
+    }]
+  },
+  {
+    "type": "block_actions",
+    "team": {"id": "T123"},
+    "user": {"id": "U123"},
+    "channel": {"id": "C123"},
+    "message": {"ts": "1710000000.000100", "thread_ts": "1710000000.000100"},
+    "actions": [{
+      "action_id": "finalize_ticket_button",
+      "value": "{\"intake_id\":\"intake-teslashibe-verum-123\",\"command\":\"finalize_ticket\",\"action_id\":\"act_finalize\",\"version\":3,\"text\":\"ready for review\"}"
+    }]
+  },
+  {
+    "type": "block_actions",
+    "team": {"id": "T123"},
+    "user": {"id": "U123"},
+    "channel": {"id": "C123"},
+    "message": {"ts": "1710000000.000100", "thread_ts": "1710000000.000100"},
+    "actions": [{
+      "action_id": "run_pipeline_button",
+      "value": "{\"intake_id\":\"intake-teslashibe-verum-123\",\"command\":\"run_pipeline\",\"action_id\":\"act_run\",\"version\":5,\"text\":\"handoff\"}"
+    }]
+  },
+  {
+    "type": "block_actions",
+    "team": {"id": "T123"},
+    "user": {"id": "U123"},
+    "channel": {"id": "C123"},
+    "message": {"ts": "1710000000.000100", "thread_ts": "1710000000.000100"},
+    "actions": [{
+      "action_id": "pause_button",
+      "value": "{\"intake_id\":\"intake-teslashibe-verum-123\",\"command\":\"pause_intake\",\"action_id\":\"act_pause\",\"version\":2,\"text\":\"waiting on product\"}"
+    }]
+  },
+  {
+    "type": "block_actions",
+    "team": {"id": "T123"},
+    "user": {"id": "U123"},
+    "channel": {"id": "C123"},
+    "message": {"ts": "1710000000.000100", "thread_ts": "1710000000.000100"},
+    "actions": [{
+      "action_id": "request_changes_button",
+      "value": "{\"intake_id\":\"intake-teslashibe-verum-123\",\"command\":\"request_scope_changes\",\"action_id\":\"act_changes\",\"version\":4,\"text\":\"add repo impact\"}"
+    }]
+  },
+  {
+    "type": "block_actions",
+    "team": {"id": "T123"},
+    "user": {"id": "U123"},
+    "channel": {"id": "C123"},
+    "message": {"ts": "1710000000.000100", "thread_ts": "1710000000.000100"},
+    "actions": [{
+      "action_id": "approve_button",
+      "value": "{\"intake_id\":\"intake-teslashibe-verum-123\",\"command\":\"approve_scope\",\"action_id\":\"act_approve\",\"version\":4,\"text\":\"approved\"}"
+    }]
+  }
+]
+

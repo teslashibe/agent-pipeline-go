@@ -733,10 +733,10 @@ func issueNumberFromURL(rawURL string) int {
 }
 
 func (g *GHClient) run(ctx context.Context, args ...string) (string, error) {
-	return ghRun(ctx, g.bin, args...)
+	return GhRun(ctx, g.bin, args...)
 }
 
-var ghRun = realGHRun
+var GhRun = realGHRun
 
 func realGHRun(ctx context.Context, bin string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)

@@ -43,7 +43,7 @@ verifiable against the tree.
 | Gemini / OpenCode providers | **Supported, not the focus** | `provider.go` (`gemini`, `opencode` presets via `codegen-go`) | Remain selectable presets; not a hardening focus. |
 | MCP server | **Secondary / optional (removable)** | `cmd/agent-mcp` | A removable adapter exposing the core library over MCP. The core must build and run without it. |
 | Read-only dashboard | **Secondary / optional (removable)** | `cmd/agent-dashboard`, `dashboard.go` | Read-only observability; optional, never a core dependency. |
-| Slack | **Deferred** | `cmd/agent-slack-server`, `slack_*.go`, `intake*.go` | Deferred until the core is stable. Kept working but not expanded. |
+| Slack | **Deferred (quarantined)** | `cmd/agent-slack-server`, `internal/slack/` (`package slack`) | Deferred until the core is stable. The Slack HTTP transport (server, signature verification, event dedupe, team desk, thread registry, logging) lives in `internal/slack`; the core must never import it (enforced by `TestSlackBoundary`). Kept working but not expanded. |
 | (Removed) | **Removed** | — | No surface is slated for deletion under this doc. "Removed" is reserved for surfaces with explicit consensus to delete; none qualify yet. |
 
 The `cmd/agent-mcp-worker` binary is the detached worker that `agent-stack`
@@ -118,17 +118,26 @@ function signatures, so the contract survives internal moves.
   or library. See [`docs/mcp-audit.md`](./mcp-audit.md) for the per-tool audit,
   the CLI/skill replacement mapping, the explicit non-goals, and the
   CI-enforced isolation boundary (`mcp_boundary_test.go`).
-- **Slack (deferred):** `cmd/agent-slack-server`, `slack_*.go`, and the intake
-  path (`intake.go`, `intake_*.go`) are deferred adapters. Kept compiling and
-  tested, but not a hardening focus and not expanded. Slack is a **future
-  adapter** that should sit on top of the simplified CLI/Git core, not a
-  required entrypoint for it.
-  - The Slack-named seams that leak into the core/MCP path — `pipeline.SlackActor`,
-    the intake disk store, and the intake commands shared via
-    `agent_pipeline_command` — default to non-Slack actors (e.g. an actor whose
-    `slack_user_id` defaults to `"mcp"`), so they are **operator-optional** today.
-    These abstractions are the intended foundation for a future Slack adapter and
-    are preserved as the seam, **not expanded** under hardening.
+- **Slack (deferred, quarantined):** the Slack HTTP transport now lives in its
+  own `internal/slack` package (`package slack`), consumed only by
+  `cmd/agent-slack-server`. The dependency is strictly one-way — `internal/slack`
+  imports the core `pipeline` package, and the core **never** imports
+  `internal/slack` (CI-enforced by `TestSlackBoundary`, patterned on
+  `mcp_boundary_test.go`). Kept compiling and tested, but not a hardening focus
+  and not expanded. Slack is a **future adapter** that should sit on top of the
+  simplified CLI/Git core, not a required entrypoint for it.
+  - The Slack HTTP surface that moved to `internal/slack`: the HTTP server,
+    signature verification, event dedupe, team desk, discovery thread registry,
+    and Slack request logging.
+  - The Slack-named seams that the core/MCP path genuinely depends on **remain in
+    the core `pipeline` package by design** — `pipeline.SlackActor`,
+    `pipeline.SlackThreadRef`, the Slack presentation/value types, the intake
+    disk store, the `IntakeService`/`SlackWebClient` used by the MCP worker, and
+    the intake commands shared via `agent_pipeline_command`. They default to
+    non-Slack actors (e.g. an actor whose `slack_user_id` defaults to `"mcp"`),
+    so they are **operator-optional** today. These abstractions are the intended
+    foundation for a future Slack adapter and are preserved as the seam,
+    **not expanded** under hardening.
   - Future Slack persona exploration (the Scope Cat / Pipeline Cat / Review Cat
     persona display-identity model) is tracked in
     [issue #78](https://github.com/teslashibe/agent-pipeline-go/issues/78). That is
@@ -157,11 +166,14 @@ node** and treat this doc as a contract:
   adapter absent. MCP is never assumed present by core code.
 - **"Optional dashboard" means**: the read-only dashboard can be absent without
   affecting the pipeline or stack state machines.
-- **"Deferred Slack" means**: Slack code keeps compiling and its tests keep
+- **"Deferred Slack" means**: the Slack HTTP transport is quarantined in
+  `internal/slack` and consumed only by `cmd/agent-slack-server`; the core never
+  imports it (`TestSlackBoundary`). Slack code keeps compiling and its tests keep
   passing, but no new Slack/intake capability is added under hardening. Slack is
   an operator-optional **future adapter**: the core library + CLI build, vet, and
-  test green without invoking any Slack surface, and the Slack-named seams
-  (`pipeline.SlackActor`, the intake disk store, intake commands shared via
+  test green without invoking any Slack surface, and the Slack-named seams that
+  stay in core by design (`pipeline.SlackActor`, `pipeline.SlackThreadRef`, the
+  intake disk store, `IntakeService`, intake commands shared via
   `agent_pipeline_command`) default to non-Slack actors. Those seams are
   preserved as the foundation for a future Slack adapter and must not be expanded
   under hardening. Future Slack persona scope lives in

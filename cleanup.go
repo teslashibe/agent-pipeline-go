@@ -493,7 +493,7 @@ func pruneState(opts CleanupOptions, result *CleanupResult) {
 }
 
 // cleanupRemoteClient is overridable so tests can inject a fake. It returns a
-// real GHClient by default; the underlying ghRun is itself overridable.
+// real GHClient by default; the underlying GhRun is itself overridable.
 var cleanupRemoteClient = func() cleanupRemoteDeleter { return NewGH("") }
 
 // cleanupTerminalPipelineStatus reports whether a pipeline run is finished for

@@ -1,4 +1,4 @@
-package pipeline
+package slack
 
 import (
 	"bytes"
@@ -183,7 +183,7 @@ func TestSlackTeamDeskAmbiguousSelectionIsVisible(t *testing.T) {
 			Workspaces: workspaces,
 		},
 		Intake: &IntakeService{Store: store, Workspaces: workspaces, Slack: slack},
-		Slack: slack,
+		Slack:  slack,
 	}
 	result, err := service.Handle(context.Background(), SlackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", Text: "start issue 5"})
 	if err != nil {
