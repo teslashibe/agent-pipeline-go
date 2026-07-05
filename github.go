@@ -19,6 +19,8 @@ import (
 type (
 	// Issue is the subset of a GitHub issue the pipeline needs.
 	Issue = gitops.Issue
+	// IssueComment is a single comment on a GitHub issue.
+	IssueComment = gitops.IssueComment
 	// IssueListOptions controls read-only GitHub issue list queries.
 	IssueListOptions = gitops.IssueListOptions
 	// PullRequest is the subset of a created PR.
