@@ -103,6 +103,11 @@ matcher (`provider.go`): claude strings (existing), plus best-effort matchers
 for codex/gemini/opencode (HTTP 429 / "rate limit" / "quota" / "resource
 exhausted"). Unknown ⇒ not retryable.
 
+> **Update (issue #141):** the rate-limit retry loop is now centralized in
+> [`../../retry.go`](../../retry.go) as a capped exponential-backoff-with-full-jitter
+> policy behind an error-classification seam (rate-limit / transient /
+> deterministic / auth). See [`retry-strategy.md`](./retry-strategy.md).
+
 ### 3. Single multi-provider MCP server (`cmd/agent-mcp`)
 
 Port `cmd/claude-mcp/main.go`. Rename tools to be provider-neutral and add a
