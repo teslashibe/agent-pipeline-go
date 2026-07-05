@@ -19,7 +19,9 @@ final validation, and converge idempotently across repeated `reconcile` ticks.
 |---|---|
 | `issue_stack.go` | Domain model (`IssueStack`/`IssueStackNode`/`IssueStackEdge`), validation, topological order, readiness (`NextRunnable`), status derivation. |
 | `issue_stack_service.go` | API surface: `Submit`, `Status`, `Cancel`, `AcceptResidualRisk`, `Reconcile`; `DefaultIssueStackProvider = ProviderCodex`. |
-| `issue_stack_supervisor.go` | The reconcile engine (`IssueStackSupervisor.Reconcile`): refresh, recover, merge-gate, follow-ups, start-runnable. |
+| `issue_stack_supervisor.go` | The reconcile engine (`IssueStackSupervisor.Reconcile`): refresh, recover, merge-gate, start-runnable. |
+| `issue_stack_supervisor_followup.go` | Follow-up hardening-issue creation/reconciliation split out of the supervisor (`createFollowUpIssues`, `finalValidationFollowUpPlans`). |
+| `issue_stack_supervisor_defaults.go` | Default supervisor wiring and starters (`defaultIssueStackSupervisor`, `IssueStackDiskPipelineStarter`, `IssueStackDefaultWorkerStarter`, `IssueStackGitBranchManager`). |
 | `issue_stack_store.go` | `IssueStackDiskStore` persistence; `IssueStackStateDir()` (`AGENT_ISSUE_STACK_STATE_DIR`). |
 | `issue_stack_final_branch.go` | `PrepareFinalBranch` — mirror the local checkout to `origin/<featureBranch>`. |
 | `issue_stack_errors.go` | Typed `IssueStackError` codes and idempotent-retry hints. |

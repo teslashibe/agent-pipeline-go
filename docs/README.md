@@ -43,7 +43,13 @@ Current design and observability surfaces that the operator path builds on:
   (state machine, issue stack, review verdict, provider, gitops,
   cleanup/validation). Each is code-verified and bidirectionally mapped to its
   owning files. Read the relevant spec before touching a subsystem. Start at the
-  [specs index](./specs/README.md).
+  [specs index](./specs/README.md). Note the final package layout: the core
+  library is `package pipeline` at the repo root; the git/GitHub side-effect
+  seams live in `internal/gitops/` (`package gitops`); the deferred Slack HTTP
+  transport lives in `internal/slack/` (`package slack`); and the optional
+  `cmd/agent-mcp` and `cmd/agent-dashboard` adapters are the only removable
+  surfaces the core never imports (CI-enforced by `mcp_boundary_test.go`,
+  `slack_boundary_test.go`, and `dashboard_boundary_test.go`).
 - [`dashboard.md`](./dashboard.md) — the read-only localhost dashboard
   (optional, never a core dependency).
 - [`container.md`](./container.md) — production container contract, env vars,
