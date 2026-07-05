@@ -16,12 +16,12 @@ no network, per the `AGENTS.md` guardrail.
 
 | Path | Responsibility |
 |---|---|
-| `worktree.go` | Worktree/branch create + cleanup, status/introspection, `CommitAndPush`; the `gitRun` seam. |
-| `github.go` | `GHClient` PR/branch/tag operations; the `ghRun` seam. |
-| `orchestration.go` | Intake-driven DAG that drives the above (see [`issue-stack.md`](./issue-stack.md)). |
-| `handoff_start.go` | Handoff entrypoint plumbing (`HandoffInput`, `AutoCommitProviderChanges`). |
-| `worker_start.go` (+ `_darwin`/`_linux`/`_other`) | Detached worker launch (`StartWorker`, `configureDetachedWorker`). |
-| `proc.go` | Worker liveness probe (`WorkerAlive`) and process-group kill. |
+| `internal/gitops/worktree.go` | Worktree/branch create + cleanup, status/introspection, `CommitAndPush`; the `GitRun` seam. |
+| `internal/gitops/github.go` | `GHClient` PR/branch/tag operations; the `GHRun` seam. |
+| `orchestration.go` (core) | Intake-driven DAG that drives the above (see [`issue-stack.md`](./issue-stack.md)). |
+| `handoff_start.go` (core) | Handoff entrypoint plumbing (`HandoffInput`, `AutoCommitProviderChanges`). |
+| `internal/gitops/worker_start.go` (+ `_darwin`/`_linux`/`_other`) | Detached worker launch (`StartWorker`, `configureDetachedWorker`). |
+| `internal/gitops/proc.go` | Worker liveness probe (`WorkerAlive`) and process-group kill. |
 
 ## Worktree operations (`worktree.go`)
 
