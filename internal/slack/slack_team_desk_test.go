@@ -21,12 +21,12 @@ func TestSlackTeamDeskDiscoveryAndMultiIssueKickoff(t *testing.T) {
 			{Number: 7, Title: "Second issue", URL: "https://github.com/teslashibe/verum/issues/7", Labels: []string{DefaultIntakeReadyLabel}},
 		},
 	}}
-	service := SlackTeamDeskService{
+	service := slackTeamDeskService{
 		Discovery: IssueDiscoveryService{GitHub: gh, Workspaces: oneWorkspaceRegistry(), IntakeStore: store},
 		Intake:    &IntakeService{Store: store, Workspaces: oneWorkspaceRegistry(), Slack: slack},
 		Slack:     slack,
 	}
-	result, err := service.Handle(context.Background(), SlackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", Text: "<@U999> what issues can we work on?"})
+	result, err := service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", Text: "<@U999> what issues can we work on?"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,14 +34,14 @@ func TestSlackTeamDeskDiscoveryAndMultiIssueKickoff(t *testing.T) {
 		t.Fatalf("discovery result=%#v replies=%#v", result, slack.teamReplies)
 	}
 
-	result, err = service.Handle(context.Background(), SlackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.2", Text: "start issue 5 and issue 7"})
+	result, err = service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.2", Text: "start issue 5 and issue 7"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.Intent != "start" || len(result.Started) != 2 || slack.posts != 2 || len(slack.issueReplies) != 2 {
 		t.Fatalf("kickoff result=%#v posts=%d replies=%#v", result, slack.posts, slack.issueReplies)
 	}
-	result, err = service.Handle(context.Background(), SlackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.3", Text: "start issue 5"})
+	result, err = service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.3", Text: "start issue 5"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestSlackHTTPServerAppMentionRoutesTeamDesk(t *testing.T) {
 	server := &SlackHTTPServer{
 		SigningSecret: "secret",
 		Now:           func() time.Time { return time.Unix(1710000000, 0) },
-		TeamDesk: &SlackTeamDeskService{
+		TeamDesk: &slackTeamDeskService{
 			Discovery: IssueDiscoveryService{GitHub: &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{"teslashibe/verum": {{Number: 5, Title: "Ready", Labels: []string{ReadyForDevLabel}}}}}, Workspaces: oneWorkspaceRegistry()},
 			Slack:     slack,
 		},
@@ -82,8 +82,8 @@ func TestSlackHTTPServerDedupesMentionAndMessageDelivery(t *testing.T) {
 	server := &SlackHTTPServer{
 		SigningSecret: "secret",
 		Now:           func() time.Time { return time.Unix(1710000000, 0) },
-		Dedupe:        NewSlackEventDedupe(100, time.Minute),
-		TeamDesk: &SlackTeamDeskService{
+		Dedupe:        newSlackEventDedupe(100, time.Minute),
+		TeamDesk: &slackTeamDeskService{
 			Discovery: IssueDiscoveryService{GitHub: &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{"teslashibe/verum": {{Number: 5, Title: "Ready", Labels: []string{ReadyForDevLabel}}}}}, Workspaces: oneWorkspaceRegistry()},
 			Slack:     slack,
 		},
@@ -114,9 +114,9 @@ func TestSlackHTTPServerDiscoveryThreadSelectionWithoutMention(t *testing.T) {
 	server := &SlackHTTPServer{
 		SigningSecret:    "secret",
 		Now:              func() time.Time { return time.Unix(1710000000, 0) },
-		Dedupe:           NewSlackEventDedupe(100, time.Minute),
-		DiscoveryThreads: NewSlackDiscoveryThreadRegistry(time.Hour),
-		TeamDesk: &SlackTeamDeskService{
+		Dedupe:           newSlackEventDedupe(100, time.Minute),
+		DiscoveryThreads: newSlackDiscoveryThreadRegistry(time.Hour),
+		TeamDesk: &slackTeamDeskService{
 			Discovery: IssueDiscoveryService{GitHub: &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{"teslashibe/verum": {{Number: 5, Title: "Ready", Labels: []string{DefaultIntakeReadyLabel}}}}}, Workspaces: oneWorkspaceRegistry(), IntakeStore: store},
 			Intake:    &IntakeService{Store: store, Workspaces: oneWorkspaceRegistry(), Slack: slack},
 			Slack:     slack,
@@ -147,7 +147,7 @@ func TestSlackHTTPServerIgnoresRandomChannelMessage(t *testing.T) {
 	server := &SlackHTTPServer{
 		SigningSecret: "secret",
 		Now:           func() time.Time { return time.Unix(1710000000, 0) },
-		TeamDesk: &SlackTeamDeskService{
+		TeamDesk: &slackTeamDeskService{
 			Discovery: IssueDiscoveryService{GitHub: &fakeIssueDiscoveryGitHub{}, Workspaces: oneWorkspaceRegistry()},
 			Slack:     slack,
 		},
@@ -174,7 +174,7 @@ func TestSlackTeamDeskAmbiguousSelectionIsVisible(t *testing.T) {
 		{ID: "verum", PrimaryRepo: "teslashibe/verum", DefaultAgentRole: IntakeRoleScopingAgent},
 		{ID: "smore", PrimaryRepo: "teslashibe/smore", DefaultAgentRole: IntakeRoleScopingAgent},
 	}}
-	service := SlackTeamDeskService{
+	service := slackTeamDeskService{
 		Discovery: IssueDiscoveryService{
 			GitHub: &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{
 				"teslashibe/verum": {{Number: 5, Title: "Verum", Labels: []string{DefaultIntakeReadyLabel}}},
@@ -185,7 +185,7 @@ func TestSlackTeamDeskAmbiguousSelectionIsVisible(t *testing.T) {
 		Intake: &IntakeService{Store: store, Workspaces: workspaces, Slack: slack},
 		Slack:  slack,
 	}
-	result, err := service.Handle(context.Background(), SlackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", Text: "start issue 5"})
+	result, err := service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", Text: "start issue 5"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestSlackTeamDeskStartsReadyForDevWorkflowWhenScoped(t *testing.T) {
 	gh := &fakeHandoffGitHub{issues: map[string]*Issue{
 		"teslashibe/verum#123": {Number: 123, Labels: []string{ReadyForDevLabel}},
 	}}
-	service := SlackTeamDeskService{
+	service := slackTeamDeskService{
 		Discovery: IssueDiscoveryService{Workspaces: oneWorkspaceRegistry(), IntakeStore: store},
 		Intake:    &IntakeService{Store: store, Workspaces: oneWorkspaceRegistry(), Slack: slack},
 		Handoff: &HandoffService{
@@ -226,7 +226,7 @@ func TestSlackTeamDeskStartsReadyForDevWorkflowWhenScoped(t *testing.T) {
 		}}),
 		Slack: slack,
 	}
-	result, err := service.Handle(context.Background(), SlackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", UserID: "U123", Text: "start issue 123"})
+	result, err := service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", UserID: "U123", Text: "start issue 123"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -22,9 +22,9 @@ type SlackHTTPServer struct {
 	Intake           pipeline.SlackIntakeAdapter
 	Pipeline         pipeline.SlackPipelineAdapter
 	IntakeService    *pipeline.IntakeService
-	TeamDesk         *SlackTeamDeskService
-	Dedupe           *SlackEventDedupe
-	DiscoveryThreads *SlackDiscoveryThreadRegistry
+	TeamDesk         *slackTeamDeskService
+	Dedupe           *slackEventDedupe
+	DiscoveryThreads *slackDiscoveryThreadRegistry
 	Logger           *slog.Logger
 	StartWorker      func(context.Context, string, bool) error
 	Now              func() time.Time
@@ -103,7 +103,7 @@ func NewSlackHTTPServerFromConfig(cfg pipeline.SlackServerConfig, gh interface {
 			Workspaces: workspaces,
 			Slack:      slackClient,
 		},
-		TeamDesk: &SlackTeamDeskService{
+		TeamDesk: &slackTeamDeskService{
 			Discovery: pipeline.IssueDiscoveryService{
 				GitHub:        gh,
 				Workspaces:    workspaces,
@@ -122,8 +122,8 @@ func NewSlackHTTPServerFromConfig(cfg pipeline.SlackServerConfig, gh interface {
 			Slack:        slackClient,
 			Presentation: cfg.Presentation,
 		},
-		Dedupe:           NewSlackEventDedupe(2048, 10*time.Minute),
-		DiscoveryThreads: NewSlackDiscoveryThreadRegistryAt(intakeStore.Dir(), 24*time.Hour),
+		Dedupe:           newSlackEventDedupe(2048, 10*time.Minute),
+		DiscoveryThreads: newSlackDiscoveryThreadRegistryAt(intakeStore.Dir(), 24*time.Hour),
 		StartWorker: func(ctx context.Context, id string, resume bool) error {
 			return pipeline.StartWorker(context.Background(), id, resume, pipeline.WorkerStarterConfig{WorkerBin: cfg.WorkerBin})
 		},
@@ -304,13 +304,13 @@ type slackEventRoute struct {
 	Intent       string
 	Reason       string
 	Handled      bool
-	Event        SlackTeamDeskEvent
+	Event        slackTeamDeskEvent
 }
 
-func parseSlackTeamDeskEvent(body []byte) (SlackTeamDeskEvent, bool, error) {
+func parseSlackTeamDeskEvent(body []byte) (slackTeamDeskEvent, bool, error) {
 	route, err := (&SlackHTTPServer{}).routeSlackTeamDeskEvent(body)
 	if err != nil {
-		return SlackTeamDeskEvent{}, false, err
+		return slackTeamDeskEvent{}, false, err
 	}
 	return route.Event, route.Handled, nil
 }
@@ -324,7 +324,7 @@ func (s *SlackHTTPServer) routeSlackTeamDeskEvent(body []byte) (slackEventRoute,
 		EventID:   strings.TrimSpace(payload.EventID),
 		EventType: strings.TrimSpace(payload.Event.Type),
 	}
-	event := SlackTeamDeskEvent{
+	event := slackTeamDeskEvent{
 		TeamID:    payload.TeamID,
 		ChannelID: payload.Event.Channel,
 		ThreadTS:  payload.Event.ThreadTS,
@@ -366,9 +366,9 @@ func (s *SlackHTTPServer) routeSlackTeamDeskEvent(body []byte) (slackEventRoute,
 	return route, nil
 }
 
-func (s *SlackHTTPServer) dedupe() *SlackEventDedupe {
+func (s *SlackHTTPServer) dedupe() *slackEventDedupe {
 	if s.Dedupe == nil {
-		s.Dedupe = NewSlackEventDedupe(2048, 10*time.Minute)
+		s.Dedupe = newSlackEventDedupe(2048, 10*time.Minute)
 	}
 	return s.Dedupe
 }
@@ -386,7 +386,7 @@ func slackEventFallbackDedupeKey(payload slackEventEnvelope) string {
 	}, "|")
 }
 
-func (s *SlackHTTPServer) isAgentPipelineThread(event SlackTeamDeskEvent) bool {
+func (s *SlackHTTPServer) isAgentPipelineThread(event slackTeamDeskEvent) bool {
 	threadTS := firstNonEmpty(event.ThreadTS, event.MessageTS)
 	if s.DiscoveryThreads != nil && s.DiscoveryThreads.Contains(event.TeamID, event.ChannelID, threadTS) {
 		return true
@@ -432,7 +432,7 @@ func (s *SlackHTTPServer) logSlackEventRoute(ctx context.Context, route slackEve
 	)
 }
 
-func (s *SlackHTTPServer) logSlackTeamDeskResult(ctx context.Context, route slackEventRoute, result SlackTeamDeskResult) {
+func (s *SlackHTTPServer) logSlackTeamDeskResult(ctx context.Context, route slackEventRoute, result slackTeamDeskResult) {
 	var selections []string
 	for _, c := range append(append(append([]pipeline.IssueCandidate{}, result.Launched...), result.Started...), result.Resumed...) {
 		selections = append(selections, fmt.Sprintf("%s#%d", c.Repo, c.Number))
@@ -485,7 +485,7 @@ func (s *SlackHTTPServer) verifiedBody(w http.ResponseWriter, r *http.Request) (
 	if s.Now != nil {
 		now = s.Now()
 	}
-	if err := VerifySlackSignature(r.Header, body, s.SigningSecret, now, s.ReplayWindow); err != nil {
+	if err := verifySlackSignature(r.Header, body, s.SigningSecret, now, s.ReplayWindow); err != nil {
 		writeJSON(w, http.StatusUnauthorized, slackError(err))
 		return nil, false
 	}

@@ -9,22 +9,22 @@ import (
 	"strings"
 )
 
-type SlackTeamDeskClient interface {
+type slackTeamDeskClient interface {
 	PostTeamDeskReply(thread pipeline.SlackThreadRef, text string, identity pipeline.SlackPresentationIdentity) error
 }
 
-type SlackTeamDeskService struct {
+type slackTeamDeskService struct {
 	Discovery    pipeline.IssueDiscoveryService
 	Intake       *pipeline.IntakeService
 	Handoff      *pipeline.HandoffService
 	HandoffInput pipeline.HandoffInput
 	Identity     *pipeline.SlackIdentityMapper
-	Slack        SlackTeamDeskClient
+	Slack        slackTeamDeskClient
 	Presentation pipeline.SlackPresentationConfig
 	Logger       *slog.Logger
 }
 
-type SlackTeamDeskEvent struct {
+type slackTeamDeskEvent struct {
 	TeamID    string
 	ChannelID string
 	ThreadTS  string
@@ -33,7 +33,7 @@ type SlackTeamDeskEvent struct {
 	Text      string
 }
 
-type SlackTeamDeskResult struct {
+type slackTeamDeskResult struct {
 	Intent   string
 	Message  string
 	Started  []pipeline.IssueCandidate
@@ -42,7 +42,7 @@ type SlackTeamDeskResult struct {
 	Errors   []string
 }
 
-func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEvent) (SlackTeamDeskResult, error) {
+func (s slackTeamDeskService) Handle(ctx context.Context, event slackTeamDeskEvent) (slackTeamDeskResult, error) {
 	text := stripSlackMentions(event.Text)
 	thread := pipeline.SlackThreadRef{
 		TeamID:    event.TeamID,
@@ -52,7 +52,7 @@ func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEve
 	}
 	intent := classifyTeamDeskIntent(text)
 	var msg string
-	var result SlackTeamDeskResult
+	var result slackTeamDeskResult
 	switch intent {
 	case "diagnostics":
 		msg = s.renderDiagnostics(text)
@@ -75,13 +75,13 @@ func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEve
 		if err != nil {
 			if isVisibleSlackSelectionError(err) {
 				msg = visibleSlackSelectionError(err)
-				result = SlackTeamDeskResult{Intent: intent, Message: msg, Errors: []string{err.Error()}}
+				result = slackTeamDeskResult{Intent: intent, Message: msg, Errors: []string{err.Error()}}
 				break
 			}
 			return result, err
 		}
 		msg = renderIssueStartSummary(started, resumed, launched)
-		result = SlackTeamDeskResult{Intent: intent, Message: msg, Started: started, Resumed: resumed, Launched: launched}
+		result = slackTeamDeskResult{Intent: intent, Message: msg, Started: started, Resumed: resumed, Launched: launched}
 	default:
 		msg = "Scope Cat: I can show ready issues or start a named issue. Try `what issues can we work on?` or `start issue 5`."
 		result.Intent = "unknown"
@@ -97,7 +97,7 @@ func (s SlackTeamDeskService) Handle(ctx context.Context, event SlackTeamDeskEve
 	return result, nil
 }
 
-func (s SlackTeamDeskService) startSelections(ctx context.Context, event SlackTeamDeskEvent, selections []pipeline.SlackIssueSelection) ([]pipeline.IssueCandidate, []pipeline.IssueCandidate, []pipeline.IssueCandidate, error) {
+func (s slackTeamDeskService) startSelections(ctx context.Context, event slackTeamDeskEvent, selections []pipeline.SlackIssueSelection) ([]pipeline.IssueCandidate, []pipeline.IssueCandidate, []pipeline.IssueCandidate, error) {
 	if s.Intake == nil {
 		return nil, nil, nil, fmt.Errorf("team desk: intake service is required")
 	}
@@ -150,7 +150,7 @@ func (s SlackTeamDeskService) startSelections(ctx context.Context, event SlackTe
 	return started, resumed, launched, nil
 }
 
-func (s SlackTeamDeskService) maybeStartReadyWorkflow(ctx context.Context, event SlackTeamDeskEvent, state *pipeline.IntakeState, candidate pipeline.IssueCandidate) (bool, error) {
+func (s slackTeamDeskService) maybeStartReadyWorkflow(ctx context.Context, event slackTeamDeskEvent, state *pipeline.IntakeState, candidate pipeline.IssueCandidate) (bool, error) {
 	if s.Handoff == nil || state == nil || state.Status != pipeline.IntakeStatusApprovedForDev {
 		return false, nil
 	}
@@ -201,7 +201,7 @@ func classifyTeamDeskIntent(text string) string {
 	return "unknown"
 }
 
-func (s SlackTeamDeskService) renderDiagnostics(text string) string {
+func (s slackTeamDeskService) renderDiagnostics(text string) string {
 	selections := pipeline.ParseSlackIssueSelections(text)
 	if len(selections) == 0 {
 		return "Scope Cat: diagnostics are available when you name an issue, like `diagnostics issue 5`."
