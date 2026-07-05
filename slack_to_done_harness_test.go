@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 func TestSlackToDoneHarnessSingleRepoVerumFlow(t *testing.T) {
@@ -652,9 +654,9 @@ func (h *harnessGHCLI) run(_ context.Context, _ string, args ...string) (string,
 
 func stubHarnessGHCLI(t *testing.T, gh *harnessGHCLI) func() {
 	t.Helper()
-	orig := ghRun
-	ghRun = gh.run
-	return func() { ghRun = orig }
+	orig := gitops.GHRun
+	gitops.GHRun = gh.run
+	return func() { gitops.GHRun = orig }
 }
 
 type harnessGitHub struct {

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 const (
@@ -563,9 +565,9 @@ func (h *liveHarnessGHCLI) run(_ context.Context, _ string, args ...string) (str
 }
 
 func stubLiveHarnessGHCLI(gh *liveHarnessGHCLI) func() {
-	orig := ghRun
-	ghRun = gh.run
-	return func() { ghRun = orig }
+	orig := gitops.GHRun
+	gitops.GHRun = gh.run
+	return func() { gitops.GHRun = orig }
 }
 
 type liveHarnessGitHub struct {

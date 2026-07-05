@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 // fakeGit returns a GitRun seam that dispatches on the joined args, so tests can
@@ -48,8 +50,8 @@ func newGitRepoDir(t *testing.T) string {
 
 func okGH(t *testing.T) func() {
 	t.Helper()
-	orig := ghRun
-	ghRun = func(_ context.Context, _ string, args ...string) (string, error) {
+	orig := gitops.GHRun
+	gitops.GHRun = func(_ context.Context, _ string, args ...string) (string, error) {
 		switch {
 		case len(args) >= 2 && args[0] == "auth" && args[1] == "status":
 			return "Logged in to github.com", nil
@@ -60,7 +62,7 @@ func okGH(t *testing.T) func() {
 		}
 		return "{}", nil
 	}
-	return func() { ghRun = orig }
+	return func() { gitops.GHRun = orig }
 }
 
 func TestPreflightAllClean(t *testing.T) {
@@ -217,14 +219,14 @@ func TestPreflightFeatureBranchExistingLocalWarns(t *testing.T) {
 }
 
 func TestPreflightGHNotAuthedFails(t *testing.T) {
-	orig := ghRun
-	ghRun = func(_ context.Context, _ string, args ...string) (string, error) {
+	orig := gitops.GHRun
+	gitops.GHRun = func(_ context.Context, _ string, args ...string) (string, error) {
 		if len(args) >= 2 && args[0] == "auth" && args[1] == "status" {
 			return "You are not logged into any GitHub hosts", fmt.Errorf("gh: exit 1")
 		}
 		return "{}", nil
 	}
-	defer func() { ghRun = orig }()
+	defer func() { gitops.GHRun = orig }()
 	repoDir := newGitRepoDir(t)
 	report := (&Preflight{
 		GitRun: fakePreflightGit(map[string]string{"status --short": ""}, nil),
@@ -236,8 +238,8 @@ func TestPreflightGHNotAuthedFails(t *testing.T) {
 }
 
 func TestPreflightBaseBranchUnreachableFails(t *testing.T) {
-	orig := ghRun
-	ghRun = func(_ context.Context, _ string, args ...string) (string, error) {
+	orig := gitops.GHRun
+	gitops.GHRun = func(_ context.Context, _ string, args ...string) (string, error) {
 		switch {
 		case len(args) >= 2 && args[0] == "auth":
 			return "Logged in", nil
@@ -248,7 +250,7 @@ func TestPreflightBaseBranchUnreachableFails(t *testing.T) {
 		}
 		return "{}", nil
 	}
-	defer func() { ghRun = orig }()
+	defer func() { gitops.GHRun = orig }()
 	repoDir := newGitRepoDir(t)
 	report := (&Preflight{
 		GitRun: fakePreflightGit(map[string]string{"status --short": ""}, nil),
@@ -285,8 +287,8 @@ func TestPreflightProviderNotInstalledVsNotAuthed(t *testing.T) {
 }
 
 func TestPreflightMergePermissionsReportedNotFatal(t *testing.T) {
-	orig := ghRun
-	ghRun = func(_ context.Context, _ string, args ...string) (string, error) {
+	orig := gitops.GHRun
+	gitops.GHRun = func(_ context.Context, _ string, args ...string) (string, error) {
 		switch {
 		case len(args) >= 2 && args[0] == "auth":
 			return "Logged in", nil
@@ -298,7 +300,7 @@ func TestPreflightMergePermissionsReportedNotFatal(t *testing.T) {
 		}
 		return "{}", nil
 	}
-	defer func() { ghRun = orig }()
+	defer func() { gitops.GHRun = orig }()
 	repoDir := newGitRepoDir(t)
 	report := (&Preflight{
 		GitRun: fakePreflightGit(map[string]string{"status --short": ""}, nil),

@@ -1,4 +1,9 @@
-package pipeline
+// Package gitops owns the Git, GitHub, and worker-process side effects for the
+// pipeline. All git/gh exec calls flow through the overridable GitRun/GHRun
+// function vars so tests can fake them with no network. This package must never
+// import the pipeline/stack core: the dependency direction is one-way
+// (core -> gitops). See specs/gitops.md for the package contract.
+package gitops
 
 import (
 	"context"
@@ -24,8 +29,10 @@ type WorktreeConfig struct {
 	RepoDir string
 	// Repo is "owner/name" (informational; used for branch naming).
 	Repo string
-	// Provider is included in generated branch/worktree names.
-	Provider Provider
+	// Provider is included in generated branch/worktree names. Callers should
+	// pass an already-normalized provider name (e.g. "claude"); gitops keeps no
+	// knowledge of the core Provider type to preserve the one-way dependency.
+	Provider string
 	// BaseBranch is the branch/ref to fork from. Default "main".
 	BaseBranch string
 	// ParentDir is where the worktree is created. Default: parent of RepoDir.
@@ -52,16 +59,16 @@ func CreateWorktree(ctx context.Context, cfg WorktreeConfig) (*Worktree, error) 
 		parent = filepath.Dir(cfg.RepoDir)
 	}
 	ts := time.Now().Unix()
-	provider := normalizeProvider(cfg.Provider)
+	provider := cfg.Provider
 	branch := fmt.Sprintf("agent-%s-%d-%d", provider, cfg.IssueNumber, ts)
 	wtName := fmt.Sprintf("%s-agent-%s-%d-%d",
 		sanitize(filepath.Base(cfg.RepoDir)), provider, cfg.IssueNumber, ts)
 	wtPath := filepath.Join(parent, wtName)
 
 	// Fetch latest base from origin first (best-effort).
-	_, _ = gitRun(ctx, cfg.RepoDir, "fetch", "origin", base+":"+base)
+	_, _ = GitRun(ctx, cfg.RepoDir, "fetch", "origin", base+":"+base)
 
-	if out, err := gitRun(ctx, cfg.RepoDir, "worktree", "add", "-b", branch, wtPath, base); err != nil {
+	if out, err := GitRun(ctx, cfg.RepoDir, "worktree", "add", "-b", branch, wtPath, base); err != nil {
 		return nil, fmt.Errorf("worktree: add: %w: %s", err, out)
 	}
 	return &Worktree{
@@ -79,7 +86,7 @@ func (w *Worktree) Remove(ctx context.Context) error {
 	if err != nil || repoRoot == "" {
 		return err
 	}
-	_, _ = gitRun(ctx, repoRoot, "branch", "-D", w.Branch)
+	_, _ = GitRun(ctx, repoRoot, "branch", "-D", w.Branch)
 	return nil
 }
 
@@ -93,7 +100,7 @@ func (w *Worktree) RemoveWorktreeOnly(ctx context.Context) (string, error) {
 	}
 	// Find the repo root that owns this worktree.
 	// `git worktree remove` must be run from any dir inside the main repo or a worktree.
-	out, err := gitRun(ctx, w.Path, "rev-parse", "--git-common-dir")
+	out, err := GitRun(ctx, w.Path, "rev-parse", "--git-common-dir")
 	if err != nil {
 		// Fall back to plain rm.
 		_ = os.RemoveAll(w.Path)
@@ -105,7 +112,7 @@ func (w *Worktree) RemoveWorktreeOnly(ctx context.Context) (string, error) {
 		return "", nil
 	}
 	repoRoot := filepath.Dir(commonDir)
-	_, _ = gitRun(ctx, repoRoot, "worktree", "remove", "--force", w.Path)
+	_, _ = GitRun(ctx, repoRoot, "worktree", "remove", "--force", w.Path)
 	return repoRoot, nil
 }
 
@@ -126,7 +133,7 @@ type WorktreeInfo struct {
 // defensive about field order and unknown attributes to tolerate git version
 // differences.
 func ListWorktrees(ctx context.Context, repoDir string) ([]WorktreeInfo, error) {
-	out, err := gitRun(ctx, repoDir, "worktree", "list", "--porcelain")
+	out, err := GitRun(ctx, repoDir, "worktree", "list", "--porcelain")
 	if err != nil {
 		return nil, fmt.Errorf("git worktree list: %w: %s", err, out)
 	}
@@ -181,7 +188,7 @@ func ListWorktrees(ctx context.Context, repoDir string) ([]WorktreeInfo, error) 
 
 // ListLocalBranches returns the short names of all local branches in repoDir.
 func ListLocalBranches(ctx context.Context, repoDir string) ([]string, error) {
-	out, err := gitRun(ctx, repoDir, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+	out, err := GitRun(ctx, repoDir, "for-each-ref", "--format=%(refname:short)", "refs/heads")
 	if err != nil {
 		return nil, fmt.Errorf("git for-each-ref: %w: %s", err, out)
 	}
@@ -195,7 +202,7 @@ func MergedBranches(ctx context.Context, repoDir, base string) (map[string]bool,
 	if base == "" {
 		base = "main"
 	}
-	out, err := gitRun(ctx, repoDir, "branch", "--merged", base, "--format=%(refname:short)")
+	out, err := GitRun(ctx, repoDir, "branch", "--merged", base, "--format=%(refname:short)")
 	if err != nil {
 		return nil, fmt.Errorf("git branch --merged %s: %w: %s", base, err, out)
 	}
@@ -230,7 +237,7 @@ func nonEmptyLines(out string) []string {
 
 // CurrentBranch returns the branch HEAD points at in dir.
 func CurrentBranch(ctx context.Context, dir string) (string, error) {
-	out, err := gitRun(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
+	out, err := GitRun(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
 		return "", err
 	}
@@ -239,12 +246,12 @@ func CurrentBranch(ctx context.Context, dir string) (string, error) {
 
 // GitStatusShort returns the porcelain short status for dir.
 func GitStatusShort(ctx context.Context, dir string) (string, error) {
-	return gitRun(ctx, dir, "status", "--short")
+	return GitRun(ctx, dir, "status", "--short")
 }
 
 // GitRevParse resolves one revision to its commit SHA.
 func GitRevParse(ctx context.Context, dir, rev string) (string, error) {
-	out, err := gitRun(ctx, dir, "rev-parse", "--verify", rev)
+	out, err := GitRun(ctx, dir, "rev-parse", "--verify", rev)
 	if err != nil {
 		return "", err
 	}
@@ -257,7 +264,7 @@ func FetchBranchRefs(ctx context.Context, dir, branch, base string) error {
 		fmt.Sprintf("%s:refs/remotes/origin/%s", branch, branch),
 		fmt.Sprintf("%s:refs/remotes/origin/%s", base, base),
 	}
-	if out, err := gitRun(ctx, dir, append([]string{"fetch", "origin"}, specs...)...); err != nil {
+	if out, err := GitRun(ctx, dir, append([]string{"fetch", "origin"}, specs...)...); err != nil {
 		return fmt.Errorf("git fetch origin %s %s: %w: %s", branch, base, err, out)
 	}
 	return nil
@@ -269,7 +276,9 @@ type WorktreeRef struct {
 	Branch string // short branch name; empty when detached
 }
 
-func parseWorktreePorcelain(out string) []WorktreeRef {
+// ParseWorktreePorcelain parses the output of `git worktree list --porcelain`
+// into worktree/branch pairs.
+func ParseWorktreePorcelain(out string) []WorktreeRef {
 	var refs []WorktreeRef
 	var cur *WorktreeRef
 	for _, line := range strings.Split(out, "\n") {
@@ -295,7 +304,7 @@ func LocalBranchExists(ctx context.Context, dir, branch string) (bool, error) {
 	if strings.TrimSpace(branch) == "" {
 		return false, nil
 	}
-	out, err := gitRun(ctx, dir, "branch", "--list", branch)
+	out, err := GitRun(ctx, dir, "branch", "--list", branch)
 	if err != nil {
 		return false, fmt.Errorf("git branch --list %s: %w: %s", branch, err, out)
 	}
@@ -317,20 +326,21 @@ func CommitAndPush(ctx context.Context, dir, message string) error {
 	if strings.TrimSpace(message) == "" {
 		message = "Commit provider changes"
 	}
-	if out, err := gitRun(ctx, dir, "add", "-A"); err != nil {
+	if out, err := GitRun(ctx, dir, "add", "-A"); err != nil {
 		return fmt.Errorf("git add: %w: %s", err, out)
 	}
-	if out, err := gitRun(ctx, dir, "commit", "-m", message); err != nil {
+	if out, err := GitRun(ctx, dir, "commit", "-m", message); err != nil {
 		return fmt.Errorf("git commit: %w: %s", err, out)
 	}
-	if out, err := gitRun(ctx, dir, "push", "-u", "origin", "HEAD"); err != nil {
+	if out, err := GitRun(ctx, dir, "push", "-u", "origin", "HEAD"); err != nil {
 		return fmt.Errorf("git push: %w: %s", err, out)
 	}
 	return nil
 }
 
-// gitRun runs git with a bounded timeout in dir.
-var gitRun = realGitRun
+// GitRun runs git with a bounded timeout in dir. It is an overridable function
+// var so tests can fake all git side effects with no subprocess or network.
+var GitRun = realGitRun
 
 func realGitRun(ctx context.Context, dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)

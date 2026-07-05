@@ -44,7 +44,7 @@ verifiable against the tree.
 
 | Surface | Classification | Owning path(s) | Notes |
 |---|---|---|---|
-| Git / GitHub operations | **Primary** | `worktree.go`, `github.go`, `orchestration.go`, `handoff_start.go`, `worker_start*.go`, `proc.go` | Worktree/branch/PR is the load-bearing core; everything else is a driver around it. |
+| Git / GitHub operations | **Primary** | `internal/gitops/` (`worktree.go`, `github.go`, `worker_start*.go`, `proc.go`); orchestration/handoff stay in core (`orchestration.go`, `handoff_start.go`) | Worktree/branch/PR is the load-bearing core; everything else is a driver around it. The git/gh/worker-process exec boundary lives in `internal/gitops` behind overridable `GitRun`/`GHRun` seams (one-way: core → gitops). Orchestration and handoff own pipeline-state lifecycle, not git side effects, so they stay in core and consume gitops — see [`specs/gitops.md`](../specs/gitops.md). |
 | CLI command layer | **Primary** | `cmd/agent-stack`, `cmd/agent-mcp-worker` | `agent-stack` is the preferred operator entrypoint for issues, DAGs, stacks, validation, and release handoff. |
 | Cursor / Claude / Codex skills | **Primary** | `.cursor/skills/agent-pipeline-supervisor/SKILL.md` | The operator-facing skill layer that drives live pipeline operation. |
 | Claude provider | **First-class provider** | `provider.go` (`claude` preset via `codegen-go`) | Default provider; `AGENT_DEFAULT_PROVIDER` falls back to `claude`. |
@@ -67,13 +67,17 @@ function signatures, so the contract survives internal moves.
 
 ### 1. Git / worktree / branch / PR operations
 
-- **Paths:** `worktree.go`, `github.go`, `orchestration.go`,
-  `handoff_start.go`, `worker_start.go` (+ `worker_start_darwin.go`,
-  `worker_start_linux.go`, `worker_start_other.go`), `proc.go`.
+- **Paths:** `internal/gitops/` (`worktree.go`, `github.go`, `worker_start.go`
+  + `worker_start_darwin.go`, `worker_start_linux.go`, `worker_start_other.go`,
+  `proc.go`). `orchestration.go` and `handoff_start.go` stay in the core
+  `pipeline` package (they own pipeline-state lifecycle and consume gitops).
 - **Responsibility:** create/cleanup git worktrees, manage feature branches,
   open/refresh PRs, and probe worker process liveness. All `git`/`gh` side
   effects stay behind small overridable interfaces or function vars (per the
-  `AGENTS.md` guardrail) so tests run with no network.
+  `AGENTS.md` guardrail) so tests run with no network. The seam is now
+  compiler-enforced: `internal/gitops` imports nothing from the core package
+  (one-way dependency, core → gitops). See [`specs/gitops.md`](../specs/gitops.md)
+  for the package contract and the cycle-resolution decision.
 
 ### 2. Provider execution
 
