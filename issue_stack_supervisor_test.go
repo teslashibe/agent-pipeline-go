@@ -180,6 +180,11 @@ func TestIssueStackSupervisorFailedUpstreamBlocksDependent(t *testing.T) {
 	if secondNode == nil || secondNode.Status != IssueStackNodeBlocked || !strings.Contains(secondNode.BlockingReason, firstNode.ID) {
 		t.Fatalf("second node = %#v", secondNode)
 	}
+	// Propagated blocks keep BlockingReason and Error in sync so operators see one
+	// consistent reason regardless of which path blocked the node.
+	if secondNode.Error != secondNode.BlockingReason {
+		t.Fatalf("propagated block error %q != blocking reason %q", secondNode.Error, secondNode.BlockingReason)
+	}
 }
 
 func TestIssueStackSupervisorRefreshesBlockedNodeWithRunningPipeline(t *testing.T) {
@@ -1043,4 +1048,56 @@ func issueStackAuditBodyContains(stack *IssueStack, action, body string) bool {
 		}
 	}
 	return false
+}
+
+func TestApplyIssueStackPipelineEnvOverridesConfig(t *testing.T) {
+	t.Setenv("AGENT_STACK_PLAN_MODEL", "opus")
+	t.Setenv("AGENT_STACK_CODE_MODEL", "sonnet")
+	t.Setenv("AGENT_STACK_REVIEW_MODEL", "opus")
+	t.Setenv("AGENT_STACK_FIX_MODEL", "haiku")
+	t.Setenv("AGENT_STACK_EFFORT", "medium")
+	t.Setenv("AGENT_STACK_PLAN_EFFORT", "high")
+	t.Setenv("AGENT_STACK_CODE_EFFORT", "max")
+	t.Setenv("AGENT_STACK_REVIEW_EFFORT", "xhigh")
+	t.Setenv("AGENT_STACK_FIX_EFFORT", "low")
+	t.Setenv("AGENT_STACK_MAX_REVIEW_ITERATIONS", "7")
+
+	cfg := applyIssueStackPipelineEnv(PipelineConfig{
+		PlanModel: "existing", Effort: "low", MaxReviewIterations: 3,
+	})
+
+	want := PipelineConfig{
+		PlanModel: "opus", CodeModel: "sonnet", ReviewModel: "opus", FixModel: "haiku",
+		Effort: "medium", PlanEffort: "high", CodeEffort: "max", ReviewEffort: "xhigh", FixEffort: "low",
+		MaxReviewIterations: 7,
+	}
+	if !reflect.DeepEqual(cfg, want) {
+		t.Fatalf("applyIssueStackPipelineEnv = %+v, want %+v", cfg, want)
+	}
+}
+
+func TestApplyIssueStackPipelineEnvLeavesConfigUntouchedWhenUnset(t *testing.T) {
+	for _, key := range []string{
+		"AGENT_STACK_PLAN_MODEL", "AGENT_STACK_CODE_MODEL", "AGENT_STACK_REVIEW_MODEL",
+		"AGENT_STACK_FIX_MODEL", "AGENT_STACK_EFFORT", "AGENT_STACK_PLAN_EFFORT",
+		"AGENT_STACK_CODE_EFFORT", "AGENT_STACK_REVIEW_EFFORT", "AGENT_STACK_FIX_EFFORT",
+		"AGENT_STACK_MAX_REVIEW_ITERATIONS",
+	} {
+		t.Setenv(key, "")
+	}
+
+	in := PipelineConfig{PlanModel: "opus", Effort: "high", MaxReviewIterations: 4}
+	if cfg := applyIssueStackPipelineEnv(in); !reflect.DeepEqual(cfg, in) {
+		t.Fatalf("applyIssueStackPipelineEnv changed config with no env set: %+v", cfg)
+	}
+}
+
+func TestApplyIssueStackPipelineEnvIgnoresInvalidMaxReviewIterations(t *testing.T) {
+	for _, raw := range []string{"0", "-2", "abc", "3.5", " "} {
+		t.Setenv("AGENT_STACK_MAX_REVIEW_ITERATIONS", raw)
+		cfg := applyIssueStackPipelineEnv(PipelineConfig{MaxReviewIterations: 3})
+		if cfg.MaxReviewIterations != 3 {
+			t.Fatalf("MaxReviewIterations = %d for env %q, want 3", cfg.MaxReviewIterations, raw)
+		}
+	}
 }

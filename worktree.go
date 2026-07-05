@@ -71,10 +71,25 @@ func CreateWorktree(ctx context.Context, cfg WorktreeConfig) (*Worktree, error) 
 	}, nil
 }
 
-// Remove deletes the worktree (best-effort; errors logged, not fatal).
+// Remove deletes the worktree and its checked-out branch (best-effort; errors
+// logged, not fatal). Callers that must respect a branch merge-gate (e.g.
+// cleanup) should use RemoveWorktreeOnly and delete branches separately.
 func (w *Worktree) Remove(ctx context.Context) error {
+	repoRoot, err := w.RemoveWorktreeOnly(ctx)
+	if err != nil || repoRoot == "" {
+		return err
+	}
+	_, _ = gitRun(ctx, repoRoot, "branch", "-D", w.Branch)
+	return nil
+}
+
+// RemoveWorktreeOnly removes the worktree directory and its git admin entry but
+// leaves the checked-out branch intact. It returns the owning repo root (empty
+// if the worktree was removed via a filesystem fallback) so callers can perform
+// gated branch deletion themselves. Best-effort; errors are not fatal.
+func (w *Worktree) RemoveWorktreeOnly(ctx context.Context) (string, error) {
 	if w == nil || w.Path == "" {
-		return nil
+		return "", nil
 	}
 	// Find the repo root that owns this worktree.
 	// `git worktree remove` must be run from any dir inside the main repo or a worktree.
@@ -82,17 +97,135 @@ func (w *Worktree) Remove(ctx context.Context) error {
 	if err != nil {
 		// Fall back to plain rm.
 		_ = os.RemoveAll(w.Path)
-		return nil
+		return "", nil
 	}
 	commonDir := strings.TrimSpace(out)
 	if commonDir == "" {
 		_ = os.RemoveAll(w.Path)
-		return nil
+		return "", nil
 	}
 	repoRoot := filepath.Dir(commonDir)
 	_, _ = gitRun(ctx, repoRoot, "worktree", "remove", "--force", w.Path)
-	_, _ = gitRun(ctx, repoRoot, "branch", "-D", w.Branch)
-	return nil
+	return repoRoot, nil
+}
+
+// WorktreeInfo describes one git worktree as reported by
+// `git worktree list --porcelain`.
+type WorktreeInfo struct {
+	Path     string `json:"path"`
+	Branch   string `json:"branch,omitempty"` // short branch name, empty if detached
+	HEAD     string `json:"head,omitempty"`   // commit SHA
+	Bare     bool   `json:"bare,omitempty"`
+	Detached bool   `json:"detached,omitempty"`
+	Locked   bool   `json:"locked,omitempty"`
+	Prunable bool   `json:"prunable,omitempty"`
+}
+
+// ListWorktrees parses `git worktree list --porcelain` rooted at repoDir. The
+// first entry is the main checkout; the rest are linked worktrees. Parsing is
+// defensive about field order and unknown attributes to tolerate git version
+// differences.
+func ListWorktrees(ctx context.Context, repoDir string) ([]WorktreeInfo, error) {
+	out, err := gitRun(ctx, repoDir, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, fmt.Errorf("git worktree list: %w: %s", err, out)
+	}
+	var infos []WorktreeInfo
+	var cur *WorktreeInfo
+	flush := func() {
+		if cur != nil && cur.Path != "" {
+			infos = append(infos, *cur)
+		}
+		cur = nil
+	}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			flush()
+			continue
+		}
+		key, value, _ := strings.Cut(line, " ")
+		switch key {
+		case "worktree":
+			flush()
+			cur = &WorktreeInfo{Path: strings.TrimSpace(value)}
+		case "HEAD":
+			if cur != nil {
+				cur.HEAD = strings.TrimSpace(value)
+			}
+		case "branch":
+			if cur != nil {
+				cur.Branch = shortBranchRef(strings.TrimSpace(value))
+			}
+		case "bare":
+			if cur != nil {
+				cur.Bare = true
+			}
+		case "detached":
+			if cur != nil {
+				cur.Detached = true
+			}
+		case "locked":
+			if cur != nil {
+				cur.Locked = true
+			}
+		case "prunable":
+			if cur != nil {
+				cur.Prunable = true
+			}
+		}
+	}
+	flush()
+	return infos, nil
+}
+
+// ListLocalBranches returns the short names of all local branches in repoDir.
+func ListLocalBranches(ctx context.Context, repoDir string) ([]string, error) {
+	out, err := gitRun(ctx, repoDir, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+	if err != nil {
+		return nil, fmt.Errorf("git for-each-ref: %w: %s", err, out)
+	}
+	return nonEmptyLines(out), nil
+}
+
+// MergedBranches returns the set of local branches already merged into base.
+// The base branch itself is excluded from the result.
+func MergedBranches(ctx context.Context, repoDir, base string) (map[string]bool, error) {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = "main"
+	}
+	out, err := gitRun(ctx, repoDir, "branch", "--merged", base, "--format=%(refname:short)")
+	if err != nil {
+		return nil, fmt.Errorf("git branch --merged %s: %w: %s", base, err, out)
+	}
+	merged := make(map[string]bool)
+	for _, name := range nonEmptyLines(out) {
+		name = strings.TrimPrefix(name, "* ")
+		name = strings.TrimSpace(name)
+		if name == "" || name == base {
+			continue
+		}
+		merged[name] = true
+	}
+	return merged, nil
+}
+
+// shortBranchRef trims a fully-qualified ref (refs/heads/foo) to its short name.
+func shortBranchRef(ref string) string {
+	ref = strings.TrimSpace(ref)
+	ref = strings.TrimPrefix(ref, "refs/heads/")
+	return ref
+}
+
+func nonEmptyLines(out string) []string {
+	var lines []string
+	for _, line := range strings.Split(out, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			lines = append(lines, trimmed)
+		}
+	}
+	return lines
 }
 
 // CurrentBranch returns the branch HEAD points at in dir.
@@ -128,6 +261,45 @@ func FetchBranchRefs(ctx context.Context, dir, branch, base string) error {
 		return fmt.Errorf("git fetch origin %s %s: %w: %s", branch, base, err, out)
 	}
 	return nil
+}
+
+// WorktreeRef is one entry from `git worktree list --porcelain`.
+type WorktreeRef struct {
+	Path   string // absolute path to the worktree directory
+	Branch string // short branch name; empty when detached
+}
+
+func parseWorktreePorcelain(out string) []WorktreeRef {
+	var refs []WorktreeRef
+	var cur *WorktreeRef
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			refs = append(refs, WorktreeRef{Path: strings.TrimSpace(strings.TrimPrefix(line, "worktree "))})
+			cur = &refs[len(refs)-1]
+		case cur == nil:
+			// ignore leading noise
+		case strings.HasPrefix(line, "branch "):
+			ref := strings.TrimSpace(strings.TrimPrefix(line, "branch "))
+			cur.Branch = strings.TrimPrefix(ref, "refs/heads/")
+		case line == "detached":
+			cur.Branch = ""
+		}
+	}
+	return refs
+}
+
+// LocalBranchExists reports whether a local branch named branch exists in dir.
+func LocalBranchExists(ctx context.Context, dir, branch string) (bool, error) {
+	if strings.TrimSpace(branch) == "" {
+		return false, nil
+	}
+	out, err := gitRun(ctx, dir, "branch", "--list", branch)
+	if err != nil {
+		return false, fmt.Errorf("git branch --list %s: %w: %s", branch, err, out)
+	}
+	return strings.TrimSpace(out) != "", nil
 }
 
 // HasLocalChanges reports whether dir has tracked or untracked worktree changes.

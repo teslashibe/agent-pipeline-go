@@ -1,5 +1,11 @@
 # Production Slack Install Runbook
 
+> **Slack is a deferred future adapter.** Under the current architecture
+> ([`docs/cli-first-architecture.md`](./cli-first-architecture.md)), Slack sits on
+> top of the simplified CLI/Git core and is **not required** for the primary path.
+> This runbook is retained for future Slack work; nothing here is needed to run
+> the simplified CLI/Git pipeline.
+
 This runbook installs Agent Pipeline into a production Slack workspace from the
 k8s-hosted runtime.
 
@@ -9,6 +15,11 @@ Thread ownership and auditability come from persisted Slack thread IDs,
 GitHub issue/PR IDs, pipeline IDs, action IDs, and actor mappings.
 
 ## Persona And Thread Model
+
+> Future Slack persona exploration (Scope Cat / Pipeline Cat / Review Cat and the
+> rest of the display-identity model below) is tracked as future work in
+> [issue #78](https://github.com/teslashibe/agent-pipeline-go/issues/78). It is not
+> immediate core work and does not block CLI/Git/Cursor hardening.
 
 Agent Pipeline keeps conversations trackable by creating or reusing one Slack
 thread per GitHub issue. Scope Cat creates or resumes that issue thread at the

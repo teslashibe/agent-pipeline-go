@@ -196,6 +196,21 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("qa_optional_lanes"),
 	), handleSupervisorRun)
 
+	s.AddTool(mcp.NewTool("agent_branch_validate",
+		mcp.WithDescription("Run an adversarial, read-only final validation of a feature branch against its GitHub issues and return a structured PASS/PASS WITH RISKS/FAIL report. Makes no commits or file edits."),
+		mcp.WithString("repo", mcp.Description("GitHub repo as owner/name")),
+		mcp.WithString("repo_dir"),
+		mcp.WithString("feature_branch", mcp.Required(), mcp.Description("feature branch/ref to validate")),
+		mcp.WithString("base_branch"),
+		mcp.WithString("issues", mcp.Required(), mcp.Description("comma-separated issue refs owner/repo#number or numbers")),
+		mcp.WithString("focus_areas"),
+		mcp.WithString("commands"),
+		mcp.WithString("provider"),
+		mcp.WithString("model"),
+		mcp.WithInteger("stage_timeout_minutes"),
+		mcp.WithString("state_dir"),
+	), handleBranchValidate)
+
 	s.AddTool(mcp.NewTool("agent_auth_status",
 		mcp.WithDescription("Check provider authentication status."),
 		mcp.WithString("provider"),
@@ -654,6 +669,45 @@ func handleHandoffRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 		}
 	}
 	return jsonResult(result)
+}
+
+func handleBranchValidate(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	featureBranch, err := req.RequireString("feature_branch")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	issues := splitCSVArg(req.GetString("issues", ""))
+	if len(issues) == 0 {
+		return mcp.NewToolResultError("issues is required (comma-separated issue refs)"), nil
+	}
+	stateDir := firstNonEmpty(req.GetString("state_dir", ""), os.Getenv("AGENT_BRANCH_VALIDATION_STATE_DIR"))
+	in := pipeline.BranchValidationRequest{
+		RepoDir:    firstNonEmpty(req.GetString("repo_dir", ""), os.Getenv("AGENT_REPO_DIR")),
+		Repo:       firstNonEmpty(req.GetString("repo", ""), os.Getenv("AGENT_DEFAULT_REPO")),
+		FeatureRef: featureBranch,
+		BaseRef:    req.GetString("base_branch", ""),
+		Issues:     issues,
+		FocusAreas: splitCSVArg(req.GetString("focus_areas", "")),
+		Commands:   splitCSVArg(req.GetString("commands", "")),
+		Provider:   pipeline.Provider(req.GetString("provider", "")),
+		Model:      req.GetString("model", ""),
+		StateDir:   stateDir,
+	}
+	if mins := req.GetInt("stage_timeout_minutes", 0); mins > 0 {
+		in.StageTimeout = time.Duration(mins) * time.Minute
+	}
+	report, err := pipeline.BranchValidationService{
+		GitHub: pipeline.NewGH(""),
+		Store:  pipeline.NewBranchValidationDiskStoreAt(stateDir),
+	}.Validate(ctx, in)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	data, err := pipeline.FormatBranchValidationReport(report)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return mcp.NewToolResultText(string(data)), nil
 }
 
 func handleAuthStatus(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

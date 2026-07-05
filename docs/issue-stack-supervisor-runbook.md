@@ -1,8 +1,69 @@
 # Issue Stack Supervisor Runbook
 
-This runbook covers the operational paths for running `agent-pipeline-go` from an issue to a reviewed PR, including single-issue runs, Slack-triggered runs, issue-stack DAGs, manual-review recovery, and final feature-branch handoff.
+> Part of the current operator path. See the docs landing page,
+> [`docs/README.md`](./README.md), for how this fits alongside the architecture
+> contract and the Cursor skill.
+
+This runbook covers the operational paths for running `agent-pipeline-go` from an issue to a reviewed PR, including single-issue runs, issue-stack DAGs, manual-review recovery, and final feature-branch handoff. The primary simplified path is CLI/Git (`agent-stack`, `agent-mcp-worker`) with the MCP adapter as an optional driver.
+
+> **Slack is a deferred future adapter.** Per [`docs/cli-first-architecture.md`](./cli-first-architecture.md), Slack is not part of the primary simplified path and is not required to run the pipeline. The Slack-triggered sections below are retained for future Slack work and are optional from an operator perspective.
 
 For agent-facing quick guidance, use `.cursor/skills/agent-pipeline-supervisor/SKILL.md`.
+
+## CLI Quick Reference (happy path)
+
+`agent-stack` is the preferred operator entrypoint (see
+[`docs/cli-first-architecture.md`](./cli-first-architecture.md)). The primary
+workflow runs entirely through the CLI — no MCP tool is required. MCP and the
+read-only dashboard are optional, removable adapters. `agent-stack` launches
+detached child workers via `agent-mcp-worker`.
+
+Run `agent-stack help` (or `agent-stack <command> -h`) for grouped, copy-pasteable
+examples. The happy path, end to end:
+
+```bash
+# 0. Check the environment before a run.
+agent-stack preflight -state-dir "$AGENT_STATE_DIR/stacks"
+
+# 1. Submit (alias: start) the issue(s)/DAG and feature branch.
+agent-stack submit \
+  -repo owner/name -base-branch main -feature-branch feature/x \
+  -state-dir "$AGENT_STATE_DIR/stacks" \
+  -issue owner/name#1 -issue owner/name#2 \
+  -depends owner/name#2:owner/name#1
+
+# 2. Reconcile in a loop (tick-based) and watch status.
+while true; do
+  agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+  agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+  sleep 30
+done
+
+# 3. If a node is blocked / in manual review, get read-only recovery guidance.
+agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+
+# 4. Final validation runs inside reconcile once children merge into the
+#    feature branch. `final-validate` is an alias of reconcile for clarity.
+agent-stack final-validate -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+
+# 5. Cancel if needed.
+agent-stack cancel -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> -reason "..."
+
+# 6. Clean up after verifying no workers/reconcile/final-validation loops are active.
+agent-stack cleanup \
+  -repo-dir "$AGENT_REPO_DIR" \
+  -state-dir "$AGENT_STATE_DIR" \
+  -stack-state-dir "$AGENT_STATE_DIR/stacks"
+agent-stack cleanup \
+  -repo-dir "$AGENT_REPO_DIR" \
+  -state-dir "$AGENT_STATE_DIR" \
+  -stack-state-dir "$AGENT_STATE_DIR/stacks" \
+  -execute -prune-state
+```
+
+Errors print a structured `{"ok":false,"code":...,"error":...,"hint":...}` object
+on stderr. The `hint` field points at remediation for the common failure modes
+(missing state, missing auth, dirty repo, branch checked out elsewhere).
 
 ## Prerequisites
 
@@ -41,6 +102,87 @@ go vet ./...
 go build ./...
 ```
 
+## Providers (Claude vs Codex)
+
+Claude and Codex are first-class provider paths, not interchangeable enum
+values. Select with `-provider <name>`. Gemini and OpenCode remain selectable
+presets but are not the hardening focus.
+
+| | Claude (`claude`) | Codex (`codex`) |
+|---|---|---|
+| codegen type | `claude-code` | `codex` |
+| Read-only stages (plan, review) | restricted to `Read`, `Grep`, `Glob` tools | `read-only` sandbox |
+| Write stages (code, fix) | full tool access | `workspace-write` sandbox |
+| Binary on PATH | `claude` | `codex` |
+| Auth check | `claude auth status` | `codex login status` |
+| Auth login | `claude auth login` | `codex login` |
+
+Defaults differ by entrypoint, so state the choice explicitly:
+
+- `agent-stack` (issue stacks) defaults to **codex**
+  (`DefaultIssueStackProvider`). Omitting `-provider` selects codex.
+- The single-issue MCP path defaults to **claude** (falls back to
+  `AGENT_DEFAULT_PROVIDER`, then `claude`).
+
+Always pass `-provider` explicitly when the choice matters.
+
+`agent-stack` uses Go's `flag` package, which accepts both single-dash
+(`-repo`) and double-dash (`--repo`) for the same flag; the two are equivalent.
+
+## Provider Smoke Check
+
+Confirm the selected provider binary is installed and authenticated before a run
+by adding `--check-provider` to preflight:
+
+```bash
+agent-stack preflight \
+  --repo teslashibe/agent-pipeline-go \
+  --feature-branch feature/my-stack \
+  --provider codex \
+  --check-provider
+```
+
+The `provider` check is `pass` when the binary is on PATH and authenticated,
+`fail` when the binary is missing or the CLI is not logged in, and `skip` when
+`--check-provider` is omitted. Recovery: install the provider CLI (`claude` or
+`codex`) and run its auth flow (`claude auth login` / `codex login`). To smoke
+check both providers, run preflight twice with `--provider claude` and
+`--provider codex`.
+
+## Preflight
+
+Before submitting or reconciling a stack, run the preflight command to catch
+operator setup mistakes before provider agents start work:
+
+```bash
+agent-stack preflight \
+  --repo teslashibe/agent-pipeline-go \
+  --base-branch main \
+  --feature-branch feature/my-stack \
+  --provider claude \
+  --check-provider
+```
+
+Preflight checks (each reported with a `pass`, `warn`, `fail`, or `skip`
+status, an operator-facing message, and a remediation hint):
+
+- the repo (`--repo-dir`/`AGENT_REPO_DIR`) exists and is a clean checkout
+  (skip the clean requirement with `--allow-dirty`);
+- `AGENT_STATE_DIR` is outside `AGENT_REPO_DIR`;
+- `AGENT_WORKTREE_PARENT` exists or can be created;
+- the target feature branch is unique and not checked out by another worktree;
+- `gh` is authenticated and can access the target repo;
+- the base branch is reachable on the remote (and the local `origin/<base>` ref
+  is fresh — a stale ref is a `warn`, not a failure);
+- merge / `--admin` merge permissions are detected or clearly reported;
+- with `--check-provider`, the selected provider binary is installed and
+  authenticated.
+
+Flags fall back to the matching `AGENT_*` env vars: `--repo-dir`
+(`AGENT_REPO_DIR`), `--state-dir` (`AGENT_STATE_DIR`), and `--worktree-parent`
+(`AGENT_WORKTREE_PARENT`). The command prints a JSON report and exits `0` when
+no check fails, `1` when at least one check fails, and `2` on flag errors.
+
 ## State Directories
 
 Pipeline states are stored directly under `AGENT_STATE_DIR`.
@@ -53,15 +195,15 @@ Keep `AGENT_STATE_DIR` outside `AGENT_REPO_DIR`; otherwise generated state files
 
 Use the single-issue pipeline when the work is one isolated issue and should open one PR.
 
-Use Slack-triggered pipeline when the issue is entering through the Slack intake/handoff flow and operator approvals or identity mapping matter.
-
 Use `agent-stack` when related issues form a DAG, child PRs must merge into a feature branch, or final validation must evaluate the integrated feature branch before opening the release PR.
+
+The Slack-triggered pipeline is a **deferred future adapter** (see [`docs/cli-first-architecture.md`](./cli-first-architecture.md)), not part of the primary path. Only reach for it when operating the optional Slack intake/handoff flow where Slack approvals or identity mapping matter; the simplified CLI/Git path does not require it.
 
 Use manual-review recovery only when a run is paused, stale, or in `manual_review` and you have independent evidence for the next action.
 
 ## Single-Issue Pipeline
 
-The normal pipeline is `plan -> code -> review/fix -> PR`. It is typically started by MCP, Slack handoff, or a pre-written pipeline config consumed by `agent-mcp-worker`.
+The normal pipeline is `plan -> code -> review/fix -> PR`. The primary start paths are the MCP adapter or a pre-written pipeline config consumed by `agent-mcp-worker`. (A Slack handoff can also start it, but Slack is a deferred adapter — see Path Selection above.)
 
 Minimum required config values are:
 
@@ -73,9 +215,10 @@ Minimum required config values are:
 - `worktree_parent`
 - `pipeline_id`
 
-Watch state through the MCP status tool or directly:
+Watch state with `agent-stack status` (preferred) or directly on disk; the MCP status tool is an optional adapter:
 
 ```bash
+agent-stack status -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 ls "$AGENT_STATE_DIR"
 cat "$AGENT_STATE_DIR/<pipeline-id>.json"
 ```
@@ -86,9 +229,14 @@ Resume a paused or interrupted worker:
 bin/agent-mcp-worker -pipeline <pipeline-id> -resume
 ```
 
-Cancel through the MCP tool when available, or terminate the persisted worker PID from the state file when operating manually.
+Cancel a stack run through `agent-stack cancel`. For a bare single-issue worker, terminate the persisted worker PID from the state file when operating manually. The MCP cancel tool is an optional adapter, not required for the primary workflow.
 
 ## Slack-Triggered Pipeline
+
+> **Deferred / optional.** Slack is a deferred future adapter under
+> [`docs/cli-first-architecture.md`](./cli-first-architecture.md). This section is
+> retained for future Slack work and is not required for the simplified CLI/Git
+> path. Skip it unless you are operating the optional Slack flow.
 
 The Slack server owns intake, scoped-ticket approval, handoff, and pipeline launch.
 
@@ -192,6 +340,12 @@ bin/agent-mcp-worker -pipeline <pipeline-id>
 
 Manual review is a stop sign, not approval.
 
+Start with read-only guidance, which highlights blocked/failed/running nodes and prints the resume command for each:
+
+```bash
+agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+```
+
 Use this checklist:
 
 - Read the pipeline state and raw review diagnostics.
@@ -230,6 +384,37 @@ Final PR body should include:
 - Residual risks.
 - Supervisor audit summary.
 
+## On-Demand Final Branch Validation
+
+The stack's built-in final loop is coupled to the DAG. For an on-demand,
+issue-list-driven gate you can run before any merge/tag/release, use the
+standalone validator:
+
+```bash
+agent-stack validate-branch \
+  --repo teslashibe/agent-pipeline-go \
+  --repo-dir "$AGENT_REPO_DIR" \
+  --feature-branch <feature-ref> \
+  --base-branch main \
+  --issue <owner/repo#number> [--issue <number> ...] \
+  --focus <area> --command "<validation command>" \
+  --state-dir "$AGENT_STATE_DIR/branch-validation"
+```
+
+The equivalent MCP tool is `agent_branch_validate`. The validator:
+
+- Runs adversarial and read-only — it makes no commits and edits no files.
+- Resolves the feature ref to a commit SHA and refuses to validate `main` after a
+  revert/merge unless `main` is the requested feature ref (drift guard).
+- Gathers each issue's title/body/acceptance criteria and audits the branch.
+- Returns a report that **starts with** `PASS`, `PASS WITH RISKS`, or `FAIL`,
+  with blocking findings (issue/file/risk/suggested fix), commands run, and an
+  issue-by-issue acceptance checklist.
+- Surfaces the report back to the caller (CLI stdout / MCP result) and persists a
+  copy under the state dir.
+
+Use it as the final gate before the final PR, merge, tag, or release handoff.
+
 ## Auto-Approval Policy
 
 Do not bypass approval unless the user explicitly authorizes admin or auto-approval for the current run.
@@ -256,13 +441,46 @@ When auto-approval is authorized, still require evidence for:
 
 ## Cleanup
 
-After merge or cancellation:
+After merge or cancellation, first confirm no worker, reconcile loop, Slack
+orchestration, or final validation loop is still active. Cleanup is a safe dry
+run by default and reports what it would remove:
 
 ```bash
-bin/agent-stack status -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+agent-stack status -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+agent-stack cleanup \
+  -repo-dir "$AGENT_REPO_DIR" \
+  -state-dir "$AGENT_STATE_DIR" \
+  -stack-state-dir "$AGENT_STATE_DIR/stacks"
 git -C "$AGENT_REPO_DIR" worktree list
 ```
 
-Remove only worktrees and state directories that belong to the completed run and are no longer needed for audit.
+When the dry-run output is correct, perform local cleanup with explicit intent:
 
-Do not remove state while a worker, Slack orchestration, or final validation loop is still active.
+```bash
+agent-stack cleanup \
+  -repo-dir "$AGENT_REPO_DIR" \
+  -state-dir "$AGENT_STATE_DIR" \
+  -stack-state-dir "$AGENT_STATE_DIR/stacks" \
+  -execute \
+  -prune-state
+```
+
+Remote branch deletion is intentionally a second, louder confirmation. Only use
+it after verifying the local dry run and confirming the branches are no longer
+needed for audit:
+
+```bash
+agent-stack cleanup \
+  -repo teslashibe/agent-pipeline-go \
+  -repo-dir "$AGENT_REPO_DIR" \
+  -state-dir "$AGENT_STATE_DIR" \
+  -stack-state-dir "$AGENT_STATE_DIR/stacks" \
+  -execute \
+  -include-remote \
+  -confirm-remote
+```
+
+Use `-force` only after inspecting dirty, unmanaged, or unmerged candidates in
+the cleanup report. The command does not take a per-stack `-stack-id`, `-remove`,
+or `-worktree` flag; it scopes cleanup from the repo, branch/worktree metadata,
+and terminal pipeline/stack state.

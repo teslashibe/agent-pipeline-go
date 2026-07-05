@@ -6,16 +6,32 @@ Guidance for autonomous agents working in this repo.
 
 A provider-agnostic autonomous dev pipeline (plan → code → review/fix → PR) that
 drives Claude Code, Codex, Gemini, or OpenCode through the `codegen-go` `Agent`
-interface, exposed via a single multi-provider MCP server.
+interface. The primary path is Git/GitHub + the `agent-stack` CLI + the Cursor
+skill. The MCP server (`cmd/agent-mcp`) is an **optional, removable adapter**
+around the same core library, not the primary entrypoint — see
+[`docs/mcp-audit.md`](./docs/mcp-audit.md) for the per-tool audit and isolation
+boundary.
 
 ## Current workflow
 
+- The docs entry point is the landing page [`docs/README.md`](./docs/README.md).
+  It sorts every doc into current operator docs, architecture docs, historical
+  specs, and deferred Slack / optional MCP notes.
+- The current architecture contract is
+  [`docs/cli-first-architecture.md`](./docs/cli-first-architecture.md). It
+  defines the CLI-first modular direction (Git/GitHub + CLI + Cursor/Claude/Codex
+  skills primary; MCP optional; Slack deferred) and supersedes the historical
+  specs for this refactor. Hardening tickets should depend on it.
 - The original build specs in [`docs/specs/`](./docs/specs) are historical
   traceability, not the universal source of truth for current work.
 - The single-issue pipeline remains valid for isolated issues.
 - The v1.2.0 stack runner exists under `cmd/agent-stack` and is the preferred
   path for related issues, issue DAGs, feature-branch stacks, final validation,
   and release handoff.
+- For an on-demand final gate, `agent-stack validate-branch` (and the
+  `agent_branch_validate` MCP tool) runs an adversarial, read-only validation of
+  a feature branch against a list of GitHub issues and returns a
+  `PASS`/`PASS WITH RISKS`/`FAIL` report before merge/tag/release.
 - For live pipeline operation, read the project Cursor skill at
   [`.cursor/skills/agent-pipeline-supervisor/SKILL.md`](./.cursor/skills/agent-pipeline-supervisor/SKILL.md).
 - For full operator commands and recovery details, read
@@ -27,6 +43,9 @@ interface, exposed via a single multi-provider MCP server.
 - Use a clean checkout for `AGENT_REPO_DIR`.
 - Use a unique feature branch that is not checked out by another worktree.
 - Build `agent-stack` and `agent-mcp-worker` before local stack operation.
+- Run `agent-stack preflight` before stack submit/reconcile to validate the Git
+  and environment setup (repo cleanliness, state/worktree dirs, gh auth, base
+  branch, merge permissions, and optionally provider auth).
 - Reconcile issue stacks repeatedly; `agent-stack reconcile` is tick-based.
 - Do not bypass supervisor approval or merge policy unless the user explicitly
   authorizes it for the current run.

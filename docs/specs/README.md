@@ -1,5 +1,13 @@
 # agent-pipeline-specs
 
+> **Historical — not the current source of truth.** These are the original
+> build specs, kept for traceability to the tracking epic. They are **superseded
+> by [`../cli-first-architecture.md`](../cli-first-architecture.md)** for current
+> direction; where the two disagree, the architecture contract wins. For the
+> current operator path start at the docs landing page,
+> [`../README.md`](../README.md). Do not treat the specs below as current
+> direction.
+
 GitHub-issue build specs for turning the Claude-only `claude-go` pipeline into a
 **multi-platform** (Claude / Codex / Gemini / OpenCode) autonomous dev pipeline.
 
