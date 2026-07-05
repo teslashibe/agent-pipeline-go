@@ -5,17 +5,26 @@
 
 ## Status / supersession
 
-This document is the **single current architecture doc** for the hardening
-refactor. For the purposes of this refactor it supersedes the historical
-multi-surface specs in [`docs/specs/`](./specs) and the
-[`docs/product-spec.md`](./product-spec.md) as the source of truth for *what we
-are building toward*.
+This document remains the **surface-classification contract** for the hardening
+refactor: it decides which surfaces are Primary, Secondary/optional, Deferred, or
+Removed, and it is the source of truth for *what we are building toward* at the
+system level.
 
-Those documents are **not removed**. They remain as historical traceability to
-the original tracking epic and describe how the system reached its present
-shape. Where this doc and a historical spec disagree about current direction,
-**this doc wins**; where this doc is silent, the existing code and
-[`AGENTS.md`](../AGENTS.md) conventions govern.
+The per-subsystem specs in [`docs/specs/`](./specs) are **living again**. As of
+the sprint under epic
+[#137](https://github.com/teslashibe/agent-pipeline-go/issues/137) (root node
+[#138](https://github.com/teslashibe/agent-pipeline-go/issues/138)), each primary
+subsystem has a living, code-verified design spec with an owning-paths table —
+see the [specs index](./specs/README.md). Those specs describe *how each subsystem
+behaves and where it lives*; this doc classifies *which surfaces exist and their
+status*. The two agree where they touch the same subsystem; where they overlap on
+surface classification, **this doc wins**, and where this doc is silent the specs
+and the existing code plus [`AGENTS.md`](../AGENTS.md) conventions govern.
+
+Note: the **numbered `01–08` build specs and `EPIC.md`** inside `docs/specs/`, and
+[`docs/product-spec.md`](./product-spec.md), remain **historical traceability** to
+the original tracking epic — they are distinct from the new living per-subsystem
+specs and are not the source of truth for current behavior.
 
 The simplified direction this doc makes explicit:
 
