@@ -32,6 +32,50 @@ Semver release tags such as `v1.2.3` publish:
 k8s-control should pin a semver or SHA tag for GitOps promotion. Avoid mutable
 tags for production rollouts except as a source for promotion automation.
 
+The publish job runs a post-push verification step that inspects every expected
+tag with `docker buildx imagetools inspect`. The job fails if any tag is missing
+from GHCR, so a release cannot proceed to k8s pinning against an image that was
+never published (see issue #83).
+
+## GHCR Publish Permissions
+
+The container workflow pushes to GHCR with the workflow `GITHUB_TOKEN`. Two
+conditions must hold for the `publish` job to succeed without manual
+intervention:
+
+- The `publish` job declares `permissions: { contents: read, packages: write }`
+  and logs in with `username: ${{ github.repository_owner }}` and
+  `password: ${{ secrets.GITHUB_TOKEN }}`.
+- The build step sets `provenance: false` and `sbom: false`. By default
+  `docker/build-push-action@v6` generates provenance (and optionally SBOM)
+  attestations, which push an extra OCI referrers manifest that GHCR rejects
+  with `403 Forbidden` under the workflow `GITHUB_TOKEN`. Disabling both is the
+  primary fix for the release publish 403 (issue #83).
+
+If the org still blocks the `GITHUB_TOKEN` (for example the package is not linked
+to this repository, or org "Actions" access to packages is restricted), the
+`GITHUB_TOKEN` remains insufficient. In that case:
+
+- Ensure the GHCR package is linked to `teslashibe/agent-pipeline-go` and that
+  GitHub Actions has write access under the package's "Manage Actions access"
+  settings.
+- Or provision a Personal Access Token (classic) with `write:packages` as a
+  repository secret (for example `GHCR_PAT`) and use it in place of
+  `secrets.GITHUB_TOKEN` in the GHCR login step.
+
+### Manual recovery
+
+If a publish must be completed by hand, build and push with an authenticated
+token, mirroring the workflow's disabled attestations:
+
+```bash
+docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+  -t ghcr.io/teslashibe/agent-pipeline-go:sha-<short> \
+  -t ghcr.io/teslashibe/agent-pipeline-go:main \
+  -t ghcr.io/teslashibe/agent-pipeline-go:<version> \
+  --push .
+```
+
 ## Commands
 
 The image does not run a process supervisor. Set the Kubernetes container

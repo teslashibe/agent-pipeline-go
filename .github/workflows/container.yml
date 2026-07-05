@@ -43,7 +43,7 @@ jobs:
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
+          username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Generate image tags
@@ -62,5 +62,41 @@ jobs:
         with:
           context: .
           push: true
+          # GHCR rejects the extra OCI referrers manifest that build-push-action
+          # generates for provenance/SBOM attestations with a 403 under the
+          # workflow GITHUB_TOKEN. Disabling both mirrors the known-good manual
+          # `docker buildx build --provenance=false --sbom=false --push` recovery
+          # command. See issue #83 and docs/container.md.
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Verify published tags exist in GHCR
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          fail=0
+          for tag in $TAGS; do
+            echo "Verifying $tag"
+            ok=0
+            # Allow for registry propagation delay after push.
+            for attempt in 1 2 3 4 5; do
+              if docker buildx imagetools inspect "$tag" >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
+              echo "  not visible yet (attempt $attempt), retrying in 5s"
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "ERROR: expected tag not found in GHCR: $tag"
+              fail=1
+            fi
+          done
+          if [ "$fail" -ne 0 ]; then
+            echo "One or more expected image tags are missing from GHCR."
+            echo "Release must not proceed to k8s pinning until all tags exist."
+            exit 1
+          fi
