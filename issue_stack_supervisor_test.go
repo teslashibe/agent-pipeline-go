@@ -620,7 +620,7 @@ func TestIssueStackSupervisorManualMergeRecoveryRequiresFeatureBranch(t *testing
 	}
 }
 
-func TestIssueStackSupervisorManualMergeRecoveryRequiresLinkedIssueEvidence(t *testing.T) {
+func TestIssueStackSupervisorManualMergeRecoveryUsesNodeIssueWhenLinkedEvidenceMissing(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
 	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
@@ -639,11 +639,46 @@ func TestIssueStackSupervisorManualMergeRecoveryRequiresLinkedIssueEvidence(t *t
 		t.Fatalf("Reconcile: %v", err)
 	}
 	node := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#88")
-	if node == nil || node.Status == IssueStackNodeCompleted || node.Merged {
+	if node == nil || node.Status != IssueStackNodeCompleted || !node.Merged {
 		t.Fatalf("node = %#v", node)
 	}
-	if node.BlockingReason == "" || !strings.Contains(node.BlockingReason, "linked") {
-		t.Fatalf("blocking reason = %q", node.BlockingReason)
+}
+
+func TestIssueStackSupervisorManualMergeRecoveryIgnoresPostMergeUnsatisfiableGates(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status: IssueStackNodeBlocked, PRNumber: 10, BlockingReason: "manual-review/provider-output failure requires human input",
+	}, now); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+	// A merged PR reports mergeStateStatus UNKNOWN (stale), carries no review
+	// decision or approval from the run account, and may lack closing-issue
+	// references. None of that can be fixed after the merge, so recovery must
+	// not block on it.
+	pr := issueStackPassingPR(10, stack.FeatureBranch)
+	pr.Merged = true
+	pr.BranchFresh = false
+	pr.Approved = false
+	pr.ReviewPresent = false
+	pr.ReviewAllMet = false
+	pr.LinkedIssue = 0
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{10: pr}}
+	supervisor := issueStackSupervisorForTest(newMemoryIssueStackStore(stack), &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	node := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#88")
+	if node == nil || node.Status != IssueStackNodeCompleted || !node.Merged {
+		t.Fatalf("node = %#v", node)
+	}
+	if !issueStackHasAudit(result.State, IssueStackAuditManualMergeRecovery) {
+		t.Fatalf("expected manual merge recovery audit event")
+	}
+	if len(gh.mergeCalls) != 0 {
+		t.Fatalf("merge calls = %#v", gh.mergeCalls)
 	}
 }
 

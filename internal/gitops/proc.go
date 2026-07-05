@@ -1,6 +1,6 @@
 //go:build darwin || linux
 
-package pipeline
+package gitops
 
 import (
 	"fmt"
@@ -12,13 +12,13 @@ import (
 // It is a read-only probe used by status surfaces; PID reuse means it should be
 // treated as best-effort health, not proof that the process owns a pipeline.
 func WorkerAlive(pid int) bool {
-	return processAlive(pid)
+	return ProcessAlive(pid)
 }
 
-// processAlive reports whether a process with the given PID exists. It does
+// ProcessAlive reports whether a process with the given PID exists. It does
 // not distinguish "alive" from "zombie"; both return true. Permission errors
 // are treated as alive (safer for cancel decisions).
-func processAlive(pid int) bool {
+func ProcessAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
@@ -34,10 +34,10 @@ func processAlive(pid int) bool {
 	return true
 }
 
-// killProcessGroup sends SIGTERM to the process group led by pid, then SIGKILL
+// KillProcessGroup sends SIGTERM to the process group led by pid, then SIGKILL
 // after a short grace period. The worker sets itself as a process group leader
 // (via setpgid) so its provider, git, and gh subprocesses die with it.
-func killProcessGroup(pid int) error {
+func KillProcessGroup(pid int) error {
 	if pid <= 0 {
 		return fmt.Errorf("kill: invalid pid %d", pid)
 	}

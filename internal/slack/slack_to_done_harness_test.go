@@ -14,6 +14,7 @@ import (
 	"time"
 
 	pipeline "github.com/teslashibe/agent-pipeline-go"
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 // harnessPipelineStore is the read surface of the core pipeline store used by
@@ -660,9 +661,9 @@ func (h *harnessGHCLI) run(_ context.Context, _ string, args ...string) (string,
 
 func stubHarnessGHCLI(t *testing.T, gh *harnessGHCLI) func() {
 	t.Helper()
-	orig := pipeline.GhRun
-	pipeline.GhRun = gh.run
-	return func() { pipeline.GhRun = orig }
+	orig := gitops.GHRun
+	gitops.GHRun = gh.run
+	return func() { gitops.GHRun = orig }
 }
 
 type harnessGitHub struct {

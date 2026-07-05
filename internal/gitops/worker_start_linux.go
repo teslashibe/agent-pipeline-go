@@ -1,6 +1,6 @@
-//go:build darwin
+//go:build linux
 
-package pipeline
+package gitops
 
 import (
 	"os/exec"

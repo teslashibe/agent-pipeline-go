@@ -37,7 +37,13 @@ lead with this primary path.
 Current design and observability surfaces that the operator path builds on:
 
 - [`cli-first-architecture.md`](./cli-first-architecture.md) — current
-  architecture contract (supersedes the historical specs below).
+  architecture contract: the **surface-classification** source of truth (what is
+  primary/optional/deferred).
+- [`specs/`](./specs/README.md) — the **living per-subsystem design specs**
+  (state machine, issue stack, review verdict, provider, gitops,
+  cleanup/validation). Each is code-verified and bidirectionally mapped to its
+  owning files. Read the relevant spec before touching a subsystem. Start at the
+  [specs index](./specs/README.md).
 - [`dashboard.md`](./dashboard.md) — the read-only localhost dashboard
   (optional, never a core dependency).
 - [`container.md`](./container.md) — production container contract, env vars,
@@ -47,13 +53,16 @@ Current design and observability surfaces that the operator path builds on:
 
 ## Historical specs — traceability, not source of truth
 
-These are the original GitHub-issue build specs that describe how the system
-reached its present shape. **Do not treat them as current direction.** Where
-they disagree with [`cli-first-architecture.md`](./cli-first-architecture.md),
-the architecture contract wins.
+These describe how the system reached its present shape. **Do not treat them as
+current direction.** Where they disagree with
+[`cli-first-architecture.md`](./cli-first-architecture.md), the architecture
+contract wins. (Note: the living per-subsystem design specs now live under
+[`specs/`](./specs/README.md) and are listed under **Architecture docs** above —
+only the numbered build specs and the product spec are historical.)
 
-- [`specs/`](./specs) — the original multi-surface build specs and their
-  [`specs/README.md`](./specs/README.md) / [`specs/EPIC.md`](./specs/EPIC.md).
+- The numbered `01–08` build specs and [`specs/EPIC.md`](./specs/EPIC.md) inside
+  [`specs/`](./specs/README.md) — the original multi-surface GitHub-issue build
+  specs, kept separate from the living per-subsystem specs in the same directory.
 - [`product-spec.md`](./product-spec.md) — the original product spec.
 
 ## Deferred Slack / optional MCP notes

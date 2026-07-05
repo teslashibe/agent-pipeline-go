@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 type fakeBranchChecker struct {
@@ -284,9 +286,9 @@ type gitCall struct {
 
 func stubGitRun(t *testing.T, calls []gitCall) func() {
 	t.Helper()
-	original := gitRun
+	original := gitops.GitRun
 	var got [][]string
-	gitRun = func(_ context.Context, _ string, args ...string) (string, error) {
+	gitops.GitRun = func(_ context.Context, _ string, args ...string) (string, error) {
 		got = append(got, append([]string(nil), args...))
 		if len(got) > len(calls) {
 			return "", nil
@@ -298,7 +300,7 @@ func stubGitRun(t *testing.T, calls []gitCall) func() {
 		return call.out, call.err
 	}
 	return func() {
-		gitRun = original
+		gitops.GitRun = original
 		if len(got) != len(calls) {
 			t.Fatalf("git calls = %#v, want %d calls", got, len(calls))
 		}
