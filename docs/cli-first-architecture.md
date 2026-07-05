@@ -5,17 +5,26 @@
 
 ## Status / supersession
 
-This document is the **single current architecture doc** for the hardening
-refactor. For the purposes of this refactor it supersedes the historical
-multi-surface specs in [`docs/specs/`](./specs) and the
-[`docs/product-spec.md`](./product-spec.md) as the source of truth for *what we
-are building toward*.
+This document remains the **surface-classification contract** for the hardening
+refactor: it decides which surfaces are Primary, Secondary/optional, Deferred, or
+Removed, and it is the source of truth for *what we are building toward* at the
+system level.
 
-Those documents are **not removed**. They remain as historical traceability to
-the original tracking epic and describe how the system reached its present
-shape. Where this doc and a historical spec disagree about current direction,
-**this doc wins**; where this doc is silent, the existing code and
-[`AGENTS.md`](../AGENTS.md) conventions govern.
+The per-subsystem specs in [`docs/specs/`](./specs) are **living again**. As of
+the sprint under epic
+[#137](https://github.com/teslashibe/agent-pipeline-go/issues/137) (root node
+[#138](https://github.com/teslashibe/agent-pipeline-go/issues/138)), each primary
+subsystem has a living, code-verified design spec with an owning-paths table —
+see the [specs index](./specs/README.md). Those specs describe *how each subsystem
+behaves and where it lives*; this doc classifies *which surfaces exist and their
+status*. The two agree where they touch the same subsystem; where they overlap on
+surface classification, **this doc wins**, and where this doc is silent the specs
+and the existing code plus [`AGENTS.md`](../AGENTS.md) conventions govern.
+
+Note: the **numbered `01–08` build specs and `EPIC.md`** inside `docs/specs/`, and
+[`docs/product-spec.md`](./product-spec.md), remain **historical traceability** to
+the original tracking epic — they are distinct from the new living per-subsystem
+specs and are not the source of truth for current behavior.
 
 The simplified direction this doc makes explicit:
 
@@ -35,7 +44,7 @@ verifiable against the tree.
 
 | Surface | Classification | Owning path(s) | Notes |
 |---|---|---|---|
-| Git / GitHub operations | **Primary** | `worktree.go`, `github.go`, `orchestration.go`, `handoff_start.go`, `worker_start*.go`, `proc.go` | Worktree/branch/PR is the load-bearing core; everything else is a driver around it. |
+| Git / GitHub operations | **Primary** | `internal/gitops/` (`worktree.go`, `github.go`, `worker_start*.go`, `proc.go`); orchestration/handoff stay in core (`orchestration.go`, `handoff_start.go`) | Worktree/branch/PR is the load-bearing core; everything else is a driver around it. The git/gh/worker-process exec boundary lives in `internal/gitops` behind overridable `GitRun`/`GHRun` seams (one-way: core → gitops). Orchestration and handoff own pipeline-state lifecycle, not git side effects, so they stay in core and consume gitops — see [`specs/gitops.md`](../specs/gitops.md). |
 | CLI command layer | **Primary** | `cmd/agent-stack`, `cmd/agent-mcp-worker` | `agent-stack` is the preferred operator entrypoint for issues, DAGs, stacks, validation, and release handoff. |
 | Cursor / Claude / Codex skills | **Primary** | `.cursor/skills/agent-pipeline-supervisor/SKILL.md` | The operator-facing skill layer that drives live pipeline operation. |
 | Claude provider | **First-class provider** | `provider.go` (`claude` preset via `codegen-go`) | Default provider; `AGENT_DEFAULT_PROVIDER` falls back to `claude`. |
@@ -58,13 +67,17 @@ function signatures, so the contract survives internal moves.
 
 ### 1. Git / worktree / branch / PR operations
 
-- **Paths:** `worktree.go`, `github.go`, `orchestration.go`,
-  `handoff_start.go`, `worker_start.go` (+ `worker_start_darwin.go`,
-  `worker_start_linux.go`, `worker_start_other.go`), `proc.go`.
+- **Paths:** `internal/gitops/` (`worktree.go`, `github.go`, `worker_start.go`
+  + `worker_start_darwin.go`, `worker_start_linux.go`, `worker_start_other.go`,
+  `proc.go`). `orchestration.go` and `handoff_start.go` stay in the core
+  `pipeline` package (they own pipeline-state lifecycle and consume gitops).
 - **Responsibility:** create/cleanup git worktrees, manage feature branches,
   open/refresh PRs, and probe worker process liveness. All `git`/`gh` side
   effects stay behind small overridable interfaces or function vars (per the
-  `AGENTS.md` guardrail) so tests run with no network.
+  `AGENTS.md` guardrail) so tests run with no network. The seam is now
+  compiler-enforced: `internal/gitops` imports nothing from the core package
+  (one-way dependency, core → gitops). See [`specs/gitops.md`](../specs/gitops.md)
+  for the package contract and the cycle-resolution decision.
 
 ### 2. Provider execution
 
