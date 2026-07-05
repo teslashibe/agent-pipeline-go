@@ -9,64 +9,65 @@ import (
 	"time"
 
 	pipeline "github.com/teslashibe/agent-pipeline-go"
+	"github.com/teslashibe/agent-pipeline-go/internal/stack"
 )
 
 type fakeStackService struct {
-	submitReq    pipeline.IssueStackSubmitRequest
+	submitReq    stack.IssueStackSubmitRequest
 	statusID     string
 	statusState  *pipeline.IssueStack
 	cancelID     string
 	cancelReason string
-	acceptReq    pipeline.IssueStackAcceptResidualRequest
+	acceptReq    stack.IssueStackAcceptResidualRequest
 	reconcileID  string
 	err          error
 }
 
-func (f *fakeStackService) Submit(_ context.Context, req pipeline.IssueStackSubmitRequest) (pipeline.IssueStackSubmitResult, error) {
+func (f *fakeStackService) Submit(_ context.Context, req stack.IssueStackSubmitRequest) (stack.IssueStackSubmitResult, error) {
 	f.submitReq = req
 	if f.err != nil {
-		return pipeline.IssueStackSubmitResult{}, f.err
+		return stack.IssueStackSubmitResult{}, f.err
 	}
 	state := &pipeline.IssueStack{StackID: "stack-1", Status: pipeline.IssueStackStatusPending, Provider: req.Provider}
-	return pipeline.IssueStackSubmitResult{OK: true, StackID: "stack-1", Status: state.Status, Provider: req.Provider, State: state}, nil
+	return stack.IssueStackSubmitResult{OK: true, StackID: "stack-1", Status: state.Status, Provider: req.Provider, State: state}, nil
 }
 
-func (f *fakeStackService) Status(_ context.Context, id string) (pipeline.IssueStackStatusResult, error) {
+func (f *fakeStackService) Status(_ context.Context, id string) (stack.IssueStackStatusResult, error) {
 	f.statusID = id
 	if f.err != nil {
-		return pipeline.IssueStackStatusResult{}, f.err
+		return stack.IssueStackStatusResult{}, f.err
 	}
 	if f.statusState != nil {
-		return pipeline.IssueStackStatusResult{OK: true, State: f.statusState}, nil
+		return stack.IssueStackStatusResult{OK: true, State: f.statusState}, nil
 	}
-	return pipeline.IssueStackStatusResult{OK: true, State: &pipeline.IssueStack{StackID: id, Status: pipeline.IssueStackStatusPending}}, nil
+	return stack.IssueStackStatusResult{OK: true, State: &pipeline.IssueStack{StackID: id, Status: pipeline.IssueStackStatusPending}}, nil
 }
 
-func (f *fakeStackService) Cancel(_ context.Context, id, reason string) (pipeline.IssueStackCancelResult, error) {
+func (f *fakeStackService) Cancel(_ context.Context, id, reason string) (stack.IssueStackCancelResult, error) {
 	f.cancelID = id
 	f.cancelReason = reason
 	if f.err != nil {
-		return pipeline.IssueStackCancelResult{}, f.err
+		return stack.IssueStackCancelResult{}, f.err
 	}
 	state := &pipeline.IssueStack{StackID: id, Status: pipeline.IssueStackStatusCancelled}
-	return pipeline.IssueStackCancelResult{OK: true, StackID: id, Status: state.Status, State: state}, nil
+	return stack.IssueStackCancelResult{OK: true, StackID: id, Status: state.Status, State: state}, nil
 }
 
-func (f *fakeStackService) AcceptResidualRisk(_ context.Context, req pipeline.IssueStackAcceptResidualRequest) (pipeline.IssueStackAcceptResidualResult, error) {
+func (f *fakeStackService) AcceptResidualRisk(_ context.Context, req stack.IssueStackAcceptResidualRequest) (stack.IssueStackAcceptResidualResult, error) {
 	f.acceptReq = req
 	if f.err != nil {
-		return pipeline.IssueStackAcceptResidualResult{}, f.err
+		return stack.IssueStackAcceptResidualResult{}, f.err
 	}
 	state := &pipeline.IssueStack{StackID: req.StackID, Status: pipeline.IssueStackStatusBlocked}
-	return pipeline.IssueStackAcceptResidualResult{OK: true, StackID: req.StackID, FindingID: req.FindingID, Status: state.Status, State: state}, nil
+	return stack.IssueStackAcceptResidualResult{OK: true, StackID: req.StackID, FindingID: req.FindingID, Status: state.Status, State: state}, nil
 }
 
-func (f *fakeStackService) Reconcile(_ context.Context, id string) (pipeline.IssueStackReconcileResult, error) {
+func (f *fakeStackService) Reconcile(_ context.Context, id string) (stack.IssueStackReconcileResult, error) {
 	f.reconcileID = id
 	if f.err != nil {
-		return pipeline.IssueStackReconcileResult{}, f.err
+		return stack.IssueStackReconcileResult{}, f.err
 	}
-	return pipeline.IssueStackReconcileResult{OK: true, StackID: id, Status: pipeline.IssueStackStatusPending, Implemented: false, Message: "active reconcile is not yet implemented"}, nil
+	return stack.IssueStackReconcileResult{OK: true, StackID: id, Status: pipeline.IssueStackStatusPending, Implemented: false, Message: "active reconcile is not yet implemented"}, nil
 }
 
 type fakeCleanupService struct {

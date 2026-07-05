@@ -1,4 +1,4 @@
-package pipeline
+package stack
 
 import (
 	"context"
@@ -9,8 +9,7 @@ import (
 )
 
 const (
-	DefaultIssueStackProvider = ProviderCodex
-	DefaultIssueStackTimeout  = 5 * time.Second
+	DefaultIssueStackTimeout = 5 * time.Second
 )
 
 type IssueStackStore interface {

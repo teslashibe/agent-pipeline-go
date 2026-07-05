@@ -1,9 +1,7 @@
-package pipeline
+package stack
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -11,283 +9,10 @@ import (
 	"time"
 )
 
-const (
-	defaultIssueStackStaleAfter = 30 * time.Minute
-)
-
-type IssueStackBranchManager interface {
-	EnsureFeatureBranch(ctx context.Context, repo, baseBranch, featureBranch string) error
-}
-
-type IssueStackFinalBranchPreparer interface {
-	PrepareFinalBranch(ctx context.Context, featureBranch string) error
-}
-
-type IssueStackGitHubClient interface {
-	CreateIssue(ctx context.Context, repo, title, body string, labels []string) (*Issue, error)
-	FindIssueByBodySignature(ctx context.Context, repo, signature string) (*Issue, error)
-	GetPullRequestEvidence(ctx context.Context, repo string, number int) (*IssueStackPREvidence, error)
-	MergePullRequest(ctx context.Context, repo string, number int, baseBranch string) (*IssueStackMergeEvidence, error)
-}
-
-type IssueStackWorkerStarter interface {
-	StartWorker(ctx context.Context, pipelineID string, resume bool) error
-}
-
-type IssueStackFinalValidator interface {
-	ReconcileFinalValidation(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error
-}
-
-type IssueStackPREvidence struct {
-	Number                  int
-	URL                     string
-	BaseBranch              string
-	HeadBranch              string
-	State                   string
-	Merged                  bool
-	MergeSHA                string
-	CIStatus                string
-	LocalVerificationStatus string
-	LinkedIssue             int
-	ReviewPresent           bool
-	ReviewAllMet            bool
-	BranchFresh             bool
-	Approved                bool
-	ChangedFiles            []string
-}
-
-type IssueStackMergeEvidence struct {
-	Merged   bool   `json:"merged"`
-	SHA      string `json:"sha,omitempty"`
-	Message  string `json:"message,omitempty"`
-	PRNumber int    `json:"pr_number,omitempty"`
-}
-
-type IssueStackSupervisor struct {
-	Store                     IssueStackStore
-	BranchManager             IssueStackBranchManager
-	FinalBranchPreparer       IssueStackFinalBranchPreparer
-	GitHub                    IssueStackGitHubClient
-	PipelineStore             PipelineStateReader
-	Starter                   PipelineStarter
-	WorkerStarter             IssueStackWorkerStarter
-	FinalValidator            IssueStackFinalValidator
-	WorkerAlive               func(int) bool
-	Now                       func() time.Time
-	Timeout                   time.Duration
-	StaleAfter                time.Duration
-	HardeningThreshold        int
-	RepoDir                   string
-	WorktreeParent            string
-	RulesDir                  string
-	InjectAll                 bool
-	RemoveWorktree            bool
-	AutoCommitProviderChanges bool
-	StageTimeout              time.Duration
-	PipelineTimeout           time.Duration
-}
-
-func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (IssueStackReconcileResult, error) {
-	ctx, cancel := s.boundedContext(ctx)
-	defer cancel()
-	if s.Store == nil {
-		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: store is required", nil)
-	}
-	stack, ok := s.Store.ReadState(strings.TrimSpace(stackID))
-	if !ok {
-		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorNotFound, fmt.Sprintf("issue stack %q not found", stackID), nil)
-	}
-	if stack.Status == IssueStackStatusCancelled {
-		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
-	}
-	validationCopy := *stack
-	validationCopy.Nodes = append([]IssueStackNode(nil), stack.Nodes...)
-	validationCopy.Edges = append([]IssueStackEdge(nil), stack.Edges...)
-	validationCopy.AuditEvents = append([]IssueStackAuditEvent(nil), stack.AuditEvents...)
-	if err := ValidateIssueStack(&validationCopy, s.now()); err != nil {
-		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
-	}
-	sortIssueStackState(stack)
-	now := s.now()
-	report := SupervisorReport{
-		GeneratedAt:  now,
-		Repo:         stack.Repo,
-		DryRun:       false,
-		CurrentOwner: "stack_supervisor",
-	}
-
-	if err := s.ensureFeatureBranch(ctx, stack, &report, now); err != nil {
-		s.persistBlocked(stack, "", err.Error(), now)
-		_ = s.Store.WriteState(stack)
-		return s.result(stack, report, "feature branch verification failed"), nil
-	}
-	if err := s.prepareFinalBranch(ctx, stack, now); err != nil {
-		s.persistBlocked(stack, "", err.Error(), now)
-		_ = s.Store.WriteState(stack)
-		return s.result(stack, report, "final branch preparation failed"), nil
-	}
-
-	s.recordDependencyBlockedAudit(stack, now)
-	s.refreshNodes(ctx, stack, &report, now)
-	if err := s.recoverManuallyMergedPRs(ctx, stack, &report, now); err != nil {
-		return IssueStackReconcileResult{}, err
-	}
-	s.unblockRecoveredDependents(stack, &report, now)
-	s.propagateBlockedDependents(stack, &report, now)
-	if err := s.recoverRuns(ctx, stack, &report, now); err != nil {
-		return IssueStackReconcileResult{}, err
-	}
-	if err := s.mergeReadyNodes(ctx, stack, &report, now); err != nil {
-		return IssueStackReconcileResult{}, err
-	}
-	report.HardeningTickets = append(
-		PlanHardeningTickets(report.Failures, SupervisorConfig{Repo: stack.Repo, HardeningThreshold: s.hardeningThreshold(), Now: now}),
-		s.finalValidationFollowUpPlans(stack, now)...,
-	)
-	if err := s.createFollowUpIssues(ctx, stack, report.HardeningTickets, &report, now); err != nil {
-		// Follow-up issue creation is a best-effort side effect. A GitHub
-		// failure here must not abort the tick or drop recovered node state
-		// (e.g. a node just marked complete after a manual-validation merge).
-		// Reserved signatures are already persisted and are idempotently
-		// retried on the next reconcile, so record the failure and continue.
-		s.recordFollowUpFailure(stack, err, &report, now)
-	}
-	s.propagateBlockedDependents(stack, &report, now)
-	updateIssueStackStatus(stack, now)
-	if stack.Status != IssueStackStatusCompleted && stack.Status != IssueStackStatusFailed && stack.Status != IssueStackStatusCancelled {
-		if err := s.startRunnable(ctx, stack, &report, now); err != nil {
-			return IssueStackReconcileResult{}, err
-		}
-	}
-	updateIssueStackStatus(stack, now)
-	if err := s.reconcileFinalValidation(ctx, stack, &report, now); err != nil {
-		s.persistBlocked(stack, "", err.Error(), now)
-	}
-	sortIssueStackState(stack)
-	if err := s.Store.WriteState(stack); err != nil {
-		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: write state failed", err)
-	}
-	return s.result(stack, report, "active reconcile completed"), nil
-}
-
-func (s IssueStackSupervisor) reconcileFinalValidation(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
-	ready, reason := IssueStackReadyForFinalValidation(stack)
-	if !ready {
-		if stack.FinalValidation != nil && stack.FinalValidation.Phase != IssueStackFinalPhaseProductionReady && stack.FinalValidation.Phase != IssueStackFinalPhaseBlocked {
-			if stack.FinalValidation.Phase != IssueStackFinalPhaseFollowUp {
-				stack.FinalValidation.Phase = IssueStackFinalPhaseChildNodes
-			}
-			stack.FinalValidation.UpdatedAt = now
-			stack.appendAudit(IssueStackAuditFinalValidation, "", "", stack.Status, "waiting for child nodes: "+reason, now)
-		}
-		return nil
-	}
-	validator := s.FinalValidator
-	if validator == nil {
-		return errors.New("issue stack supervisor: final validator is required")
-	}
-	return validator.ReconcileFinalValidation(ctx, stack, report, now)
-}
-
-func (s IssueStackSupervisor) ensureFeatureBranch(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
-	key := auditKey(IssueStackAuditBranchVerified, "", stack.FeatureBranch)
-	if s.BranchManager == nil {
-		return errors.New("issue stack supervisor: branch manager is required")
-	}
-	if err := s.BranchManager.EnsureFeatureBranch(ctx, stack.Repo, stack.BaseBranch, stack.FeatureBranch); err != nil {
-		return err
-	}
-	s.auditOnce(stack, IssueStackAuditBranchVerified, "", key, "feature branch verified from base branch", now)
-	return nil
-}
-
-func (s IssueStackSupervisor) prepareFinalBranch(ctx context.Context, stack *IssueStack, now time.Time) error {
-	if s.FinalBranchPreparer == nil {
-		return nil
-	}
-	if err := s.FinalBranchPreparer.PrepareFinalBranch(ctx, stack.FeatureBranch); err != nil {
-		return err
-	}
-	s.auditOnce(stack, IssueStackAuditBranchVerified, "", auditKey(IssueStackAuditBranchVerified, "", stack.FeatureBranch, "final"), "final validation branch prepared from origin/"+stack.FeatureBranch, now)
-	return s.persistSideEffect(stack)
-}
-
-func (s IssueStackSupervisor) recordDependencyBlockedAudit(stack *IssueStack, now time.Time) {
-	nodes := make(map[string]IssueStackNode, len(stack.Nodes))
-	for _, node := range stack.Nodes {
-		nodes[node.ID] = node
-	}
-	for _, node := range stack.Nodes {
-		if node.Status != IssueStackNodePending {
-			continue
-		}
-		for _, depID := range node.Dependencies {
-			dep, ok := nodes[depID]
-			reason := "dependency is missing"
-			if ok {
-				reason = issueStackDependencyBlockReason(dep, stack.FeatureBranch)
-			}
-			if reason == "" {
-				continue
-			}
-			key := auditKey(IssueStackAuditDependencyBlocked, node.ID, depID)
-			if s.hasAudit(stack, IssueStackAuditDependencyBlocked, node.ID, key) {
-				continue
-			}
-			stack.appendAudit(IssueStackAuditDependencyBlocked, node.ID, depID, node.Status, key+" "+reason, now)
-			stack.UpdatedAt = now
-		}
-	}
-}
-
-func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) {
-	if s.PipelineStore == nil {
-		return
-	}
-	for i := range stack.Nodes {
-		node := &stack.Nodes[i]
-		if strings.TrimSpace(node.PipelineID) == "" || node.Status == IssueStackNodeCompleted || node.Status == IssueStackNodeFailed {
-			continue
-		}
-		st, ok := s.PipelineStore.ReadState(node.PipelineID)
-		if !ok || st == nil {
-			continue
-		}
-		if st.PRNumber > 0 {
-			node.PRNumber = st.PRNumber
-		}
-		if strings.TrimSpace(st.PRURL) != "" {
-			node.PRURL = st.PRURL
-		}
-		node.UpdatedAt = now
-		report.Runs = append(report.Runs, RunObservation{
-			PipelineID: st.ID, Repo: firstNonEmptyIntake(st.Repo, node.Repo), Issue: firstPositiveIssueStackInt(st.Issue, node.IssueNumber),
-			Status: st.Status, Stage: st.Stage, PRNumber: st.PRNumber, UpdatedAt: st.UpdatedAt,
-		})
-		switch {
-		case pipelineIsTerminalSuccess(st):
-			if node.PRNumber <= 0 {
-				node.MergeState = "blocked"
-				node.BlockingReason = "completed pipeline has no PR number"
-				s.auditOnce(stack, IssueStackAuditMergeGate, node.ID, auditKey(IssueStackAuditMergeGate, node.ID, "missing-pr"), node.BlockingReason, now)
-			} else if node.Status != IssueStackNodeRunning {
-				node.Status = IssueStackNodeRunning
-				node.Error = ""
-				node.BlockingReason = ""
-			}
-		case st.Status == PipelineStatusRunning && node.Status == IssueStackNodeBlocked:
-			node.Status = IssueStackNodeRunning
-			node.Error = ""
-			node.BlockingReason = ""
-			node.CompletedAt = nil
-			stack.appendAudit(IssueStackAuditNodeStatusChange, node.ID, "", node.Status, "blocked node refreshed from running child pipeline", now)
-		case pipelineNeedsManualReview(st):
-			s.blockNode(stack, node.ID, "manual-review/provider-output failure requires human input", report, now)
-		case st.Status == PipelineStatusFailed || st.Status == PipelineStatusCancelled:
-			s.blockNode(stack, node.ID, firstNonEmptyIntake(st.Error, st.Status, "pipeline failed"), report, now)
-		}
-	}
-}
+// issue_stack_supervisor_lifecycle.go holds the node-lifecycle stage of the
+// issue-stack supervisor: run recovery, merge gating, dependency block/unblock,
+// and hardening follow-ups. Split from issue_stack_supervisor.go to keep each
+// file under the size budget (see docs/specs/issue-stack.md).
 
 func (s IssueStackSupervisor) recoverRuns(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	if s.PipelineStore == nil || s.WorkerStarter == nil {
@@ -332,7 +57,7 @@ func (s IssueStackSupervisor) recoverRuns(ctx context.Context, stack *IssueStack
 				s.blockNode(stack, node.ID, err.Error(), report, now)
 				continue
 			}
-			stack.appendAudit(IssueStackAuditResume, node.ID, "", node.Status, key+" resumed paused pipeline", now)
+			stack.AppendAudit(IssueStackAuditResume, node.ID, "", node.Status, key+" resumed paused pipeline", now)
 			report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, SupervisorRecoveryResumeWorker, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, fc.Reason, now))
 			if err := s.persistSideEffect(stack); err != nil {
 				return err
@@ -347,7 +72,7 @@ func (s IssueStackSupervisor) recoverRuns(ctx context.Context, stack *IssueStack
 				s.blockNode(stack, node.ID, err.Error(), report, now)
 				continue
 			}
-			stack.appendAudit(IssueStackAuditStaleRecovery, node.ID, "", node.Status, key+" recovered stale/dead worker", now)
+			stack.AppendAudit(IssueStackAuditStaleRecovery, node.ID, "", node.Status, key+" recovered stale/dead worker", now)
 			report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, SupervisorRecoveryRetryWorker, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, fc.Reason, now))
 			if err := s.persistSideEffect(stack); err != nil {
 				return err
@@ -554,7 +279,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 			Status: IssueStackNodeCompleted, PRNumber: node.PRNumber, PRURL: node.PRURL,
 			Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: state,
 		}, now)
-		stack.appendAudit(IssueStackAuditMerge, node.ID, "", IssueStackNodeCompleted, key+" merged child PR into feature branch", now)
+		stack.AppendAudit(IssueStackAuditMerge, node.ID, "", IssueStackNodeCompleted, key+" merged child PR into feature branch", now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionMergeGate, "merge_pr", node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "PR passed supervisor merge gates", now))
 		if err := s.persistSideEffect(stack); err != nil {
 			return err
@@ -629,7 +354,7 @@ func (s IssueStackSupervisor) startRunnable(ctx context.Context, stack *IssueSta
 		stack.Status = IssueStackStatusRunning
 		stack.UpdatedAt = now
 		stack.Version++
-		stack.appendAudit(IssueStackAuditStart, node.ID, "", node.Status, key+" started child pipeline targeting "+stack.FeatureBranch, now)
+		stack.AppendAudit(IssueStackAuditStart, node.ID, "", node.Status, key+" started child pipeline targeting "+stack.FeatureBranch, now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionQueueStart, "start_pipeline", node.Repo, node.IssueNumber, node.PipelineID, 0, "dependency-unblocked node started", now))
 		if err := s.persistSideEffect(stack); err != nil {
 			return err
@@ -763,7 +488,7 @@ func (s IssueStackSupervisor) propagateBlockedDependents(stack *IssueStack, repo
 				setNodeBlocked(node, message, now)
 				failed[node.ID] = message
 				changed = true
-				stack.appendAudit(IssueStackAuditBlock, node.ID, dep, node.Status, message, now)
+				stack.AppendAudit(IssueStackAuditBlock, node.ID, dep, node.Status, message, now)
 				report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHumanInput, SupervisorRecoveryRequestHumanInput, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, message, now))
 				break
 			}
@@ -800,7 +525,7 @@ func (s IssueStackSupervisor) unblockRecoveredDependents(stack *IssueStack, repo
 		node.CompletedAt = nil
 		stack.UpdatedAt = now
 		stack.Version++
-		stack.appendAudit(IssueStackAuditDependencySatisfied, node.ID, "", node.Status, "dependency block cleared after manual merge recovery", now)
+		stack.AppendAudit(IssueStackAuditDependencySatisfied, node.ID, "", node.Status, "dependency block cleared after manual merge recovery", now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, SupervisorRecoveryNoAction, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "dependency block cleared after manual merge recovery", now))
 		nodes[node.ID] = *node
 	}
@@ -833,7 +558,7 @@ func (s IssueStackSupervisor) blockNode(stack *IssueStack, nodeID, reason string
 	node.CompletedAt = &completed
 	stack.UpdatedAt = now
 	stack.Version++
-	stack.appendAudit(IssueStackAuditBlock, node.ID, "", node.Status, reason, now)
+	stack.AppendAudit(IssueStackAuditBlock, node.ID, "", node.Status, reason, now)
 	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHumanInput, SupervisorRecoveryRequestHumanInput, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, reason, now))
 	updateIssueStackStatus(stack, now)
 }
@@ -847,7 +572,7 @@ func (s IssueStackSupervisor) persistBlocked(stack *IssueStack, nodeID, reason s
 	stack.Status = IssueStackStatusBlocked
 	stack.BlockingReason = reason
 	stack.UpdatedAt = now
-	stack.appendAudit(IssueStackAuditBlock, nodeID, "", stack.Status, reason, now)
+	stack.AppendAudit(IssueStackAuditBlock, nodeID, "", stack.Status, reason, now)
 }
 
 func (s IssueStackSupervisor) recordMergeGate(stack *IssueStack, node *IssueStackNode, eligible bool, reason string, report *SupervisorReport, now time.Time) {
@@ -895,7 +620,7 @@ func (s IssueStackSupervisor) createFollowUpIssues(ctx context.Context, stack *I
 			if issue != nil && (issue.Number > 0 || strings.TrimSpace(firstNonEmptyIntake(issue.HTMLURL, issue.URL)) != "") {
 				record := followUpRecordFromIssue(signature, repo, plan.Title, issue, now)
 				upsertIssueStackFollowUp(stack, record, now)
-				stack.appendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "recovered follow-up issue for "+signature, now)
+				stack.AppendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "recovered follow-up issue for "+signature, now)
 				report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHardeningTicket, SupervisorRecoveryNoAction, repo, record.IssueNumber, "", 0, "recovered follow-up issue for "+signature, now))
 				if err := s.persistSideEffect(stack); err != nil {
 					return err
@@ -913,7 +638,7 @@ func (s IssueStackSupervisor) createFollowUpIssues(ctx context.Context, stack *I
 			CreatedAt: now,
 			UpdatedAt: now,
 		}, now)
-		stack.appendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "reserved follow-up issue signature for "+signature, now)
+		stack.AppendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "reserved follow-up issue signature for "+signature, now)
 		if err := s.persistSideEffect(stack); err != nil {
 			return err
 		}
@@ -961,7 +686,7 @@ func (s IssueStackSupervisor) reconcilePendingFollowUpIssue(ctx context.Context,
 				record.CreatedAt = existing.CreatedAt
 			}
 			upsertIssueStackFollowUp(stack, record, now)
-			stack.appendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "recovered follow-up issue for "+signature, now)
+			stack.AppendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "recovered follow-up issue for "+signature, now)
 			report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHardeningTicket, SupervisorRecoveryNoAction, repo, record.IssueNumber, "", 0, "recovered follow-up issue for "+signature, now))
 			if err := s.persistSideEffect(stack); err != nil {
 				return err
@@ -983,7 +708,7 @@ func (s IssueStackSupervisor) createAndPersistFollowUpIssue(ctx context.Context,
 	}
 	record := followUpRecordFromIssue(signature, repo, plan.Title, issue, now)
 	upsertIssueStackFollowUp(stack, record, now)
-	stack.appendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "created follow-up issue for "+signature, now)
+	stack.AppendAudit(IssueStackAuditFollowUpIssue, "", "", stack.Status, "created follow-up issue for "+signature, now)
 	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHardeningTicket, SupervisorRecoveryCreateHardening, repo, record.IssueNumber, "", 0, signature, now))
 	if err := s.persistSideEffect(stack); err != nil {
 		return err
@@ -1039,7 +764,7 @@ func (s IssueStackSupervisor) ensureFollowUpNode(stack *IssueStack, follow *Issu
 	stack.Edges = issueStackEdges(stack.Nodes)
 	stack.UpdatedAt = now
 	stack.Version++
-	stack.appendAudit(IssueStackAuditFollowUpIssue, nodeID, "", IssueStackNodePending, "added follow-up node for "+signature, now)
+	stack.AppendAudit(IssueStackAuditFollowUpIssue, nodeID, "", IssueStackNodePending, "added follow-up node for "+signature, now)
 	return s.persistSideEffect(stack)
 }
 
@@ -1160,7 +885,7 @@ func (s IssueStackSupervisor) auditOnce(stack *IssueStack, action, nodeID, key, 
 	if s.hasAudit(stack, action, nodeID, key) {
 		return
 	}
-	stack.appendAudit(action, nodeID, "", "", key+" "+body, now)
+	stack.AppendAudit(action, nodeID, "", "", key+" "+body, now)
 }
 
 func (s IssueStackSupervisor) hasAudit(stack *IssueStack, action, nodeID, key string) bool {
@@ -1170,180 +895,4 @@ func (s IssueStackSupervisor) hasAudit(stack *IssueStack, action, nodeID, key st
 		}
 	}
 	return false
-}
-
-func (s IssueStackSupervisor) boundedContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	timeout := s.Timeout
-	if timeout <= 0 {
-		timeout = DefaultIssueStackTimeout
-	}
-	return context.WithTimeout(ctx, timeout)
-}
-
-func (s IssueStackSupervisor) now() time.Time {
-	if s.Now != nil {
-		return s.Now()
-	}
-	return time.Now()
-}
-
-func (s IssueStackSupervisor) staleAfter() time.Duration {
-	if s.StaleAfter > 0 {
-		return s.StaleAfter
-	}
-	return defaultIssueStackStaleAfter
-}
-
-func (s IssueStackSupervisor) hardeningThreshold() int {
-	if s.HardeningThreshold > 0 {
-		return s.HardeningThreshold
-	}
-	return defaultSupervisorHardeningThreshold
-}
-
-func (s IssueStackSupervisor) workerAlive(pid int) bool {
-	if s.WorkerAlive != nil {
-		return s.WorkerAlive(pid)
-	}
-	return WorkerAlive(pid)
-}
-
-func safeIssueStackPausedResume(st *PipelineState) bool {
-	if st == nil || st.Status != PipelineStatusPaused {
-		return false
-	}
-	text := strings.ToLower(strings.Join([]string{st.Error, st.Stage}, " "))
-	if strings.Contains(text, "manual") || strings.Contains(text, "human") ||
-		strings.Contains(text, "approval") || strings.Contains(text, "changes requested") ||
-		strings.Contains(text, "provider output") {
-		return false
-	}
-	return strings.Contains(text, "rate limit") || strings.Contains(text, "rate-limit") ||
-		strings.Contains(text, "rate_limited") || strings.Contains(text, "too many requests") ||
-		strings.Contains(text, "quota")
-}
-
-func auditKey(parts ...string) string {
-	clean := make([]string, 0, len(parts)+1)
-	clean = append(clean, "key")
-	for _, part := range parts {
-		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			clean = append(clean, strings.NewReplacer(" ", "_", "\n", "_").Replace(trimmed))
-		}
-	}
-	return strings.Join(clean, ":")
-}
-
-func issueStackNodeByIDMutable(stack *IssueStack, id string) *IssueStackNode {
-	if stack == nil {
-		return nil
-	}
-	for i := range stack.Nodes {
-		if stack.Nodes[i].ID == id {
-			return &stack.Nodes[i]
-		}
-	}
-	return nil
-}
-
-func firstPositiveIssueStackInt(values ...int) int {
-	for _, value := range values {
-		if value > 0 {
-			return value
-		}
-	}
-	return 0
-}
-
-type IssueStackDiskPipelineStarter struct {
-	Store  *DiskStore
-	Worker IssueStackWorkerStarter
-}
-
-func (s IssueStackDiskPipelineStarter) StartPipeline(ctx context.Context, cfg PipelineConfig) (string, error) {
-	if strings.TrimSpace(cfg.PipelineID) == "" {
-		cfg.PipelineID = fmt.Sprintf("agent-pipe-%s-%d-%d", cfg.Provider, cfg.IssueNumber, time.Now().UnixNano())
-	}
-	store := s.Store
-	if store == nil {
-		store = NewDiskStore()
-	}
-	if err := store.EnsureDir(); err != nil {
-		return "", err
-	}
-	if err := store.WriteConfig(cfg.PipelineID, cfg); err != nil {
-		return "", err
-	}
-	worker := s.Worker
-	if worker == nil {
-		worker = IssueStackDefaultWorkerStarter{}
-	}
-	if err := worker.StartWorker(ctx, cfg.PipelineID, false); err != nil {
-		return "", err
-	}
-	return cfg.PipelineID, nil
-}
-
-type IssueStackDefaultWorkerStarter struct {
-	Config WorkerStarterConfig
-}
-
-func (s IssueStackDefaultWorkerStarter) StartWorker(ctx context.Context, pipelineID string, resume bool) error {
-	return StartWorker(ctx, pipelineID, resume, s.Config)
-}
-
-type IssueStackGitBranchManager struct {
-	GitHub *GHClient
-}
-
-func (m IssueStackGitBranchManager) EnsureFeatureBranch(ctx context.Context, repo, baseBranch, featureBranch string) error {
-	gh := m.GitHub
-	if gh == nil {
-		gh = NewGH("")
-	}
-	return gh.EnsureBranchFromBase(ctx, repo, baseBranch, featureBranch)
-}
-
-func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, timeout time.Duration) IssueStackSupervisor {
-	pipelineStore := NewDiskStore()
-	gh := NewGH("")
-	worker := IssueStackDefaultWorkerStarter{}
-	repoDir := strings.TrimSpace(os.Getenv("AGENT_REPO_DIR"))
-	var finalBranchPreparer IssueStackFinalBranchPreparer
-	if repoDir != "" {
-		finalBranchPreparer = GitIssueStackFinalBranchPreparer{RepoDir: repoDir}
-	}
-	return IssueStackSupervisor{
-		Store: store, BranchManager: IssueStackGitBranchManager{GitHub: gh}, FinalBranchPreparer: finalBranchPreparer, GitHub: gh,
-		PipelineStore: pipelineStore, Starter: IssueStackDiskPipelineStarter{Store: pipelineStore, Worker: worker},
-		WorkerStarter: worker, FinalValidator: IssueStackFinalValidationService{
-			QARunner:       DefaultIssueStackFinalQARunner{RepoDir: repoDir, Timeout: timeout},
-			Reviewer:       ProviderIssueStackFinalReviewer{RepoDir: repoDir, StageTimeout: timeout},
-			GitHub:         issueStackFinalGHClient{GH: gh},
-			BranchPreparer: finalValidationBranchPreparer{RepoDir: repoDir},
-			Store:          store,
-			RepoDir:        repoDir,
-			StageTimeout:   timeout,
-		}, Now: now, Timeout: timeout,
-		RepoDir:                   repoDir,
-		WorktreeParent:            strings.TrimSpace(os.Getenv("AGENT_WORKTREE_PARENT")),
-		RulesDir:                  strings.TrimSpace(os.Getenv("AGENT_RULES_DIR")),
-		InjectAll:                 strings.EqualFold(os.Getenv("AGENT_INJECT_ALL"), "true"),
-		RemoveWorktree:            strings.EqualFold(os.Getenv("AGENT_REMOVE_WORKTREE"), "true"),
-		AutoCommitProviderChanges: strings.EqualFold(os.Getenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES"), "true"),
-	}
-}
-
-func issueStackMergeEvidenceMessage(e *IssueStackMergeEvidence) string {
-	if e == nil {
-		return ""
-	}
-	data, err := json.Marshal(e)
-	if err != nil {
-		return e.Message
-	}
-	return string(data)
 }

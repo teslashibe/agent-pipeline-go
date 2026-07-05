@@ -27,6 +27,11 @@ const (
 	IssueStackNodeFailed    = "failed"
 )
 
+// DefaultIssueStackProvider is the provider used for issue-stack nodes when a
+// node does not specify one. It lives in core because both the core issue-stack
+// model and the extracted internal/stack orchestration select it.
+const DefaultIssueStackProvider = ProviderCodex
+
 const (
 	IssueStackAuditCreate              = "create"
 	IssueStackAuditValidate            = "validate"
