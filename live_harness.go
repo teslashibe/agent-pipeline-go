@@ -498,9 +498,9 @@ func (p *liveHarnessProvider) run(_ context.Context, _ PipelineConfig, stage, wo
 }
 
 func stubLiveHarnessProvider(provider *liveHarnessProvider) func() {
-	orig := runProviderStageFunc
-	runProviderStageFunc = provider.run
-	return func() { runProviderStageFunc = orig }
+	orig := RunProviderStageFunc
+	RunProviderStageFunc = provider.run
+	return func() { RunProviderStageFunc = orig }
 }
 
 type liveHarnessGHCLI struct {

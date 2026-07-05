@@ -1,4 +1,6 @@
-package pipeline
+package slack
+
+import pipeline "github.com/teslashibe/agent-pipeline-go"
 
 import (
 	"encoding/json"
@@ -9,7 +11,7 @@ import (
 	"time"
 )
 
-type SlackDiscoveryThreadRegistry struct {
+type slackDiscoveryThreadRegistry struct {
 	mu      sync.Mutex
 	ttl     time.Duration
 	threads map[string]time.Time
@@ -17,15 +19,15 @@ type SlackDiscoveryThreadRegistry struct {
 	now     func() time.Time
 }
 
-func NewSlackDiscoveryThreadRegistry(ttl time.Duration) *SlackDiscoveryThreadRegistry {
-	return NewSlackDiscoveryThreadRegistryAt("", ttl)
+func newSlackDiscoveryThreadRegistry(ttl time.Duration) *slackDiscoveryThreadRegistry {
+	return newSlackDiscoveryThreadRegistryAt("", ttl)
 }
 
-func NewSlackDiscoveryThreadRegistryAt(dir string, ttl time.Duration) *SlackDiscoveryThreadRegistry {
+func newSlackDiscoveryThreadRegistryAt(dir string, ttl time.Duration) *slackDiscoveryThreadRegistry {
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
-	r := &SlackDiscoveryThreadRegistry{ttl: ttl, threads: map[string]time.Time{}}
+	r := &slackDiscoveryThreadRegistry{ttl: ttl, threads: map[string]time.Time{}}
 	if strings.TrimSpace(dir) != "" {
 		r.path = filepath.Join(dir, "slack_discovery_threads.db")
 		r.load()
@@ -33,11 +35,11 @@ func NewSlackDiscoveryThreadRegistryAt(dir string, ttl time.Duration) *SlackDisc
 	return r
 }
 
-func (r *SlackDiscoveryThreadRegistry) Remember(thread SlackThreadRef) {
+func (r *slackDiscoveryThreadRegistry) Remember(thread pipeline.SlackThreadRef) {
 	if r == nil {
 		return
 	}
-	key := slackThreadRegistryKey(thread.TeamID, thread.ChannelID, firstNonEmptyIntake(thread.ThreadTS, thread.ParentTS))
+	key := slackThreadRegistryKey(thread.TeamID, thread.ChannelID, firstNonEmpty(thread.ThreadTS, thread.ParentTS))
 	if key == "" {
 		return
 	}
@@ -52,7 +54,7 @@ func (r *SlackDiscoveryThreadRegistry) Remember(thread SlackThreadRef) {
 	_ = r.persistLocked()
 }
 
-func (r *SlackDiscoveryThreadRegistry) Contains(teamID, channelID, threadTS string) bool {
+func (r *slackDiscoveryThreadRegistry) Contains(teamID, channelID, threadTS string) bool {
 	if r == nil {
 		return false
 	}
@@ -75,7 +77,7 @@ func (r *SlackDiscoveryThreadRegistry) Contains(teamID, channelID, threadTS stri
 	return ok
 }
 
-func (r *SlackDiscoveryThreadRegistry) prune(now time.Time) {
+func (r *slackDiscoveryThreadRegistry) prune(now time.Time) {
 	if r.ttl <= 0 {
 		return
 	}
@@ -87,7 +89,7 @@ func (r *SlackDiscoveryThreadRegistry) prune(now time.Time) {
 	}
 }
 
-func (r *SlackDiscoveryThreadRegistry) load() {
+func (r *slackDiscoveryThreadRegistry) load() {
 	if strings.TrimSpace(r.path) == "" {
 		return
 	}
@@ -107,7 +109,7 @@ func (r *SlackDiscoveryThreadRegistry) load() {
 	}
 }
 
-func (r *SlackDiscoveryThreadRegistry) persistLocked() error {
+func (r *slackDiscoveryThreadRegistry) persistLocked() error {
 	if strings.TrimSpace(r.path) == "" {
 		return nil
 	}

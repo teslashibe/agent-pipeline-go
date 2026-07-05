@@ -1,4 +1,4 @@
-package pipeline
+package slack
 
 import (
 	"bytes"
@@ -171,7 +171,7 @@ func TestSlackHTTPServerPipelineRecoverManualReview(t *testing.T) {
 		}},
 	}
 	body := slackPayloadBody(t, payload)
-	store := &DiskStore{dir: t.TempDir()}
+	store := NewDiskStoreAt(t.TempDir())
 	if err := store.EnsureDir(); err != nil {
 		t.Fatal(err)
 	}

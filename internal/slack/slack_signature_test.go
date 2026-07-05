@@ -1,4 +1,4 @@
-package pipeline
+package slack
 
 import (
 	"net/http"
@@ -16,17 +16,17 @@ func TestVerifySlackSignature(t *testing.T) {
 	headers := http.Header{}
 	headers.Set("X-Slack-Request-Timestamp", "1710000000")
 	headers.Set("X-Slack-Signature", signSlackBody(secret, "1710000000", body))
-	if err := VerifySlackSignature(headers, body, secret, now, DefaultSlackReplayWindow); err != nil {
-		t.Fatalf("VerifySlackSignature: %v", err)
+	if err := verifySlackSignature(headers, body, secret, now, defaultSlackReplayWindow); err != nil {
+		t.Fatalf("verifySlackSignature: %v", err)
 	}
 
 	headers.Set("X-Slack-Signature", "v0=bad")
-	if err := VerifySlackSignature(headers, body, secret, now, DefaultSlackReplayWindow); err == nil || !strings.Contains(err.Error(), "invalid signature") {
+	if err := verifySlackSignature(headers, body, secret, now, defaultSlackReplayWindow); err == nil || !strings.Contains(err.Error(), "invalid signature") {
 		t.Fatalf("bad signature error = %v", err)
 	}
 
 	headers.Set("X-Slack-Signature", signSlackBody(secret, "1710000000", body))
-	if err := VerifySlackSignature(headers, body, secret, now.Add(10*time.Minute), DefaultSlackReplayWindow); err == nil || !strings.Contains(err.Error(), "replay window") {
+	if err := verifySlackSignature(headers, body, secret, now.Add(10*time.Minute), defaultSlackReplayWindow); err == nil || !strings.Contains(err.Error(), "replay window") {
 		t.Fatalf("stale timestamp error = %v", err)
 	}
 }

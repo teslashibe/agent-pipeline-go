@@ -277,7 +277,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 				pause("plan", fmt.Sprintf("plan run rate-limited: %v", err))
 				return
 			}
-			fail("plan", fmt.Sprintf("plan run: %v", err))
+			fail("plan", classifiedReason("plan run", err))
 			return
 		}
 		plan = strings.TrimSpace(planResult.Result)
@@ -311,7 +311,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 				pause("code", fmt.Sprintf("code run rate-limited: %v", err))
 				return
 			}
-			fail("code", fmt.Sprintf("code run: %v", err))
+			fail("code", classifiedReason("code run", err))
 			return
 		}
 	}
@@ -407,7 +407,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 				manualReviewGate(fmt.Sprintf("review provider output (iter %d): %v", iter, err), reviewResult)
 				return
 			}
-			fail("review", fmt.Sprintf("review run (iter %d): %v", iter, err))
+			fail("review", classifiedReason(fmt.Sprintf("review run (iter %d)", iter), err))
 			return
 		}
 
@@ -480,7 +480,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 				pause("fix", fmt.Sprintf("fix run (iter %d) rate-limited: %v", iter, err))
 				return
 			}
-			fail("fix", fmt.Sprintf("fix run (iter %d): %v", iter, err))
+			fail("fix", classifiedReason(fmt.Sprintf("fix run (iter %d)", iter), err))
 			return
 		}
 		if err := ensureRemoteBranchReady(ctx, gh, cfg, state, wt, "fix", issue); err != nil {
@@ -517,29 +517,30 @@ func runStage(ctx context.Context, cfg PipelineConfig, store *pipelineStore, pid
 		}()
 	}
 
-	// Retry loop: on rate-limit errors sleep with exponential backoff and
-	// retry up to cfg.RateLimitRetries times before propagating the error.
-	backoff := cfg.RateLimitBackoff
-	for attempt := 0; ; attempt++ {
-		res, err := runProviderStageFunc(stageCtx, cfg, stage, workDir, prompt)
-		if err == nil {
-			return res, nil
-		}
-		// Non-rate-limit errors or context cancelled: return immediately.
-		if !errors.Is(err, ErrRateLimited) || ctx.Err() != nil {
-			return res, err
-		}
-		if attempt >= cfg.RateLimitRetries {
-			log.Printf("pipeline %s: stage %s hit rate limit %d times, giving up", pid, stage, attempt+1)
-			return res, err
-		}
-		log.Printf("pipeline %s: stage %s rate-limited (attempt %d/%d), retrying in %s",
-			pid, stage, attempt+1, cfg.RateLimitRetries, backoff)
-		select {
-		case <-ctx.Done():
-			return res, ctx.Err()
-		case <-time.After(backoff):
-		}
-		backoff *= 2 // double each retry: 3m, 6m, 12m, 24m, 48m
+	// Retry loop: classify provider failures and retry only retryable classes
+	// (rate-limit / transient) with capped exponential backoff plus full jitter
+	// so parallel stack nodes do not retry in lockstep. Deterministic and auth
+	// failures surface immediately. See retry.go for the taxonomy.
+	policy := retryPolicyFromConfig(cfg)
+	var res *StageResult
+	err := policy.RunWithRetry(ctx, fmt.Sprintf("pipeline %s: stage %s", pid, stage), func() error {
+		var e error
+		res, e = RunProviderStageFunc(stageCtx, cfg, stage, workDir, prompt)
+		return e
+	}, log.Printf)
+	return res, err
+}
+
+// retryPolicyFromConfig maps the existing RateLimit* config knobs onto the
+// shared RetryPolicy: BaseDelay from RateLimitBackoff, MaxRetries from
+// RateLimitRetries, and a MaxDelay cap matching the historical 48m endpoint
+// (BaseDelay << MaxRetries) so behaviour is unchanged when the provider stays
+// rate-limited.
+func retryPolicyFromConfig(cfg PipelineConfig) RetryPolicy {
+	maxDelay := cfg.RateLimitBackoff << cfg.RateLimitRetries
+	return RetryPolicy{
+		MaxRetries: cfg.RateLimitRetries,
+		BaseDelay:  cfg.RateLimitBackoff,
+		MaxDelay:   maxDelay,
 	}
 }

@@ -1,4 +1,4 @@
-package pipeline
+package slack
 
 import (
 	"context"
@@ -13,14 +13,21 @@ import (
 	"testing"
 	"time"
 
+	pipeline "github.com/teslashibe/agent-pipeline-go"
 	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
+
+// harnessPipelineStore is the read surface of the core pipeline store used by
+// waitHarnessPipeline, letting the harness avoid naming the unexported core type.
+type harnessPipelineStore interface {
+	Get(id string) (*PipelineState, bool)
+}
 
 func TestSlackToDoneHarnessSingleRepoVerumFlow(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 6, 22, 14, 0, 0, 0, time.UTC)
 	repoDir := newHarnessGitRepo(t)
-	pipelineDisk := &DiskStore{dir: t.TempDir()}
+	pipelineDisk := NewDiskStoreAt(t.TempDir())
 	if err := pipelineDisk.EnsureDir(); err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +288,7 @@ func TestSlackToDoneHarnessFailureAndRetryPaths(t *testing.T) {
 	})
 
 	t.Run("duplicate Slack action is idempotent", func(t *testing.T) {
-		store := &DiskStore{dir: t.TempDir()}
+		store := NewDiskStoreAt(t.TempDir())
 		if err := store.EnsureDir(); err != nil {
 			t.Fatal(err)
 		}
@@ -380,7 +387,7 @@ func TestSlackToDoneHarnessFailureAndRetryPaths(t *testing.T) {
 	})
 
 	t.Run("failed checks still block after approval", func(t *testing.T) {
-		store := &DiskStore{dir: t.TempDir()}
+		store := NewDiskStoreAt(t.TempDir())
 		if err := store.EnsureDir(); err != nil {
 			t.Fatal(err)
 		}
@@ -564,9 +571,9 @@ func (p *harnessProvider) run(ctx context.Context, _ PipelineConfig, stage, work
 
 func stubHarnessProvider(t *testing.T, provider *harnessProvider) func() {
 	t.Helper()
-	orig := runProviderStageFunc
-	runProviderStageFunc = provider.run
-	return func() { runProviderStageFunc = orig }
+	orig := pipeline.RunProviderStageFunc
+	pipeline.RunProviderStageFunc = provider.run
+	return func() { pipeline.RunProviderStageFunc = orig }
 }
 
 type harnessGHCLI struct {
@@ -791,7 +798,7 @@ func runHarnessCmd(t *testing.T, dir, name string, args ...string) {
 	}
 }
 
-func waitHarnessPipeline(t *testing.T, store *pipelineStore, id string) *PipelineState {
+func waitHarnessPipeline(t *testing.T, store harnessPipelineStore, id string) *PipelineState {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
@@ -877,7 +884,7 @@ func issueViewJSON(issue *Issue) string {
 		"state":  issue.State,
 		"url":    issue.URL,
 		"labels": labels,
-		"author": map[string]string{"login": firstNonEmptyIntake(issue.Author, "octo")},
+		"author": map[string]string{"login": firstNonEmpty(issue.Author, "octo")},
 	})
 	return string(body)
 }

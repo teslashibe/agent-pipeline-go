@@ -168,7 +168,11 @@ func (c SlackWebClient) logSlackAPIFailure(method string, payload map[string]any
 	channel, _ := payload["channel"].(string)
 	threadTS, _ := payload["thread_ts"].(string)
 	ts, _ := payload["ts"].(string)
-	slackLogError(context.Background(), c.Logger, "slack api call failed",
+	logger := c.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.ErrorContext(context.Background(), "slack api call failed",
 		slog.String("method", method),
 		slog.String("channel", channel),
 		slog.String("thread_ts", firstNonEmptyIntake(threadTS, ts)),

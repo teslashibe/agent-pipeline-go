@@ -24,6 +24,7 @@
 | [`provider.md`](./provider.md) | `provider.go`, `pipeline.go`, `issue_stack_supervisor.go`, `cmd/agent-mcp/main.go` | Provider seam, per-stage model/effort resolution, and `AGENT_STACK_*` env overrides. |
 | [`gitops.md`](./gitops.md) | `worktree.go`, `github.go`, `orchestration.go`, `handoff_start.go`, `worker_start*.go`, `proc.go` | Worktree/branch/PR operations, worker liveness, and the git/gh side-effect seams. |
 | [`cleanup-validation.md`](./cleanup-validation.md) | `cleanup.go`, `preflight.go`, `branch_validation.go`, `branch_validation_store.go`, `final_validation.go`, `cmd/agent-stack` | Cleanup, preflight, and final branch validation. |
+| [`retry-strategy.md`](./retry-strategy.md) | `retry.go`, `pipeline.go` | Provider-failure taxonomy (rate-limit / transient / deterministic / auth) and capped exponential backoff with full jitter (#141). |
 
 ## Hook contract (shared invariant)
 
