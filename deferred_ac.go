@@ -143,6 +143,20 @@ func ProcessDeferredACs(ctx context.Context, state *PipelineState, policy, actor
 // ProcessDeferredACs writes exclusively under review.deferred_acs=allow — so
 // under block the deferred criterion keeps the gate closed (never silent
 // success).
+// ReviewMergeGatePasses reports whether state's review verdict clears the merge
+// gate under the review.deferred_acs policy. It is the single predicate both the
+// flat pipeline and the internal/stack supervisor consult so a deferred verdict
+// (AllMet==true, since deferred is not unmet) does not slip through a raw
+// `AllMet` check on either surface: a deferred criterion only clears the gate
+// once its accepted-residual record exists on state (written exclusively under
+// review.deferred_acs=allow), keeping both surfaces consistent and fail-closed.
+func ReviewMergeGatePasses(state *PipelineState) bool {
+	if state == nil {
+		return false
+	}
+	return pipelineReviewMergeBlockReason(state) == ""
+}
+
 func pipelineReviewMergeBlockReason(state *PipelineState) string {
 	v := state.Review
 	if v == nil {

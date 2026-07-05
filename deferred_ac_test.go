@@ -186,6 +186,36 @@ func TestProcessDeferredACsUnmetNeverPasses(t *testing.T) {
 	}
 }
 
+// TestReviewMergeGatePassesDeferredConsistency guards the two-supervisor-surfaces
+// invariant: a deferred verdict (AllMet==true, since deferred is not unmet) does
+// NOT clear the shared merge gate until its residual is recorded, so the raw
+// AllMet flag can never let a deferred criterion merge under block.
+func TestReviewMergeGatePassesDeferredConsistency(t *testing.T) {
+	state := deferredVerdictState()
+	if !state.Review.AllMet {
+		t.Fatal("fixture precondition: deferred verdict should carry AllMet=true")
+	}
+	if ReviewMergeGatePasses(state) {
+		t.Fatal("deferred verdict must not clear the gate before its residual is recorded")
+	}
+
+	// Blocked under block policy: still no residual, gate stays closed.
+	if passed, _ := ProcessDeferredACs(context.Background(), state, DeferredACsBlock, "supervisor", newFakeDeferredGitHub(), time.Now()); passed {
+		t.Fatal("block policy must not accept the deferred criterion")
+	}
+	if ReviewMergeGatePasses(state) {
+		t.Fatal("gate must stay closed under block")
+	}
+
+	// Accepted under allow: residual recorded, gate clears.
+	if passed, err := ProcessDeferredACs(context.Background(), state, DeferredACsAllow, "supervisor", newFakeDeferredGitHub(), time.Now()); err != nil || !passed {
+		t.Fatalf("allow policy should accept: passed=%v err=%v", passed, err)
+	}
+	if !ReviewMergeGatePasses(state) {
+		t.Fatal("gate must clear once the deferred residual is recorded under allow")
+	}
+}
+
 func auditsWithAction(state *PipelineState, action string) []AuditEvent {
 	var out []AuditEvent
 	for _, e := range state.AuditEvents {

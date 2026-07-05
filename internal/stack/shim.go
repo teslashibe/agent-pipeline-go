@@ -150,6 +150,7 @@ var (
 	ClassifySupervisorFailure         = pipeline.ClassifySupervisorFailure
 	EvaluatePRMergeGate               = pipeline.EvaluatePRMergeGate
 	EvaluateQARuntimeGate             = pipeline.EvaluateQARuntimeGate
+	ReviewMergeGatePasses             = pipeline.ReviewMergeGatePasses
 	GitRevParse                       = pipeline.GitRevParse
 	GitStatusShort                    = pipeline.GitStatusShort
 	InsertIssueStackFinalFollowUp     = pipeline.InsertIssueStackFinalFollowUp
