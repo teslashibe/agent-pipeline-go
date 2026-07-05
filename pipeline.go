@@ -610,7 +610,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		wt, err := CreateWorktree(ctx, WorktreeConfig{
 			RepoDir:     cfg.RepoDir,
 			Repo:        cfg.Repo,
-			Provider:    cfg.Provider,
+			Provider:    string(normalizeProvider(cfg.Provider)),
 			BaseBranch:  cfg.BaseBranch,
 			ParentDir:   cfg.WorktreeParent,
 			IssueNumber: cfg.IssueNumber,

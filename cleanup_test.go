@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 // fakeGit routes faked git invocations for cleanup tests. It is keyed by the
@@ -75,9 +77,9 @@ func (f *fakeGit) called(sub ...string) bool {
 
 func installFakeGit(t *testing.T, f *fakeGit) {
 	t.Helper()
-	orig := gitRun
-	gitRun = f.run
-	t.Cleanup(func() { gitRun = orig })
+	orig := gitops.GitRun
+	gitops.GitRun = f.run
+	t.Cleanup(func() { gitops.GitRun = orig })
 }
 
 // newRepoDir makes a temp dir that looks like a git checkout to os.Stat.
