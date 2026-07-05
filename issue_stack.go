@@ -27,6 +27,15 @@ const (
 	IssueStackNodeFailed    = "failed"
 )
 
+const (
+	// IssueStackCleanupDeleteRemoteBranch is the cleanup.on_node_merge policy
+	// that deletes a merged child PR's remote branch.
+	IssueStackCleanupDeleteRemoteBranch = "delete_remote_branch"
+	// IssueStackCleanupPrune is the cleanup.on_stack_complete policy that runs
+	// the cleanup engine with -execute -prune-state scoped to the stack.
+	IssueStackCleanupPrune = "prune"
+)
+
 // DefaultIssueStackProvider is the provider used for issue-stack nodes when a
 // node does not specify one. It lives in core because both the core issue-stack
 // model and the extracted internal/stack orchestration select it.
@@ -53,6 +62,9 @@ const (
 	IssueStackAuditFinalFinding        = "final_finding"
 	IssueStackAuditFinalFollowUp       = "final_follow_up"
 	IssueStackAuditFinalPR             = "final_pr"
+	IssueStackAuditEscalation          = "escalation"
+	IssueStackAuditEscalationCleared   = "escalation_cleared"
+	IssueStackAuditCleanup             = "cleanup"
 )
 
 const (
@@ -101,11 +113,56 @@ type IssueStack struct {
 	UpdatedAt       time.Time                  `json:"updated_at"`
 	CompletedAt     *time.Time                 `json:"completed_at,omitempty"`
 	BlockingReason  string                     `json:"blocking_reason,omitempty"`
+	// LastReconcileAt is the heartbeat timestamp stamped by the supervisor at
+	// the end of every reconcile tick. It lets an operator (and the daemon)
+	// observe liveness without parsing logs.
+	LastReconcileAt *time.Time `json:"last_reconcile_at,omitempty"`
+	// Escalation tracks blocked-tick counting and outward GitHub escalation
+	// state. It is persisted so deduplication survives process restarts.
+	Escalation *IssueStackEscalationState `json:"escalation,omitempty"`
 }
 
 type IssueStackSupervisorPolicy struct {
-	AllowSupervisorAutoApproval bool                `json:"allow_supervisor_auto_approval,omitempty"`
-	QARuntimePolicy             QARuntimeGatePolicy `json:"qa_runtime_policy,omitempty"`
+	AllowSupervisorAutoApproval bool                       `json:"allow_supervisor_auto_approval,omitempty"`
+	QARuntimePolicy             QARuntimeGatePolicy        `json:"qa_runtime_policy,omitempty"`
+	Escalation                  IssueStackEscalationPolicy `json:"escalation,omitempty"`
+	Cleanup                     IssueStackCleanupPolicy    `json:"cleanup,omitempty"`
+}
+
+// IssueStackEscalationPolicy controls when and how the supervisor escalates a
+// persistently blocked stack outward to GitHub. Zero values disable escalation
+// so existing stacks deserialize and behave unchanged.
+type IssueStackEscalationPolicy struct {
+	// AfterBlockedTicks is the number of consecutive blocked reconcile ticks
+	// after which one escalation comment is posted. Zero disables escalation.
+	AfterBlockedTicks int `json:"after_blocked_ticks,omitempty"`
+	// Mention is the @handle (with or without a leading @) mentioned in the
+	// escalation comment.
+	Mention string `json:"mention,omitempty"`
+}
+
+// IssueStackCleanupPolicy controls fail-open cleanup side effects driven by the
+// supervisor. Zero values disable each hook.
+type IssueStackCleanupPolicy struct {
+	// OnNodeMerge, when set to delete_remote_branch, deletes a merged child
+	// PR's remote branch.
+	OnNodeMerge string `json:"on_node_merge,omitempty"`
+	// OnStackComplete, when set to prune, runs the cleanup engine with
+	// -execute -prune-state scoped to this stack on completion.
+	OnStackComplete string `json:"on_stack_complete,omitempty"`
+	// FinalPRClosesIssues, when true, generates a Closes #N line per stack node
+	// in the final PR body so issues close on merge to main.
+	FinalPRClosesIssues bool `json:"final_pr_closes_issues,omitempty"`
+}
+
+// IssueStackEscalationState is the persisted escalation-tracking state on a
+// stack. ConsecutiveBlockedTicks drives the escalation threshold; Active and
+// Notified deduplicate so a persistent block posts exactly one comment.
+type IssueStackEscalationState struct {
+	ConsecutiveBlockedTicks int    `json:"consecutive_blocked_ticks,omitempty"`
+	Active                  bool   `json:"active,omitempty"`
+	Notified                bool   `json:"notified,omitempty"`
+	CommentRef              string `json:"comment_ref,omitempty"`
 }
 
 type IssueStackNode struct {

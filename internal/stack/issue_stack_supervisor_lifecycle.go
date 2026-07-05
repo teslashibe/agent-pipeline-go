@@ -246,6 +246,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 				Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: firstNonEmptyIntake(evidence.MergeSHA, "merged"),
 			}, now)
 			s.auditOnce(stack, IssueStackAuditMerge, node.ID, auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber)), "PR already merged into feature branch", now)
+			s.cleanupMergedNodeBranch(ctx, stack, node, evidence.HeadBranch, now)
 			continue
 		}
 		gateInput := s.prGateInput(stack, node, st, evidence, now)
@@ -281,6 +282,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 		}, now)
 		stack.AppendAudit(IssueStackAuditMerge, node.ID, "", IssueStackNodeCompleted, key+" merged child PR into feature branch", now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionMergeGate, "merge_pr", node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "PR passed supervisor merge gates", now))
+		s.cleanupMergedNodeBranch(ctx, stack, node, evidence.HeadBranch, now)
 		if err := s.persistSideEffect(stack); err != nil {
 			return err
 		}

@@ -30,6 +30,11 @@ type (
 	IssueStackFinalPullRequest = pipeline.IssueStackFinalPullRequest
 	IssueStackFinalValidation  = pipeline.IssueStackFinalValidation
 	IssueStackFollowUpIssue    = pipeline.IssueStackFollowUpIssue
+	IssueStackEscalationState  = pipeline.IssueStackEscalationState
+	IssueStackEscalationPolicy = pipeline.IssueStackEscalationPolicy
+	IssueStackCleanupPolicy    = pipeline.IssueStackCleanupPolicy
+	CleanupOptions             = pipeline.CleanupOptions
+	CleanupResult              = pipeline.CleanupResult
 	IssueStackNode             = pipeline.IssueStackNode
 	IssueStackNodeInput        = pipeline.IssueStackNodeInput
 	IssueStackNodeUpdate       = pipeline.IssueStackNodeUpdate
@@ -68,6 +73,9 @@ const (
 	IssueStackAuditDependencySatisfied  = pipeline.IssueStackAuditDependencySatisfied
 	IssueStackAuditFinalFinding         = pipeline.IssueStackAuditFinalFinding
 	IssueStackAuditFinalPR              = pipeline.IssueStackAuditFinalPR
+	IssueStackAuditEscalation           = pipeline.IssueStackAuditEscalation
+	IssueStackAuditEscalationCleared    = pipeline.IssueStackAuditEscalationCleared
+	IssueStackAuditCleanup              = pipeline.IssueStackAuditCleanup
 	IssueStackAuditFinalValidation      = pipeline.IssueStackAuditFinalValidation
 	IssueStackAuditFollowUpIssue        = pipeline.IssueStackAuditFollowUpIssue
 	IssueStackAuditManualMergeRecovery  = pipeline.IssueStackAuditManualMergeRecovery
@@ -100,6 +108,8 @@ const (
 	IssueStackNodeFailed                = pipeline.IssueStackNodeFailed
 	IssueStackNodePending               = pipeline.IssueStackNodePending
 	IssueStackNodeRunning               = pipeline.IssueStackNodeRunning
+	IssueStackCleanupDeleteRemoteBranch = pipeline.IssueStackCleanupDeleteRemoteBranch
+	IssueStackCleanupPrune              = pipeline.IssueStackCleanupPrune
 	IssueStackStatusBlocked             = pipeline.IssueStackStatusBlocked
 	IssueStackStatusCancelled           = pipeline.IssueStackStatusCancelled
 	IssueStackStatusCompleted           = pipeline.IssueStackStatusCompleted
@@ -144,6 +154,7 @@ const (
 
 var (
 	NewIssueStackDiskStoreAt          = pipeline.NewIssueStackDiskStoreAt
+	Cleanup                           = pipeline.Cleanup
 	IssueStackErrorCodeFor            = pipeline.IssueStackErrorCodeFor
 	AcceptIssueStackResidualRisk      = pipeline.AcceptIssueStackResidualRisk
 	CancelIssueStack                  = pipeline.CancelIssueStack

@@ -381,6 +381,7 @@ func TestPerCommandHelp(t *testing.T) {
 	}{
 		{"submit", []string{"submit", "-h"}, "agent-stack submit"},
 		{"reconcile", []string{"reconcile", "-h"}, "tick-based"},
+		{"supervise", []string{"supervise", "-h"}, "primary operator path"},
 		{"final-validate", []string{"final-validate", "-h"}, "alias of reconcile"},
 		{"recover", []string{"recover", "-h"}, "read-only"},
 		{"cleanup", []string{"cleanup", "-h"}, "terminal"},
