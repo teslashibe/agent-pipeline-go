@@ -51,7 +51,7 @@ verifiable against the tree.
 | Codex provider | **First-class provider** | `provider.go` (`codex` preset via `codegen-go`) | First-class alongside Claude. |
 | Gemini / OpenCode providers | **Supported, not the focus** | `provider.go` (`gemini`, `opencode` presets via `codegen-go`) | Remain selectable presets; not a hardening focus. |
 | MCP server | **Secondary / optional (removable)** | `cmd/agent-mcp` | A removable adapter exposing the core library over MCP. The core must build and run without it. |
-| Read-only dashboard | **Secondary / optional (removable)** | `cmd/agent-dashboard`, `dashboard.go` | Read-only observability; optional, never a core dependency. |
+| Read-only dashboard | **Secondary / optional (removable)** | `cmd/agent-dashboard` (HTTP binary), `dashboard.go` (in-core render logic) | Read-only observability; optional, never a core dependency. The render logic (`dashboard.go`) stays in the core `pipeline` package by design; the removable surface is the `cmd/agent-dashboard` HTTP binary. The core must never import `cmd/agent-dashboard` (enforced by `TestDashboardBoundary`), so the dashboard can be absent without affecting the pipeline/stack state machines. |
 | Slack | **Deferred (quarantined)** | `cmd/agent-slack-server`, `internal/slack/` (`package slack`) | Deferred until the core is stable. The Slack HTTP transport (server, signature verification, event dedupe, team desk, thread registry, logging) lives in `internal/slack`; the core must never import it (enforced by `TestSlackBoundary`). Kept working but not expanded. |
 | (Removed) | **Removed** | — | No surface is slated for deletion under this doc. "Removed" is reserved for surfaces with explicit consensus to delete; none qualify yet. |
 
@@ -131,6 +131,14 @@ function signatures, so the contract survives internal moves.
   or library. See [`docs/mcp-audit.md`](./mcp-audit.md) for the per-tool audit,
   the CLI/skill replacement mapping, the explicit non-goals, and the
   CI-enforced isolation boundary (`mcp_boundary_test.go`).
+- **Dashboard (optional, removable):** the read-only dashboard's render logic
+  lives in the core `pipeline` package (`dashboard.go`) by design, so it is
+  driven by any consumer (CLI, MCP worker) without a separate package. The
+  removable surface is the `cmd/agent-dashboard` HTTP binary, which imports the
+  core `pipeline` package one-way. The core library and primary CLI/worker
+  binaries never import `cmd/agent-dashboard` (CI-enforced by
+  `TestDashboardBoundary`, patterned on `mcp_boundary_test.go`), so the dashboard
+  can be removed without affecting the pipeline/stack state machines.
 - **Slack (deferred, quarantined):** the Slack HTTP transport now lives in its
   own `internal/slack` package (`package slack`), consumed only by
   `cmd/agent-slack-server`. The dependency is strictly one-way — `internal/slack`
@@ -178,7 +186,10 @@ node** and treat this doc as a contract:
   `go test ./...` stay green, and the CLI/library run, with the `cmd/agent-mcp`
   adapter absent. MCP is never assumed present by core code.
 - **"Optional dashboard" means**: the read-only dashboard can be absent without
-  affecting the pipeline or stack state machines.
+  affecting the pipeline or stack state machines. The `cmd/agent-dashboard` HTTP
+  binary is never imported by the core library or the primary CLI/worker
+  binaries (`TestDashboardBoundary`); the in-core render logic (`dashboard.go`)
+  stays a passive read-only surface.
 - **"Deferred Slack" means**: the Slack HTTP transport is quarantined in
   `internal/slack` and consumed only by `cmd/agent-slack-server`; the core never
   imports it (`TestSlackBoundary`). Slack code keeps compiling and its tests keep

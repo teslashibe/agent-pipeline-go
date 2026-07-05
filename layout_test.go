@@ -10,6 +10,9 @@ func TestCommandSourcesPresent(t *testing.T) {
 	t.Parallel()
 
 	for _, path := range []string{
+		"mcp_boundary_test.go",
+		"slack_boundary_test.go",
+		"dashboard_boundary_test.go",
 		"cmd/agent-mcp/main.go",
 		"cmd/agent-mcp/detached_darwin.go",
 		"cmd/agent-mcp-worker/main.go",
