@@ -475,7 +475,16 @@ func parseIssueStackFinalReview(raw string, now time.Time) (*IssueStackFinalCode
 		return nil, nil, errors.New("final review: empty Codex output")
 	}
 	var firstErr error
-	candidates := append([]string{raw}, extractJSONObjects(raw)...)
+	// The provider CLI echoes the prompt — which itself contains the example
+	// findings JSON — before the model's answer, so the verdict is the LAST
+	// parseable JSON object in the output, never the first. Iterate extracted
+	// objects in reverse and reject prompt-template echoes (issue #163).
+	extracted := extractJSONObjects(raw)
+	candidates := make([]string, 0, len(extracted)+1)
+	for i := len(extracted) - 1; i >= 0; i-- {
+		candidates = append(candidates, extracted[i])
+	}
+	candidates = append(candidates, raw)
 	for _, candidate := range candidates {
 		var out struct {
 			Clean    bool                     `json:"clean"`
@@ -488,13 +497,33 @@ func parseIssueStackFinalReview(raw string, now time.Time) (*IssueStackFinalCode
 			}
 			continue
 		}
+		if isFinalReviewTemplateEcho(out.Summary, out.Findings) {
+			continue
+		}
 		findings := normalizeIssueStackFinalFindings(out.Findings)
 		return &IssueStackFinalCodexReview{Summary: strings.TrimSpace(out.Summary), Clean: out.Clean && len(findings) == 0, CompletedAt: now}, findings, nil
 	}
 	if firstErr == nil {
-		firstErr = errors.New("no JSON object found")
+		firstErr = errors.New("no JSON object found (or only prompt-template echoes)")
 	}
 	return nil, nil, fmt.Errorf("final review: parse Codex JSON: %w", firstErr)
+}
+
+// isFinalReviewTemplateEcho reports whether a parsed candidate is the example
+// JSON from the validation prompt echoed back by the provider CLI rather than
+// a real verdict: placeholder IDs/titles or unresolved enum lists ("a|b|c")
+// only ever appear in the template.
+func isFinalReviewTemplateEcho(summary string, findings []IssueStackFinalFinding) bool {
+	if strings.TrimSpace(summary) == "short production readiness summary" {
+		return true
+	}
+	for _, f := range findings {
+		if strings.TrimSpace(f.ID) == "stable-id" || strings.TrimSpace(f.Title) == "specific finding" ||
+			strings.Contains(f.Severity, "|") || strings.Contains(f.Kind, "|") {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeIssueStackFinalFindings(findings []IssueStackFinalFinding) []IssueStackFinalFinding {

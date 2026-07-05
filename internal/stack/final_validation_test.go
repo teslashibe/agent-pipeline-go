@@ -458,3 +458,66 @@ func (f *fakeFinalValidationGitHub) ReadyPR(_ context.Context, _ string, number 
 func finalValidationIntString(value int) string {
 	return strconv.Itoa(value)
 }
+
+func TestParseIssueStackFinalReviewPrefersTrailingVerdictOverPromptEcho(t *testing.T) {
+	now := time.Date(2026, 7, 5, 16, 0, 0, 0, time.UTC)
+	// Reproduces issue #163: the provider CLI echoes the prompt (which contains
+	// the example findings JSON) before the model's real trailing verdict.
+	raw := `user
+Run final production-readiness validation.
+
+Return exactly one JSON object and nothing else:
+{
+  "clean": true,
+  "summary": "short production readiness summary",
+  "findings": [
+    {
+      "id": "stable-id",
+      "kind": "concrete|ambiguous|residual_risk",
+      "severity": "critical|high|medium|low",
+      "title": "specific finding",
+      "detail": "why this blocks or risks release"
+    }
+  ]
+}
+
+codex
+{"clean":true,"summary":"Branch is production-ready.","findings":[]}`
+	review, findings, err := parseIssueStackFinalReview(raw, now)
+	if err != nil {
+		t.Fatalf("parseIssueStackFinalReview: %v", err)
+	}
+	if !review.Clean || len(findings) != 0 {
+		t.Fatalf("expected clean verdict with no findings, got clean=%v findings=%#v", review.Clean, findings)
+	}
+	if review.Summary != "Branch is production-ready." {
+		t.Fatalf("summary = %q", review.Summary)
+	}
+}
+
+func TestParseIssueStackFinalReviewRejectsTemplateOnlyOutput(t *testing.T) {
+	now := time.Date(2026, 7, 5, 16, 0, 0, 0, time.UTC)
+	raw := `{
+  "clean": true,
+  "summary": "short production readiness summary",
+  "findings": [
+    {"id": "stable-id", "kind": "concrete|ambiguous|residual_risk", "severity": "critical|high|medium|low", "title": "specific finding"}
+  ]
+}`
+	if _, _, err := parseIssueStackFinalReview(raw, now); err == nil {
+		t.Fatalf("expected parse failure for template-only output")
+	}
+}
+
+func TestParseIssueStackFinalReviewKeepsRealTrailingFindings(t *testing.T) {
+	now := time.Date(2026, 7, 5, 16, 0, 0, 0, time.UTC)
+	raw := `prompt echo with template: {"clean":true,"summary":"short production readiness summary","findings":[{"id":"stable-id","kind":"concrete|ambiguous|residual_risk","severity":"critical|high|medium|low","title":"specific finding"}]}
+{"clean":false,"summary":"One real blocker.","findings":[{"id":"ghcr-403","kind":"concrete","severity":"high","title":"GHCR publish fails"}]}`
+	review, findings, err := parseIssueStackFinalReview(raw, now)
+	if err != nil {
+		t.Fatalf("parseIssueStackFinalReview: %v", err)
+	}
+	if review.Clean || len(findings) != 1 || findings[0].ID != "ghcr-403" {
+		t.Fatalf("expected one real finding, got clean=%v findings=%#v", review.Clean, findings)
+	}
+}
