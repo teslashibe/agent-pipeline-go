@@ -237,6 +237,7 @@ func buildHandoffConfigs(state *IntakeState, workspace Workspace, in HandoffInpu
 			ReviewEffort:              workspace.Pipeline.ReviewEffort,
 			FixEffort:                 workspace.Pipeline.FixEffort,
 			MaxReviewIterations:       workspace.Pipeline.MaxReviewIterations,
+			DeferredACs:               workspace.Pipeline.DeferredACs,
 			RulesDir:                  strings.TrimSpace(in.RulesDir),
 			InjectAll:                 in.InjectAll,
 			RemoveWorktree:            in.RemoveWorktree,

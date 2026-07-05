@@ -112,7 +112,7 @@ OUTPUT FORMAT (your entire final reply must be a single JSON object, nothing els
   "all_met": <true|false>,
   "summary": "<one or two sentence summary of the review>",
   "acceptance_criteria": [
-    {"criterion": "<AC text>", "met": <true|false>, "reason": "<why met or not>"}
+    {"criterion": "<AC text>", "status": "met|unmet|deferred", "reason": "<why met, unmet, or deferred>", "follow_up_title": "<required only when status is deferred: title of the post-merge tracking issue>"}
   ],
   "blocking_issues": ["<issue 1>", "<issue 2>"],
   "blocking_issue_assessments": [
@@ -121,7 +121,12 @@ OUTPUT FORMAT (your entire final reply must be a single JSON object, nothing els
   "suggestions": ["<optional non-blocking suggestion>"]
 }
 
-Set "all_met" to true ONLY if every acceptance criterion is fully met by the diff.`, issue.Number, repo, issue.Title, issue.Body, plan, iteration, diff, historyText)
+ACCEPTANCE-CRITERION STATUS:
+- "met": the criterion is demonstrably satisfied inside this diff.
+- "unmet": the criterion is demonstrably NOT satisfied and must be fixed.
+- "deferred": the criterion can ONLY be verified after merge/deploy (e.g. a real deploy, a live/real workflow run). A criterion prefixed with %q in the ticket MUST be classified "deferred". When you defer, "reason" must explain why it is post-merge and "follow_up_title" must name the tracking issue to file. Never mark a genuinely-unsatisfiable-inside-the-diff criterion "met".
+
+Set "all_met" to true when no criterion is "unmet" (deferred criteria are allowed; they are auditable post-merge residuals, not silent success).`, issue.Number, repo, issue.Title, issue.Body, plan, iteration, diff, historyText, PostMergeMarker)
 }
 
 func buildFixPrompt(repo string, issue *Issue, plan string, diff string, verdict *ReviewVerdict, history []ReviewHistoryEntry, iteration int) string {

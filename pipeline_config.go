@@ -38,6 +38,11 @@ type PipelineConfig struct {
 	ReviewEffort string `json:"review_effort,omitempty"`
 	FixEffort    string `json:"fix_effort,omitempty"`
 
+	// DeferredACs is the review.deferred_acs policy: "allow" lets a verdict whose
+	// only non-met criteria are `deferred` merge (filing a follow-up + audit event
+	// per deferred AC); "block" (default) treats deferred criteria as blockers.
+	DeferredACs string `json:"deferred_acs,omitempty"`
+
 	// Loop bounds.
 	MaxReviewIterations int           `json:"max_review_iterations,omitempty"` // default 3
 	StageTimeout        time.Duration `json:"stage_timeout,omitempty"`         // default 60m per stage
@@ -80,6 +85,7 @@ func defaultConfig(cfg *PipelineConfig) {
 	if cfg.MaxReviewIterations <= 0 {
 		cfg.MaxReviewIterations = 5
 	}
+	cfg.DeferredACs = normalizeDeferredACsPolicy(cfg.DeferredACs)
 	if cfg.StageTimeout <= 0 {
 		cfg.StageTimeout = 60 * time.Minute
 	}

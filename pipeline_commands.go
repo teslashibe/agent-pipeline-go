@@ -265,9 +265,9 @@ func EvaluatePipelineMergeEligibility(state *PipelineState, now time.Time) *Pipe
 	} else if state.Review == nil {
 		eligible = false
 		reason = "review has not completed"
-	} else if !state.Review.AllMet {
+	} else if blocked := pipelineReviewMergeBlockReason(state); blocked != "" {
 		eligible = false
-		reason = "review verdict has blocking findings"
+		reason = blocked
 	} else if state.Checks != nil && state.Checks.Failed {
 		eligible = false
 		reason = firstNonEmptyIntake(state.Checks.BlockingReason, "checks failed")

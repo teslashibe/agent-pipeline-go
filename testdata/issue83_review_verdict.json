@@ -1,0 +1,20 @@
+{
+  "all_met": true,
+  "summary": "Implementation lands the daemon wiring; the only outstanding criterion is a real-run validation that can only be observed after deploy.",
+  "acceptance_criteria": [
+    {
+      "criterion": "The supervise daemon registers and reconciles the stack on tick",
+      "status": "met",
+      "reason": "Covered by the reconcile unit test and demonstrated in the diff."
+    },
+    {
+      "criterion": "post-merge: validate with a real workflow run",
+      "status": "deferred",
+      "reason": "This can only be observed against a real deployed workflow run; it is not demonstrable inside the pull-request diff.",
+      "follow_up_title": "Post-merge: validate the supervise daemon with a real workflow run (#83)"
+    }
+  ],
+  "blocking_issues": [],
+  "blocking_issue_assessments": [],
+  "suggestions": []
+}

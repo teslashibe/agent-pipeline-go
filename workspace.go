@@ -65,6 +65,13 @@ type WorkspacePipelineDefaults struct {
 	ReviewEffort        string   `yaml:"review_effort,omitempty"`
 	FixEffort           string   `yaml:"fix_effort,omitempty"`
 	MaxReviewIterations int      `yaml:"max_review_iterations"`
+
+	// DeferredACs selects the review policy for acceptance criteria the review
+	// agent classifies as `deferred` (provably post-merge). "allow" files a
+	// tracked follow-up + audit event and merges; "block" (default) keeps the
+	// legacy behavior of treating any non-met criterion as a blocker (#154).
+	// Carried into PipelineConfig via the review.deferred_acs contract (#153).
+	DeferredACs string `yaml:"deferred_acs,omitempty"`
 }
 
 const (
@@ -246,6 +253,11 @@ func (p WorkspacePipelineDefaults) Validate() error {
 	}
 	if p.MaxReviewIterations <= 0 {
 		return fmt.Errorf("max_review_iterations must be greater than 0")
+	}
+	switch strings.ToLower(strings.TrimSpace(p.DeferredACs)) {
+	case "", DeferredACsBlock, DeferredACsAllow:
+	default:
+		return fmt.Errorf("deferred_acs must be %q or %q", DeferredACsAllow, DeferredACsBlock)
 	}
 	return nil
 }
