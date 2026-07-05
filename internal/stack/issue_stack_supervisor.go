@@ -82,6 +82,11 @@ type IssueStackSupervisor struct {
 	AutoCommitProviderChanges bool
 	StageTimeout              time.Duration
 	PipelineTimeout           time.Duration
+
+	// DeferredACs is the review.deferred_acs policy ("allow"|"block") threaded
+	// into every stack-node pipeline config so the stack supervisor surface honors
+	// deferred acceptance criteria consistently with the flat pipeline (#154).
+	DeferredACs string
 }
 
 func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (IssueStackReconcileResult, error) {

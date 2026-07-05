@@ -59,6 +59,8 @@ const (
 	QARuntimeReportFailed               = pipeline.QARuntimeReportFailed
 	PipelineStatusManualReview          = pipeline.PipelineStatusManualReview
 	PipelineFailureProviderOutput       = pipeline.PipelineFailureProviderOutput
+	DeferredACsAllow                    = pipeline.DeferredACsAllow
+	DeferredACsBlock                    = pipeline.DeferredACsBlock
 	IssueStackStatusPending             = pipeline.IssueStackStatusPending
 	IssueStackAuditCancel               = pipeline.IssueStackAuditCancel
 	ChildIssueLabel                     = pipeline.ChildIssueLabel

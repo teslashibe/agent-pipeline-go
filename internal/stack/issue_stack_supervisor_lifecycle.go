@@ -410,6 +410,7 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 		RulesDir: strings.TrimSpace(s.RulesDir), InjectAll: s.InjectAll,
 		RemoveWorktree: s.RemoveWorktree, AutoCommitProviderChanges: s.AutoCommitProviderChanges,
 		StageTimeout: s.StageTimeout, Timeout: s.PipelineTimeout,
+		DeferredACs: strings.TrimSpace(s.DeferredACs),
 	}
 	return applyIssueStackPipelineEnv(cfg)
 }
@@ -446,6 +447,9 @@ func applyIssueStackPipelineEnv(cfg PipelineConfig) PipelineConfig {
 		if n, err := parsePositiveInt(v); err == nil {
 			cfg.MaxReviewIterations = n
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_DEFERRED_ACS")); v != "" {
+		cfg.DeferredACs = v
 	}
 	return cfg
 }

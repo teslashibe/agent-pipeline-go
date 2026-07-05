@@ -175,6 +175,7 @@ func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, ti
 		InjectAll:                 strings.EqualFold(os.Getenv("AGENT_INJECT_ALL"), "true"),
 		RemoveWorktree:            strings.EqualFold(os.Getenv("AGENT_REMOVE_WORKTREE"), "true"),
 		AutoCommitProviderChanges: strings.EqualFold(os.Getenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES"), "true"),
+		DeferredACs:               strings.TrimSpace(os.Getenv("AGENT_STACK_DEFERRED_ACS")),
 	}
 }
 
