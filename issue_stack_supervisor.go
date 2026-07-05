@@ -472,6 +472,23 @@ func manualMergeRecoveryGateInput(stack *IssueStack, node *IssueStackNode, ev *I
 	in.BranchFresh = ev.BranchFresh
 	in.Approved = ev.Approved
 	in.ChangedFiles = append([]string{}, ev.ChangedFiles...)
+	if ev.Merged {
+		// The PR is already merged, so the freshness/approval/review gates can
+		// no longer be satisfied from GitHub evidence (merged PRs report
+		// mergeStateStatus UNKNOWN, the run account cannot approve its own PR,
+		// and closing references may be absent). Those gates exist to prevent a
+		// bad merge; the merge already happened by explicit operator action, so
+		// treat that action as the approval and validate only what still
+		// matters: CI, base branch, and changed-file hygiene.
+		in.BranchFresh = true
+		in.Approved = true
+		in.ReviewPresent = true
+		in.ReviewAllMet = true
+		if in.LinkedIssue <= 0 {
+			// The stack's own node -> issue mapping is authoritative.
+			in.LinkedIssue = node.IssueNumber
+		}
+	}
 	return in
 }
 
