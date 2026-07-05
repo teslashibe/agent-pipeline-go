@@ -106,6 +106,28 @@ type IssueStack struct {
 type IssueStackSupervisorPolicy struct {
 	AllowSupervisorAutoApproval bool                `json:"allow_supervisor_auto_approval,omitempty"`
 	QARuntimePolicy             QARuntimeGatePolicy `json:"qa_runtime_policy,omitempty"`
+	Policy                      SupervisorPolicy    `json:"policy,omitempty"`
+}
+
+// NormalizeSupervisorPolicy migrates legacy autonomy knobs onto the declarative
+// SupervisorPolicy, fills defaults, and keeps the legacy
+// AllowSupervisorAutoApproval field in sync so downstream merge-gate logic
+// behaves identically whether a run was submitted before or after the policy
+// migration. It is idempotent and safe to call on load and on submit.
+func (s *IssueStack) NormalizeSupervisorPolicy() {
+	if s == nil {
+		return
+	}
+	sup := &s.Supervisor
+	// Legacy migration: an old stack with allow_supervisor_auto_approval=true
+	// and no merge.child_prs maps to merge.child_prs=supervisor.
+	if strings.TrimSpace(sup.Policy.Merge.ChildPRs) == "" && sup.AllowSupervisorAutoApproval {
+		sup.Policy.Merge.ChildPRs = SupervisorMergeSupervisor
+	}
+	sup.Policy.Normalize()
+	// Keep the legacy field as the single source of truth for the merge gate:
+	// supervisor authority over child PRs == auto-approval.
+	sup.AllowSupervisorAutoApproval = sup.Policy.SupervisorAutoApproves()
 }
 
 type IssueStackNode struct {

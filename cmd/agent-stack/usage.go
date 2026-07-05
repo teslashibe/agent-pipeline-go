@@ -83,6 +83,11 @@ FLAGS:
   -provider        provider preset (claude, codex, gemini, opencode)
   -state-dir       stack state directory (defaults per runbook State Directories)
   -stack-id        explicit stack ID (default: derived from repo + feature branch)
+  -policy          supervisor policy YAML file (merge/review/escalation/operator/cleanup)
+
+The policy declares the run's authority (see specs/supervisor-policy.md). Values
+layer defaults -> -policy file -> AGENT_STACK_* env vars (env wins). The resolved
+policy is persisted in stack state and echoed by 'agent-stack status'.
 
 EXAMPLE:
   agent-stack submit -repo owner/name -base-branch main -feature-branch feature/x \
