@@ -48,6 +48,7 @@ type (
 	RunObservation             = pipeline.RunObservation
 	RuntimeMonitorConfig       = pipeline.RuntimeMonitorConfig
 	SupervisorConfig           = pipeline.SupervisorConfig
+	SupervisorPolicy           = pipeline.SupervisorPolicy
 	SupervisorDecision         = pipeline.SupervisorDecision
 	SupervisorReport           = pipeline.SupervisorReport
 	TicketRef                  = pipeline.TicketRef
@@ -159,6 +160,7 @@ var (
 	NewGH                             = pipeline.NewGH
 	NewIssueStack                     = pipeline.NewIssueStack
 	NewIssueStackError                = pipeline.NewIssueStackError
+	DefaultSupervisorPolicy           = pipeline.DefaultSupervisorPolicy
 	ParseIssueRef                     = pipeline.ParseIssueRef
 	PlanHardeningTickets              = pipeline.PlanHardeningTickets
 	RunBackendTestLane                = pipeline.RunBackendTestLane

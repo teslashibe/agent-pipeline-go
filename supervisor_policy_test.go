@@ -1,0 +1,255 @@
+package pipeline
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// clearPolicyEnv blanks every AGENT_STACK_* var the policy reads so file/default
+// assertions are hermetic regardless of the caller's shell.
+func clearPolicyEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"AGENT_STACK_MERGE_CHILD_PRS", "AGENT_STACK_MERGE_FINAL_PR",
+		"AGENT_STACK_MAX_REVIEW_ITERATIONS", "AGENT_STACK_DEFERRED_ACS",
+		"AGENT_STACK_ESCALATION_AFTER_BLOCKED_TICKS", "AGENT_STACK_ESCALATION_CHANNEL",
+		"AGENT_STACK_ESCALATION_MENTION", "AGENT_STACK_OPERATOR_MODE",
+		"AGENT_STACK_OPERATOR_AUTHORITY", "AGENT_STACK_OPERATOR_BUDGET",
+		"AGENT_STACK_OPERATOR_PROVIDER", "AGENT_STACK_OPERATOR_MODEL",
+		"AGENT_STACK_EFFORT", "AGENT_STACK_CLEANUP_ON_NODE_MERGE",
+		"AGENT_STACK_CLEANUP_ON_STACK_COMPLETE", "AGENT_STACK_CLEANUP_INCLUDE_REMOTE",
+		"AGENT_STACK_FINAL_PR_CLOSES_ISSUES",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestDefaultSupervisorPolicy(t *testing.T) {
+	clearPolicyEnv(t)
+	p := DefaultSupervisorPolicy()
+	if p.Merge.ChildPRs != SupervisorMergeHuman {
+		t.Errorf("merge.child_prs default = %q, want %q", p.Merge.ChildPRs, SupervisorMergeHuman)
+	}
+	if p.Merge.FinalPR != SupervisorMergeHuman {
+		t.Errorf("merge.final_pr default = %q, want %q", p.Merge.FinalPR, SupervisorMergeHuman)
+	}
+	if p.Review.MaxIterations != 5 {
+		t.Errorf("review.max_iterations default = %d, want 5", p.Review.MaxIterations)
+	}
+	if p.Review.DeferredACs != SupervisorDeferredACsBlock {
+		t.Errorf("review.deferred_acs default = %q, want %q", p.Review.DeferredACs, SupervisorDeferredACsBlock)
+	}
+	if p.Operator.Mode != SupervisorOperatorModeOff {
+		t.Errorf("operator.mode default = %q, want %q", p.Operator.Mode, SupervisorOperatorModeOff)
+	}
+	// AC 5 cleanup defaults.
+	if p.Cleanup.OnNodeMerge != SupervisorCleanupDeleteRemoteBranch {
+		t.Errorf("cleanup.on_node_merge default = %q, want %q", p.Cleanup.OnNodeMerge, SupervisorCleanupDeleteRemoteBranch)
+	}
+	if p.Cleanup.OnStackComplete != SupervisorCleanupPrune {
+		t.Errorf("cleanup.on_stack_complete default = %q, want %q", p.Cleanup.OnStackComplete, SupervisorCleanupPrune)
+	}
+	if !p.Cleanup.FinalPRClosesIssues {
+		t.Errorf("cleanup.final_pr_closes_issues default = false, want true")
+	}
+}
+
+func TestLoadSupervisorPolicyFile(t *testing.T) {
+	clearPolicyEnv(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.yaml")
+	yaml := `
+merge:
+  child_prs: supervisor
+review:
+  max_iterations: 9
+  deferred_acs: allow
+escalation:
+  after_blocked_ticks: 7
+  channel: "#ops"
+operator:
+  mode: daemon
+  authority: [merge, comment]
+cleanup:
+  on_node_merge: none
+  final_pr_closes_issues: false
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ResolveSupervisorPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Merge.ChildPRs != SupervisorMergeSupervisor {
+		t.Errorf("merge.child_prs = %q, want supervisor", p.Merge.ChildPRs)
+	}
+	if p.Review.MaxIterations != 9 {
+		t.Errorf("review.max_iterations = %d, want 9", p.Review.MaxIterations)
+	}
+	if p.Review.DeferredACs != SupervisorDeferredACsAllow {
+		t.Errorf("review.deferred_acs = %q, want allow", p.Review.DeferredACs)
+	}
+	if p.Escalation.AfterBlockedTicks != 7 || p.Escalation.Channel != "#ops" {
+		t.Errorf("escalation = %+v, want ticks=7 channel=#ops", p.Escalation)
+	}
+	if p.Operator.Mode != "daemon" || len(p.Operator.Authority) != 2 {
+		t.Errorf("operator = %+v", p.Operator)
+	}
+	if p.Cleanup.OnNodeMerge != SupervisorCleanupNone {
+		t.Errorf("cleanup.on_node_merge = %q, want none", p.Cleanup.OnNodeMerge)
+	}
+	// Explicit false must survive Normalize (not clobbered to default true).
+	if p.Cleanup.FinalPRClosesIssues {
+		t.Errorf("cleanup.final_pr_closes_issues = true, want explicit false preserved")
+	}
+	// Unset cleanup fields still default.
+	if p.Cleanup.OnStackComplete != SupervisorCleanupPrune {
+		t.Errorf("cleanup.on_stack_complete = %q, want prune", p.Cleanup.OnStackComplete)
+	}
+}
+
+// AC 3: env overrides win over file values.
+func TestResolveSupervisorPolicyEnvPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.yaml")
+	yaml := `
+merge:
+  child_prs: human
+review:
+  max_iterations: 3
+  deferred_acs: block
+operator:
+  effort: low
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name   string
+		env    map[string]string
+		check  func(SupervisorPolicy) (got, want string)
+	}{
+		{
+			name: "child_prs env wins",
+			env:  map[string]string{"AGENT_STACK_MERGE_CHILD_PRS": "supervisor"},
+			check: func(p SupervisorPolicy) (string, string) {
+				return p.Merge.ChildPRs, SupervisorMergeSupervisor
+			},
+		},
+		{
+			name: "max_iterations env wins",
+			env:  map[string]string{"AGENT_STACK_MAX_REVIEW_ITERATIONS": "11"},
+			check: func(p SupervisorPolicy) (string, string) {
+				return itoa(p.Review.MaxIterations), "11"
+			},
+		},
+		{
+			name: "deferred_acs env wins",
+			env:  map[string]string{"AGENT_STACK_DEFERRED_ACS": "allow"},
+			check: func(p SupervisorPolicy) (string, string) {
+				return p.Review.DeferredACs, SupervisorDeferredACsAllow
+			},
+		},
+		{
+			name: "effort env wins",
+			env:  map[string]string{"AGENT_STACK_EFFORT": "high"},
+			check: func(p SupervisorPolicy) (string, string) {
+				return p.Operator.Effort, "high"
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearPolicyEnv(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			p, err := ResolveSupervisorPolicy(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, want := tc.check(p)
+			if got != want {
+				t.Errorf("env override lost: got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// AC 5: cleanup fields round-trip through stack-state JSON.
+func TestSupervisorPolicyCleanupRoundTrip(t *testing.T) {
+	sup := IssueStackSupervisorPolicy{}
+	sup.Policy = DefaultSupervisorPolicy()
+	// Operator sets explicit false before persist.
+	sup.Policy.Cleanup.FinalPRClosesIssues = false
+
+	raw, err := json.Marshal(sup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back IssueStackSupervisorPolicy
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	back.Policy.Normalize()
+	if back.Policy.Cleanup.OnNodeMerge != SupervisorCleanupDeleteRemoteBranch {
+		t.Errorf("round-trip on_node_merge = %q", back.Policy.Cleanup.OnNodeMerge)
+	}
+	if back.Policy.Cleanup.OnStackComplete != SupervisorCleanupPrune {
+		t.Errorf("round-trip on_stack_complete = %q", back.Policy.Cleanup.OnStackComplete)
+	}
+	// Explicit false must survive the round-trip and re-normalization.
+	if back.Policy.Cleanup.FinalPRClosesIssues {
+		t.Errorf("round-trip final_pr_closes_issues = true, want persisted false")
+	}
+}
+
+// AC 2: old stack JSON with allow_supervisor_auto_approval=true behaves
+// identically to merge.child_prs=supervisor.
+func TestSupervisorPolicyLegacyMigration(t *testing.T) {
+	legacy := []byte(`{"supervisor":{"allow_supervisor_auto_approval":true},"stack_id":"s","repo":"o/r","base_branch":"main","feature_branch":"feature/x","status":"pending","nodes":[]}`)
+	var stack IssueStack
+	if err := json.Unmarshal(legacy, &stack); err != nil {
+		t.Fatal(err)
+	}
+	stack.NormalizeSupervisorPolicy()
+	if stack.Supervisor.Policy.Merge.ChildPRs != SupervisorMergeSupervisor {
+		t.Errorf("legacy migration merge.child_prs = %q, want supervisor", stack.Supervisor.Policy.Merge.ChildPRs)
+	}
+	if !stack.Supervisor.Policy.SupervisorAutoApproves() {
+		t.Errorf("SupervisorAutoApproves() = false, want true after migration")
+	}
+	if !stack.Supervisor.AllowSupervisorAutoApproval {
+		t.Errorf("legacy AllowSupervisorAutoApproval flag dropped after normalize")
+	}
+
+	// A fresh policy with merge.child_prs=supervisor must behave identically.
+	var modern IssueStack
+	modern.Supervisor.Policy.Merge.ChildPRs = SupervisorMergeSupervisor
+	modern.NormalizeSupervisorPolicy()
+	if modern.Supervisor.AllowSupervisorAutoApproval != stack.Supervisor.AllowSupervisorAutoApproval {
+		t.Errorf("modern vs legacy auto-approval mismatch")
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b []byte
+	for n > 0 {
+		b = append([]byte{byte('0' + n%10)}, b...)
+		n /= 10
+	}
+	if neg {
+		b = append([]byte{'-'}, b...)
+	}
+	return string(b)
+}
