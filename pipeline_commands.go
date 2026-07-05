@@ -144,6 +144,14 @@ func HandlePipelineCommand(state *PipelineState, input PipelineCommandInput) (Pi
 		recordPipelineEvent(state, PipelineEventStageChanged, "pipeline resume requested from Slack", now)
 		result.Resume = true
 	case PipelineCommandRecover:
+		// #135: a diagnosis produced before a root-cause correction (newer branch
+		// commits observed at handoff) must be invalidated by an explicit staleness
+		// event rather than silently preserved as recovery evidence. If the latest
+		// observed inputs differ from what the diagnosis was produced against, mark
+		// it stale before recording the recovery.
+		if obs := pipelineObservedFreshness(state); obs != nil {
+			invalidateStaleDiagnosis(state, obs, now)
+		}
 		markPipelineTerminal(state, PipelineStatusRecovered, "", now)
 		state.Error = firstNonEmptyIntake(strings.TrimSpace(input.Body), "manual recovery recorded")
 		state.Recovery = &PipelineRecovery{

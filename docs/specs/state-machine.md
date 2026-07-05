@@ -20,8 +20,14 @@ stage error stops the run.
 
 | Path | Responsibility |
 |---|---|
-| `pipeline.go` | `PipelineState`, status/stage constants, `runPipelineAsync` core loop, terminal helpers, handoff gate. |
-| `state_transitions.go` | Single-authority predicates/mutators: `markPipelineTerminal`, `markPipelineNonTerminal`, `pipelineIsTerminalSuccess`, `pipelineNeedsManualReview`, `setNodeBlocked`, `applyFinalValidationPhase`. |
+| `pipeline.go` | `PipelineState`, status/stage constants, diagnosis structs (`ReviewOutputDiagnostics`, `DiagnosisFreshness`, `HandoffDiagnostics`), `pipelineStore`. |
+| `state_transitions.go` | Pure transition model — `applyPipelineTransition(state, event, now) -> (state, actions)` (no I/O, no `time.Now()`); event/action types; staleness invalidation (`invalidateStaleDiagnosis`, `pipelineHasActionableDiagnosis`, #135); single-authority predicates/mutators: `markPipelineTerminal`, `markPipelineNonTerminal`, `pipelineIsTerminalSuccess`, `pipelineNeedsManualReview`, `setNodeBlocked`, `applyFinalValidationPhase`. |
+| `stage_runner.go` | `RunPipeline`/`RunPipelineDetached`/`ResumePipeline`, `runPipelineAsync` core loop (a caller that executes actions returned by `applyPipelineTransition`), `runStage`. |
+| `handoff_gate.go` | Branch-handoff gate: `ensureRemoteBranchReady`, `branchHasCommitsWithRetry`, retry surfaces, diagnostics. |
+| `review_verdict.go` | `ReviewVerdict` parse/repair (see [review-verdict.md](./review-verdict.md)), review history/delta, `recordReviewOutputFailure` (stamps `DiagnosisFreshness`). |
+| `pr_content.go` | PR body/content builders and sanitizers. |
+| `pipeline_config.go` | `PipelineConfig`, `defaultConfig`, per-stage model/effort, `injectRules`. |
+| `prompts.go` | Plan/code/review/fix prompt builders. |
 | `state.go` | `DiskStore` persistence (`<id>.json` + review-raw sidecar); `StateDir()` (`AGENT_STATE_DIR`). |
 | `pipeline_events.go` | Event emission and human-readable stage names (`pipelineStageName`). |
 | `pipeline_commands.go` | Operator commands (`resume`/`pause`/`cancel`/`recover`/`approve`/`request_changes`) and their state guards. |
@@ -78,16 +84,20 @@ stack/node `manual_review` — `manual_review` is a pipeline-only status.
   error routes to `fail()` → `PipelineStatusFailed` via `markPipelineTerminal`.
   Stack fails when any node failed. Terminal.
 - **manual_review** — **Pipeline-only, terminal, and NOT success.** Set by
-  `manualReviewGate` (`pipeline.go:548`) when review provider output cannot be
+  `manualReviewGate` (`stage_runner.go`) when review provider output cannot be
   parsed into a `ReviewVerdict`; always stamps `FailureKind = provider_output`.
   `pipelineNeedsManualReview` (`state_transitions.go:22`) is the single predicate
   for "cannot be treated as success and is not mergeable until a human recovers
   it." See [`review-verdict.md`](./review-verdict.md).
 - **recovered** — Terminal **success**, set only by the operator `recover` command
-  (`pipeline_commands.go:146`, `PipelineCommandRecover`) from `manual_review`/
-  `failed`. Records `PipelineRecovery{Source:"manual"}` and deliberately
-  **preserves** the review-failure diagnostics (does not clear them). This is the
-  only exit from `manual_review`.
+  (`pipeline_commands.go`, `PipelineCommandRecover`) from `manual_review`/
+  `failed`. Records `PipelineRecovery{Source:"manual"}`. Review-failure
+  diagnostics are preserved as recovery evidence **unless they are stale**: on
+  recover the command emits an implicit staleness check (`pipelineObservedFreshness`
+  + `invalidateStaleDiagnosis`) so a diagnosis produced before a root-cause
+  correction (newer branch commits observed at handoff) is marked
+  `Invalidated` rather than silently trusted (#135). This is the only exit from
+  `manual_review`.
 - **completed** — Terminal success. Pipeline: `finish()` sets it with stage `done`
   after a verdict with `AllMet == true`. Stack: set when final validation phase is
   `production_ready` (or no final validation), stamping `CompletedAt`.
@@ -96,13 +106,27 @@ stack/node `manual_review` — `manual_review` is a pipeline-only status.
   `CancelIssueStack` (idempotent-guarded); `updateIssueStackStatus` refuses to
   overwrite a cancelled stack. Terminal.
 
+### Diagnosis freshness / staleness (#135)
+
+A provider-output diagnosis (`ReviewOutputDiagnostics`) is stamped with a
+`DiagnosisFreshness` (branch head, issue revision, provider-output id) when it is
+recorded (`recordReviewOutputFailure`). A `TransitionProviderOutputStale` event
+carries the currently-observed freshness; `invalidateStaleDiagnosis` compares the
+two and, when any shared field differs, marks the diagnosis `Invalidated`, records
+`InvalidatedReason`, and clears the `provider_output` `FailureKind` so the run is
+no longer pinned in `manual_review` on outdated evidence.
+`pipelineHasActionableDiagnosis` is the predicate recovery logic uses to ignore
+invalidated diagnoses. Empty/missing signals never trigger invalidation (no
+over-invalidation on absent data). The freshness fields are additive/`omitempty`,
+so existing `<id>.json` state files load unchanged.
+
 ## Transitions and invariants
 
 Central mutators live in `state_transitions.go` (single-authority design):
 `markPipelineTerminal` sets `EndedAt` (the canonical "stopped" marker);
 `markPipelineNonTerminal` records `PreviousStatus` and clears `EndedAt`.
 
-Pipeline triggers (`runPipelineAsync`, `pipeline.go:499-864`):
+Pipeline triggers (`runPipelineAsync`, `stage_runner.go`):
 
 - Any stage error → `fail()` → `failed`.
 - `ErrRateLimited` → `pause()` → `paused` (non-terminal, resumable via
@@ -131,7 +155,7 @@ Every agent stage error stops the pipeline (each `runStage` is followed by
 
 - **plan/code/review/fix** stage errors route to `cancelled` check → `pause` on
   rate limit → `fail`. `code` and `fix` additionally run the handoff gate
-  `ensureRemoteBranchReady` (`pipeline.go:1166`): the run never advances unless
+  `ensureRemoteBranchReady` (`handoff_gate.go`): the run never advances unless
   GitHub confirms the branch is `AheadBy > 0` over base. A dirty worktree with
   auto-commit disabled returns `dirtyWorktreeHandoffError`; a clean-but-not-ahead
   branch returns `cleanWorktreeHandoffError`. See [`gitops.md`](./gitops.md).
@@ -155,6 +179,6 @@ do not gate the state machine.
 `state_transitions.go` only writes existing fields; it never changes on-disk JSON
 shape. Persistence lives in swappable stores: `DiskStore` (`state.go`, one
 `<id>.json` per pipeline + a `<id>.review-raw.txt` sidecar to keep state JSON
-small) and the in-memory `pipelineStore` (`pipeline.go:270`). State dirs are
+small) and the in-memory `pipelineStore` (`pipeline.go`). State dirs are
 env-overridable via `StateDir()`/`AGENT_STATE_DIR`. Status surfaces read this
 state read-only. See [`issue-stack.md`](./issue-stack.md) for the stack store.

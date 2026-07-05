@@ -1,0 +1,151 @@
+package pipeline
+
+import (
+	"log"
+	"time"
+)
+
+// PipelineConfig defines per-step models and loop bounds for a pipeline run.
+// JSON tags enable serialization to disk so a detached worker subprocess can
+// resume a pipeline across MCP server restarts.
+type PipelineConfig struct {
+	Provider    Provider `json:"provider,omitempty"`
+	Repo        string   `json:"repo"` // "owner/name"
+	IssueNumber int      `json:"issue_number"`
+	BaseBranch  string   `json:"base_branch"` // default "main"
+
+	// PipelineID, when set, is used as the pipeline ID instead of generating a
+	// new one. The MCP server sets this so the detached worker writes state to
+	// the same file the caller was told to poll.
+	PipelineID string `json:"pipeline_id,omitempty"`
+
+	// Local repo checkout that worktrees fork from. Required.
+	RepoDir string `json:"repo_dir"`
+	// Parent dir for the new worktree. Default: parent of RepoDir.
+	WorktreeParent string `json:"worktree_parent,omitempty"`
+
+	// Per-step model aliases (e.g. "sonnet", "opus", "agent-sonnet-4-6"). Empty = account default.
+	PlanModel   string `json:"plan_model,omitempty"`
+	CodeModel   string `json:"code_model,omitempty"`
+	ReviewModel string `json:"review_model,omitempty"`
+	FixModel    string `json:"fix_model,omitempty"`
+
+	// Effort controls adaptive reasoning depth for Claude Code (low/medium/high/xhigh/max).
+	// A single Effort value applies to all stages; per-stage overrides take precedence.
+	Effort       string `json:"effort,omitempty"`
+	PlanEffort   string `json:"plan_effort,omitempty"`
+	CodeEffort   string `json:"code_effort,omitempty"`
+	ReviewEffort string `json:"review_effort,omitempty"`
+	FixEffort    string `json:"fix_effort,omitempty"`
+
+	// Loop bounds.
+	MaxReviewIterations int           `json:"max_review_iterations,omitempty"` // default 3
+	StageTimeout        time.Duration `json:"stage_timeout,omitempty"`         // default 60m per stage
+	Timeout             time.Duration `json:"timeout,omitempty"`               // default 4h pipeline-wide
+
+	// Rate-limit retry. When a stage hits a provider rate limit the worker
+	// sleeps for RateLimitBackoff (doubled each attempt) and retries up to
+	// RateLimitRetries times before marking the pipeline paused.
+	// Defaults: 5 retries, 3-minute initial backoff (→ 3, 6, 12, 24, 48 min).
+	RateLimitRetries int           `json:"rate_limit_retries,omitempty"`
+	RateLimitBackoff time.Duration `json:"rate_limit_backoff,omitempty"`
+
+	// Rules injection.
+	RulesDir  string `json:"rules_dir,omitempty"`
+	InjectAll bool   `json:"inject_all,omitempty"`
+
+	// Remove worktree on terminal state. Default false (keep for inspection).
+	RemoveWorktree bool `json:"remove_worktree,omitempty"`
+
+	// AutoCommitProviderChanges lets the orchestrator stage, commit, and push
+	// provider worktree changes after a successful code/fix stage. Default false.
+	AutoCommitProviderChanges bool `json:"auto_commit_provider_changes,omitempty"`
+
+	// Slack stores the originating Slack thread when this run was started from
+	// Slack intake. It is persisted into PipelineState for event rendering and
+	// command audit records.
+	Slack SlackThreadRef `json:"slack,omitempty"`
+
+	// Workspace identifies the workspace registry entry used for release policy
+	// resolution. It is optional for legacy plan/code/review runs.
+	Workspace string `json:"workspace,omitempty"`
+}
+
+// defaultConfig fills in zero-valued fields with their defaults.
+func defaultConfig(cfg *PipelineConfig) {
+	if cfg.BaseBranch == "" {
+		cfg.BaseBranch = "main"
+	}
+	cfg.Provider = normalizeProvider(cfg.Provider)
+	if cfg.MaxReviewIterations <= 0 {
+		cfg.MaxReviewIterations = 5
+	}
+	if cfg.StageTimeout <= 0 {
+		cfg.StageTimeout = 60 * time.Minute
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 4 * time.Hour
+	}
+	if cfg.RateLimitRetries <= 0 {
+		cfg.RateLimitRetries = 5
+	}
+	if cfg.RateLimitBackoff <= 0 {
+		cfg.RateLimitBackoff = 3 * time.Minute
+	}
+}
+
+func modelForStage(cfg PipelineConfig, stage string) string {
+	switch stage {
+	case "plan":
+		return cfg.PlanModel
+	case "code":
+		return cfg.CodeModel
+	case "review":
+		return cfg.ReviewModel
+	case "fix":
+		if cfg.FixModel != "" {
+			return cfg.FixModel
+		}
+		return cfg.CodeModel
+	}
+	return ""
+}
+
+func effortForStage(cfg PipelineConfig, stage string) string {
+	switch stage {
+	case "plan":
+		if cfg.PlanEffort != "" {
+			return cfg.PlanEffort
+		}
+	case "code":
+		if cfg.CodeEffort != "" {
+			return cfg.CodeEffort
+		}
+	case "review":
+		if cfg.ReviewEffort != "" {
+			return cfg.ReviewEffort
+		}
+	case "fix":
+		if cfg.FixEffort != "" {
+			return cfg.FixEffort
+		}
+		if cfg.CodeEffort != "" {
+			return cfg.CodeEffort
+		}
+	}
+	return cfg.Effort
+}
+
+func injectRules(prompt string, cfg PipelineConfig, _ string) string {
+	if cfg.RulesDir == "" {
+		return prompt
+	}
+	out, err := InjectRules(prompt, cfg.RulesDir, cfg.InjectAll)
+	if err != nil {
+		log.Printf("agent-pipeline-go: rules injection warning: %v", err)
+		return prompt
+	}
+	return out
+}
+
+// ---- prompt builders (adapted from cursor-go, local worktree context) ----
