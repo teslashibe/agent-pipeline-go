@@ -669,7 +669,57 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 		RemoveWorktree: s.RemoveWorktree, AutoCommitProviderChanges: s.AutoCommitProviderChanges,
 		StageTimeout: s.StageTimeout, Timeout: s.PipelineTimeout,
 	}
+	return applyIssueStackPipelineEnv(cfg)
+}
+
+func applyIssueStackPipelineEnv(cfg PipelineConfig) PipelineConfig {
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_PLAN_MODEL")); v != "" {
+		cfg.PlanModel = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_CODE_MODEL")); v != "" {
+		cfg.CodeModel = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_REVIEW_MODEL")); v != "" {
+		cfg.ReviewModel = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_FIX_MODEL")); v != "" {
+		cfg.FixModel = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_EFFORT")); v != "" {
+		cfg.Effort = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_PLAN_EFFORT")); v != "" {
+		cfg.PlanEffort = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_CODE_EFFORT")); v != "" {
+		cfg.CodeEffort = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_REVIEW_EFFORT")); v != "" {
+		cfg.ReviewEffort = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_FIX_EFFORT")); v != "" {
+		cfg.FixEffort = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_MAX_REVIEW_ITERATIONS")); v != "" {
+		if n, err := parsePositiveInt(v); err == nil {
+			cfg.MaxReviewIterations = n
+		}
+	}
 	return cfg
+}
+
+func parsePositiveInt(raw string) (int, error) {
+	n := 0
+	for _, ch := range raw {
+		if ch < '0' || ch > '9' {
+			return 0, fmt.Errorf("invalid integer %q", raw)
+		}
+		n = n*10 + int(ch-'0')
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("invalid integer %q", raw)
+	}
+	return n, nil
 }
 
 func (s IssueStackSupervisor) propagateBlockedDependents(stack *IssueStack, report *SupervisorReport, now time.Time) {
