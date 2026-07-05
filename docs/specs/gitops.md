@@ -1,0 +1,97 @@
+# GitOps spec — worktree/branch/PR, worker liveness, git/gh seams
+
+> **Living per-subsystem spec.** Current, code-verified behavior of git worktree,
+> branch, and PR operations; detached-worker liveness; and the overridable git/gh
+> side-effect seams. Read this before touching any `git`/`gh` call. Introduced by
+> [#138](https://github.com/teslashibe/agent-pipeline-go/issues/138); surface
+> classification stays in [`../cli-first-architecture.md`](../cli-first-architecture.md).
+
+## Purpose
+
+Git/GitHub operations are the load-bearing core (per the architecture contract).
+All `git`/`gh` side effects stay behind small overridable seams so tests run with
+no network, per the `AGENTS.md` guardrail.
+
+## Owning paths
+
+| Path | Responsibility |
+|---|---|
+| `worktree.go` | Worktree/branch create + cleanup, status/introspection, `CommitAndPush`; the `gitRun` seam. |
+| `github.go` | `GHClient` PR/branch/tag operations; the `ghRun` seam. |
+| `orchestration.go` | Intake-driven DAG that drives the above (see [`issue-stack.md`](./issue-stack.md)). |
+| `handoff_start.go` | Handoff entrypoint plumbing (`HandoffInput`, `AutoCommitProviderChanges`). |
+| `worker_start.go` (+ `_darwin`/`_linux`/`_other`) | Detached worker launch (`StartWorker`, `configureDetachedWorker`). |
+| `proc.go` | Worker liveness probe (`WorkerAlive`) and process-group kill. |
+
+## Worktree operations (`worktree.go`)
+
+- **Create:** `CreateWorktree` (`worktree.go:39`) runs `git worktree add -b
+  <branch> <path> <base>` after a best-effort `git fetch origin <base>:<base>`.
+  Branch name pattern `agent-<provider>-<issue>-<unix>`.
+- **Cleanup:** `(*Worktree).Remove` (`:77`) removes the worktree then `git branch
+  -D`; `(*Worktree).RemoveWorktreeOnly` (`:90`) runs `git worktree remove --force`,
+  leaves the branch intact (so branch deletion stays behind the merge gate), and
+  falls back to `os.RemoveAll`.
+- **Introspection (read-only):** `ListWorktrees`, `ListLocalBranches`,
+  `MergedBranches`, `LocalBranchExists`, `CurrentBranch`, `HasLocalChanges`,
+  `GitStatusShort`, `FetchBranchRefs`.
+
+## Branch / PR operations (`github.go`, `GHClient`)
+
+- **PR:** `OpenPR` (`:351`, `gh pr create [--draft]`), `ReadyPR` (`:381`, `gh pr
+  ready` — the draft→ready "refresh"), `MergePullRequest` (`:398`, `gh pr merge
+  --merge`, optional `--admin` gated by `AGENT_GH_ADMIN_MERGE`).
+- **Reads:** `GetPullRequestEvidence`, `GetDashboardPR`, `ListRecentPRs`,
+  `FetchDiff`, `CommentPR`.
+- **Branch/tag:** `EnsureBranchFromBase` (`:251`), `BranchExists`,
+  `BranchHasCommits`, `CompareBranch`, `DeleteRemoteBranch` (`:421`, gated),
+  `CreateTag`/`PushTag`.
+
+## Git/gh side-effect seam
+
+Every git/gh side effect routes through a single overridable package-level `var`,
+which is the concrete proof of the `AGENTS.md` guardrail (tests swap them out; no
+network in CI):
+
+- **`var gitRun = realGitRun`** (`worktree.go:333`) — `realGitRun` is
+  `exec.CommandContext(ctx, "git", …)` with a 60s timeout.
+- **`var ghRun = realGHRun`** (`github.go:739`) — `(*GHClient).run` dispatches
+  through `ghRun`; `realGHRun` is `exec.CommandContext(ctx, bin, …)` with a 60s
+  timeout.
+
+## Worker liveness (`proc.go`, `worker_start*.go`)
+
+- **Probe:** `WorkerAlive(pid)` (`proc.go:14`, `darwin || linux`) → `processAlive`
+  via `os.FindProcess` + `Signal(syscall.Signal(0))` (existence probe); ESRCH →
+  false, permission error → treated as alive. Read-only and best-effort (PID reuse
+  caveat noted in code). Consumed by the stack supervisor's `recoverRuns` — see
+  [`issue-stack.md`](./issue-stack.md).
+- **Kill:** `killProcessGroup(pid)` (`proc.go:40`) sends SIGTERM to the negative
+  pgid.
+- **Detached launch:** `StartWorker` (`worker_start.go:19`) calls
+  `configureDetachedWorker` (sets `SysProcAttr{Setpgid: true}` on darwin/linux;
+  no-op elsewhere) then `cmd.Process.Release()`. The setpgid group leadership is
+  what lets `killProcessGroup` reap the worker's git/gh/provider children.
+
+## Hook contract
+
+The infrastructure git operations inside worktree lifecycle are **fail-open**:
+the `CreateWorktree` fetch (`worktree.go:62`) and the removals in
+`Remove`/`RemoveWorktreeOnly` discard errors (`_`) — a failed fetch or leftover
+worktree never aborts the run. This is the fail-open half of the hook contract.
+
+**Auto-commit is the exception — it is fail-CLOSED in current code.** Auto-commit
+is an opt-in handoff fallback (`pipeline.go:1185-1200`) gated by
+`cfg.AutoCommitProviderChanges` (env `AGENT_AUTO_COMMIT_PROVIDER_CHANGES=="true"`),
+running `CommitAndPush` (`worktree.go:316`: `git add -A` → `git commit` → `git push
+-u origin HEAD`). If the worktree is dirty and auto-commit is disabled the stage
+returns `dirtyWorktreeHandoffError`; if enabled but `CommitAndPush` errors, or the
+tree is still dirty afterward, the stage returns an error and the pipeline stops.
+It does **not** silently continue. This is the fail-closed handoff gate
+`ensureRemoteBranchReady` described in [`state-machine.md`](./state-machine.md).
+
+> **Planned change (epic #137):** the sprint issue frames auto-commit as a
+> fail-open infrastructure hook alongside cleanup, but the current code fails the
+> stage on a commit error (fail-closed). This spec documents the code-verified
+> behavior; if a sprint ticket reclassifies auto-commit to genuinely fail-open,
+> update this section and [`state-machine.md`](./state-machine.md) together.

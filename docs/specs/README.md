@@ -1,42 +1,55 @@
-# agent-pipeline-specs
+# agent-pipeline-go specs
 
-> **Historical — not the current source of truth.** These are the original
-> build specs, kept for traceability to the tracking epic. They are **superseded
-> by [`../cli-first-architecture.md`](../cli-first-architecture.md)** for current
-> direction; where the two disagree, the architecture contract wins. For the
-> current operator path start at the docs landing page,
-> [`../README.md`](../README.md). Do not treat the specs below as current
-> direction.
+> **Living per-subsystem specs.** Each spec below describes current,
+> code-verified behavior of one subsystem and is bidirectionally mapped to its
+> owning files. Read the relevant spec — "what should this do" and "where does it
+> live" — before touching a subsystem. Introduced by
+> [#138](https://github.com/teslashibe/agent-pipeline-go/issues/138) (root node
+> of the sprint DAG under epic
+> [#137](https://github.com/teslashibe/agent-pipeline-go/issues/137)).
+>
+> The architecture doc [`../cli-first-architecture.md`](../cli-first-architecture.md)
+> remains the **surface-classification contract** (what is primary/optional/
+> deferred); these specs are the **per-subsystem design contract**. Where the two
+> touch the same subsystem they agree; where a sprint change is planned it is
+> marked **Planned change** inline referencing the sprint ticket.
+
+## Living specs index
+
+| Spec | Owning paths | Purpose |
+|---|---|---|
+| [`state-machine.md`](./state-machine.md) | `pipeline.go`, `state.go`, `state_transitions.go`, `pipeline_events.go`, `pipeline_commands.go`, `issue_stack.go` | Pipeline + stack/node states, transitions, and the invariant meanings of blocked/failed/manual_review/recovered/completed/cancelled. |
+| [`issue-stack.md`](./issue-stack.md) | `issue_stack.go`, `issue_stack_service.go`, `issue_stack_supervisor.go`, `issue_stack_store.go`, `issue_stack_final_branch.go`, `issue_stack_errors.go`, `orchestration.go` | DAG orchestration, the idempotent reconcile tick, and supervisor responsibilities. |
+| [`review-verdict.md`](./review-verdict.md) | `pipeline.go`, `provider.go`, `pipeline_events.go`, `state_transitions.go` | Verdict parse/repair contract; manual_review = evidence-based human recovery, never silent success. |
+| [`provider.md`](./provider.md) | `provider.go`, `pipeline.go`, `issue_stack_supervisor.go`, `cmd/agent-mcp/main.go` | Provider seam, per-stage model/effort resolution, and `AGENT_STACK_*` env overrides. |
+| [`gitops.md`](./gitops.md) | `worktree.go`, `github.go`, `orchestration.go`, `handoff_start.go`, `worker_start*.go`, `proc.go` | Worktree/branch/PR operations, worker liveness, and the git/gh side-effect seams. |
+| [`cleanup-validation.md`](./cleanup-validation.md) | `cleanup.go`, `preflight.go`, `branch_validation.go`, `branch_validation_store.go`, `final_validation.go`, `cmd/agent-stack` | Cleanup, preflight, and final branch validation. |
+
+## Hook contract (shared invariant)
+
+All specs share one contract: **infrastructure hooks are fail-open; agent stages
+are fail-closed.** Fail-open infrastructure hooks are the worktree fetch/removal
+([`gitops.md`](./gitops.md)) and cleanup ([`cleanup-validation.md`](./cleanup-validation.md)).
+Fail-closed agent stages stop the run on error — an unparsable review verdict lands
+in `manual_review` ([`review-verdict.md`](./review-verdict.md),
+[`state-machine.md`](./state-machine.md)). One code-verified nuance: auto-commit is
+currently fail-**closed**, not fail-open — see
+[`gitops.md`](./gitops.md#hook-contract).
+
+## Historical build specs (traceability, not current direction)
+
+Separate from the living specs above, the numbered files
+[`01-…`](./01-codegen-codex-preset.md)–[`08-…`](./08-qa-runtime-agent-team.md) and
+[`EPIC.md`](./EPIC.md) are the **original GitHub-issue build specs** that describe
+how the multi-provider pipeline was first built. They are kept for traceability to
+the tracking epic and are **not** the source of truth for current behavior — for
+current behavior read the living specs above.
 
 GitHub-issue build specs for turning the Claude-only `claude-go` pipeline into a
 **multi-platform** (Claude / Codex / Gemini / OpenCode) autonomous dev pipeline.
+Each was written to be fed, one issue at a time, into the `claude-go` pipeline.
 
-These are written to be fed, one issue at a time, into the `claude-go` pipeline
-running **Opus 4.8 at high effort** (`claude_pipeline_run`). Each issue is
-self-contained, has numbered steps, code sketches, exact verified CLI flags, a
-test plan, and a checklist of acceptance criteria the review stage can verify.
-
-## Architecture (decided)
-
-Three layers, **refactor not replicate**:
-
-```
-single multi-provider MCP server   (provider chosen per-call)
-        │
-agent-pipeline-go  (NEW pkg)  plan→code→review/fix→PR, worktree, gh, rules, state, resume
-        │  depends on codegen.Agent
-codegen-go (EXISTING)  →  ClaudeCode | Codex | Gemini | OpenCode presets
-```
-
-- `codegen-go` already exists and already wraps coding-CLIs behind one `Agent`
-  interface (`Run`, `RunJSON`, `Stream`). We add first-class presets for the
-  three new CLIs (issues 1–3).
-- `claude-go`'s pipeline/worktree/github/rules/state/proc/worker are ~80%
-  provider-agnostic already. We extract them into a new `agent-pipeline-go`
-  package that drives any `codegen.Agent` (issue 4).
-- No duplication: one pipeline, four backends.
-
-## Verified CLI facts (probed 2026-06-21 on this host)
+### Verified CLI facts (probed 2026-06-21 on this host)
 
 | CLI | Ver | Non-interactive | Model | Auto-approve / read-only | JSON |
 |---|---|---|---|---|---|
@@ -45,43 +58,10 @@ codegen-go (EXISTING)  →  ClaudeCode | Codex | Gemini | OpenCode presets
 | `gemini` | 0.47.0 | `gemini -p` (stdin appended) | `-m` | `--approval-mode yolo\|auto_edit` / `--approval-mode plan` (read-only) ; `--skip-trust` | `-o json\|stream-json\|text` |
 | `opencode` | 1.17.9 | `opencode run [msg]` | `-m provider/model` | `--dangerously-skip-permissions` / prompt-enforced | `--format json` ; `--variant high\|max` |
 
-All four: prompt-on-stdin (verify per CLI), a model flag, an auto-approve mode,
-a JSON output mode. They map cleanly onto `codegen.Agent`.
-
-## Build order & dependencies
+### Historical build order
 
 1. **Issue 01** — codegen-go: Codex preset
 2. **Issue 02** — codegen-go: Gemini preset
 3. **Issue 03** — codegen-go: OpenCode preset
-   - 01–03 target the **same repo** (`codegen-go`) and each edits the shared
-     `NewAgent` factory + README table. Run them **sequentially** (or expect a
-     trivial merge on `agent.go`'s switch and the README presets table).
 4. **Issue 04** — agent-pipeline-go: generic pipeline + multi-provider MCP server
-   - Depends on a tagged `codegen-go` that includes 01–03.
 5. **Issue 37** — agent-pipeline-go: supervisor agent for queue orchestration and recovery
-   - Runs after Slack callback/control issues and before the E2E harness so the
-     harness validates supervised Slack-to-done, not only isolated workers.
-
-## Feeding into claude-go
-
-Each file below is a ready-to-paste GitHub issue body. Create them with:
-
-```bash
-# codegen-go issues
-gh issue create -R teslashibe/codegen-go \
-  --title "$(sed -n 's/^# //p' 01-codegen-codex-preset.md | head -1)" \
-  --body-file 01-codegen-codex-preset.md
-# ...repeat for 02, 03
-
-# agent-pipeline-go issue (create the repo first, see issue 04)
-gh issue create -R teslashibe/agent-pipeline-go \
-  --title "Bootstrap agent-pipeline-go: generic multi-provider pipeline + MCP" \
-  --body-file 04-agent-pipeline-go.md
-```
-
-Then run the pipeline per issue:
-
-```
-claude_pipeline_run(repo="teslashibe/codegen-go", issue_number=<N>,
-                    code_model="opus", review_model="opus", effort="high")
-```
