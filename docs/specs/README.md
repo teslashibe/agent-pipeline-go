@@ -22,7 +22,7 @@
 | [`issue-stack.md`](./issue-stack.md) | `issue_stack.go`, `issue_stack_service.go`, `issue_stack_supervisor.go`, `issue_stack_store.go`, `issue_stack_final_branch.go`, `issue_stack_errors.go`, `orchestration.go` | DAG orchestration, the idempotent reconcile tick, and supervisor responsibilities. |
 | [`review-verdict.md`](./review-verdict.md) | `pipeline.go`, `provider.go`, `pipeline_events.go`, `state_transitions.go` | Verdict parse/repair contract; manual_review = evidence-based human recovery, never silent success. |
 | [`provider.md`](./provider.md) | `provider.go`, `pipeline.go`, `issue_stack_supervisor.go`, `cmd/agent-mcp/main.go` | Provider seam, per-stage model/effort resolution, and `AGENT_STACK_*` env overrides. |
-| [`gitops.md`](./gitops.md) | `worktree.go`, `github.go`, `orchestration.go`, `handoff_start.go`, `worker_start*.go`, `proc.go` | Worktree/branch/PR operations, worker liveness, and the git/gh side-effect seams. |
+| [`gitops.md`](./gitops.md) | `internal/gitops/` (`worktree.go`, `github.go`, `worker_start*.go`, `proc.go`), `orchestration.go`, `handoff_start.go` (core) | Worktree/branch/PR operations, worker liveness, and the git/gh side-effect seams. |
 | [`cleanup-validation.md`](./cleanup-validation.md) | `cleanup.go`, `preflight.go`, `branch_validation.go`, `branch_validation_store.go`, `final_validation.go`, `cmd/agent-stack` | Cleanup, preflight, and final branch validation. |
 | [`retry-strategy.md`](./retry-strategy.md) | `retry.go`, `pipeline.go` | Provider-failure taxonomy (rate-limit / transient / deterministic / auth) and capped exponential backoff with full jitter (#141). |
 
