@@ -316,6 +316,21 @@ func defaultServiceFactory(stateDir string) stackService {
 			svc.Timeout = time.Duration(secs) * time.Second
 		}
 	}
+	// AGENT_STACK_STAGE_TIMEOUT_SECONDS bounds provider stages; unset falls back
+	// to DefaultIssueStackStageTimeout.
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_STAGE_TIMEOUT_SECONDS")); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+			svc.StageTimeout = time.Duration(secs) * time.Second
+		}
+	}
+	// AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS bounds the final-validation review
+	// as its own class (default >= 30m). It must never be sized to a reconcile
+	// tick or the review is SIGKILLed mid-run (#172).
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS")); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+			svc.FinalReviewTimeout = time.Duration(secs) * time.Second
+		}
+	}
 	return svc
 }
 

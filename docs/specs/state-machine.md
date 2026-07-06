@@ -65,8 +65,17 @@ mapped by `pipelineStageName` (`pipeline_events.go:297`).
 ## Stack and node states
 
 Stack status (`issue_stack.go:13-20`, `IssueStack.Status`): `pending`, `running`,
-`completed`, `blocked`, `failed`, `cancelled`. Terminal: completed/blocked/failed/
-cancelled (`isTerminalIssueStackStatus`).
+`validating`, `completed`, `blocked`, `failed`, `cancelled`. Terminal: completed/
+blocked/failed/cancelled (`isTerminalIssueStackStatus`). `validating` is
+**non-terminal**: it is entered once all child nodes have merged but final
+validation has not yet reached a terminal phase.
+
+Lifecycle: `pending → running → validating → completed | blocked`. A stack leaves
+`running` only when every child node is terminal; it then stays `validating`
+(never straight to `completed`) until the final-validation phase reaches
+`production_ready` (→ `completed`) or `blocked` (→ `blocked`). This guarantees a
+reconcile loop keyed on stack status never exits before final validation runs
+(#172).
 
 Node status (`issue_stack.go:22-28`, `IssueStackNode.Status`): `pending`,
 `running`, `completed`, `blocked`, `failed`. Terminal: completed/blocked/failed
@@ -98,9 +107,19 @@ stack/node `manual_review` — `manual_review` is a pipeline-only status.
   correction (newer branch commits observed at handoff) is marked
   `Invalidated` rather than silently trusted (#135). This is the only exit from
   `manual_review`.
+- **validating** — **Stack-only, non-terminal.** Entered once all child nodes have
+  merged but final validation has not reached a terminal phase. Set by
+  `applyFinalValidationPhase` (`state_transitions.go`) for a `nil` final validation
+  (not yet initialized) and for every non-terminal phase (`child_nodes`,
+  `final_validation`, `follow_up`, `final_pr`). Distinct from `running` (active
+  child-node work) so the validation phase is observable, and distinct from
+  `completed` so a status-keyed reconcile loop keeps ticking until validation
+  finishes. Never stamps `CompletedAt`. (#172)
 - **completed** — Terminal success. Pipeline: `finish()` sets it with stage `done`
-  after a verdict with `AllMet == true`. Stack: set when final validation phase is
-  `production_ready` (or no final validation), stamping `CompletedAt`.
+  after a verdict with `AllMet == true`. Stack: set **only** when the final
+  validation phase is `production_ready`, stamping `CompletedAt`. A stack whose
+  nodes have all merged but whose validation has not yet reached `production_ready`
+  is `validating`, never `completed` (#172).
 - **cancelled** — Operator/context cancellation. Pipeline: `cancelled()` closure,
   `DiskStore.Cancel` (only from running/empty), or `PipelineCommandCancel`. Stack:
   `CancelIssueStack` (idempotent-guarded); `updateIssueStackStatus` refuses to
@@ -153,8 +172,27 @@ Invariants:
 - Terminal success = `completed` OR `recovered` only (`pipelineIsTerminalSuccess`).
 - `manual_review`, `failed`, `cancelled`, `paused`, `running` are never success.
 - Stack status derivation precedence (`updateIssueStackStatus`): cancelled is
-  sticky → allCompleted → (final-validation phase) → failed → blocked → running →
-  pending.
+  sticky → allCompleted → (final-validation phase → `validating` unless
+  `production_ready`/`blocked`) → failed → blocked → running → pending.
+
+## Reconcile timeout classes (#172)
+
+Long-running stack operations are bounded by their own timeout class so a
+tick-sized global timeout can never SIGKILL a multi-minute review. Each class has
+a built-in default, a policy override (`SupervisorPolicy.Timeouts`), and an env
+override (env wins over policy, policy wins over the default):
+
+| Class | Bounds | Default | Env override | Policy field |
+| --- | --- | --- | --- | --- |
+| tick | one reconcile tick (git/gh ops, state writes) | 5s | `AGENT_STACK_TIMEOUT_SECONDS` | `timeouts.tick_seconds` |
+| stage | a provider stage of a child node | 30m | `AGENT_STACK_STAGE_TIMEOUT_SECONDS` | `timeouts.stage_seconds` |
+| final review | the final-validation QA + review | 30m (clamped ≥ 30m) | `AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS` | `timeouts.final_review_seconds` |
+
+`IssueStackSupervisor.reconcileFinalValidation` runs final validation under a
+context derived from the **parent** context (operator cancellation / process
+shutdown) with the final-review deadline — deliberately detached from the
+tick-bounded reconcile context so the tick timeout never cancels the review, while
+an operator cancel still stops a stuck review.
 
 ## Fail-closed contract for agent stages
 

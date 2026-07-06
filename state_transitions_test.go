@@ -510,7 +510,7 @@ func TestApplyFinalValidationPhaseMapping(t *testing.T) {
 		}
 	})
 
-	t.Run("follow-up runs and clears blocking/completed", func(t *testing.T) {
+	t.Run("follow-up validates and clears blocking/completed", func(t *testing.T) {
 		t.Parallel()
 		completed := now
 		stack := &IssueStack{
@@ -519,19 +519,74 @@ func TestApplyFinalValidationPhaseMapping(t *testing.T) {
 			FinalValidation: &IssueStackFinalValidation{Phase: IssueStackFinalPhaseFollowUp},
 		}
 		applyFinalValidationPhase(stack, now)
-		if stack.Status != IssueStackStatusRunning || stack.BlockingReason != "" || stack.CompletedAt != nil {
+		// Non-terminal validation phases map to validating (not completed), so a
+		// status-keyed loop keeps ticking until production_ready (#172).
+		if stack.Status != IssueStackStatusValidating || stack.BlockingReason != "" || stack.CompletedAt != nil {
 			t.Fatalf("stack = %#v", stack)
 		}
 	})
 
-	t.Run("nil final validation completes", func(t *testing.T) {
+	t.Run("nil final validation stays validating until initialized", func(t *testing.T) {
 		t.Parallel()
 		stack := &IssueStack{}
 		applyFinalValidationPhase(stack, now)
-		if stack.Status != IssueStackStatusCompleted || stack.CompletedAt == nil {
+		// All nodes merged but validation not yet run: never completed (#172).
+		if stack.Status != IssueStackStatusValidating || stack.CompletedAt != nil {
 			t.Fatalf("stack = %#v", stack)
 		}
 	})
+}
+
+// TestAllNodesMergedStaysValidatingUntilProductionReady is the AC 1 table: once
+// every child node has merged, the stack status must never be completed until the
+// final-validation phase reaches production_ready. Any non-terminal phase (or no
+// validation yet) maps to the non-terminal validating status so a status-keyed
+// reconcile loop keeps ticking (#172).
+func TestAllNodesMergedStaysValidatingUntilProductionReady(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+
+	mergedNodes := []IssueStackNode{
+		{ID: "a", Status: IssueStackNodeCompleted},
+		{ID: "b", Status: IssueStackNodeCompleted},
+	}
+
+	cases := []struct {
+		name       string
+		validation *IssueStackFinalValidation
+		wantStatus string
+	}{
+		{name: "validation not yet initialized", validation: nil, wantStatus: IssueStackStatusValidating},
+		{name: "child_nodes phase", validation: &IssueStackFinalValidation{Phase: IssueStackFinalPhaseChildNodes}, wantStatus: IssueStackStatusValidating},
+		{name: "validation phase", validation: &IssueStackFinalValidation{Phase: IssueStackFinalPhaseValidation}, wantStatus: IssueStackStatusValidating},
+		{name: "follow_up phase", validation: &IssueStackFinalValidation{Phase: IssueStackFinalPhaseFollowUp}, wantStatus: IssueStackStatusValidating},
+		{name: "blocked phase", validation: &IssueStackFinalValidation{Phase: IssueStackFinalPhaseBlocked}, wantStatus: IssueStackStatusBlocked},
+		{name: "production_ready completes", validation: &IssueStackFinalValidation{Phase: IssueStackFinalPhaseProductionReady}, wantStatus: IssueStackStatusCompleted},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stack := &IssueStack{
+				Nodes:           append([]IssueStackNode(nil), mergedNodes...),
+				FinalValidation: tc.validation,
+			}
+			updateIssueStackStatus(stack, now)
+			if stack.Status != tc.wantStatus {
+				t.Fatalf("status = %q, want %q", stack.Status, tc.wantStatus)
+			}
+			if tc.wantStatus != IssueStackStatusCompleted && stack.Status == IssueStackStatusCompleted {
+				t.Fatalf("stack completed before production_ready")
+			}
+			if tc.wantStatus == IssueStackStatusCompleted && stack.CompletedAt == nil {
+				t.Fatalf("completed status without CompletedAt stamp")
+			}
+			if tc.wantStatus == IssueStackStatusValidating && stack.CompletedAt != nil {
+				t.Fatalf("validating status must not stamp CompletedAt")
+			}
+		})
+	}
 }
 
 // TestPipelineStateJSONRoundTripPreservesHumanReadableFields proves the refactor

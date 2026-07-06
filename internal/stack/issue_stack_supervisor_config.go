@@ -148,7 +148,7 @@ func (m IssueStackGitBranchManager) EnsureFeatureBranch(ctx context.Context, rep
 	return gh.EnsureBranchFromBase(ctx, repo, baseBranch, featureBranch)
 }
 
-func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, timeout time.Duration) IssueStackSupervisor {
+func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, timeouts issueStackTimeouts) IssueStackSupervisor {
 	pipelineStore := NewDiskStore()
 	gh := NewGH("")
 	worker := IssueStackDefaultWorkerStarter{}
@@ -161,14 +161,19 @@ func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, ti
 		Store: store, BranchManager: IssueStackGitBranchManager{GitHub: gh}, FinalBranchPreparer: finalBranchPreparer, GitHub: NewGitHubEvidenceClient(gh),
 		PipelineStore: pipelineStore, Starter: IssueStackDiskPipelineStarter{Store: pipelineStore, Worker: worker},
 		WorkerStarter: worker, FinalValidator: IssueStackFinalValidationService{
-			QARunner:       DefaultIssueStackFinalQARunner{RepoDir: repoDir, Timeout: timeout},
-			Reviewer:       ProviderIssueStackFinalReviewer{RepoDir: repoDir, StageTimeout: timeout},
+			// Final validation's QA lanes and provider review run under the
+			// final-review timeout class, not the tick timeout: a multi-minute
+			// review must never be SIGKILLed by a tick-sized bound (#172).
+			QARunner:       DefaultIssueStackFinalQARunner{RepoDir: repoDir, Timeout: timeouts.FinalReview},
+			Reviewer:       ProviderIssueStackFinalReviewer{RepoDir: repoDir, StageTimeout: timeouts.FinalReview},
 			GitHub:         issueStackFinalGHClient{GH: gh},
 			BranchPreparer: finalValidationBranchPreparer{RepoDir: repoDir},
 			Store:          store,
 			RepoDir:        repoDir,
-			StageTimeout:   timeout,
-		}, Operator: providerOperatorInvoker{}, Now: now, Timeout: timeout,
+			StageTimeout:   timeouts.FinalReview,
+		}, Operator: providerOperatorInvoker{}, Now: now, Timeout: timeouts.Tick,
+		StageTimeout:              timeouts.Stage,
+		FinalReviewTimeout:        timeouts.FinalReview,
 		RepoDir:                   repoDir,
 		WorktreeParent:            strings.TrimSpace(os.Getenv("AGENT_WORKTREE_PARENT")),
 		RulesDir:                  strings.TrimSpace(os.Getenv("AGENT_RULES_DIR")),

@@ -153,6 +153,21 @@ validator. Final phases (`issue_stack.go:53-60`): `child_nodes → final_validat
 → follow_up → final_pr → production_ready | blocked`. See
 [`cleanup-validation.md`](./cleanup-validation.md) for final validation itself.
 
+While final validation runs — from all-nodes-merged until a terminal phase — the
+stack status is **`validating`** (non-terminal), not `completed`: the stack reaches
+`completed` only once the phase is `production_ready`, and `blocked` once the phase
+is `blocked`. This keeps status-keyed reconcile loops ticking through validation
+(#172; see [`state-machine.md`](./state-machine.md)).
+
+Final validation is bounded by the **final-review timeout class**, not the
+reconcile tick timeout: `reconcileFinalValidation` detaches the review onto a
+context sized by `FinalReviewTimeout` (default ≥ 30m) derived from the parent
+context, so a multi-minute review is never SIGKILLed by a tick-sized bound but an
+operator cancel still stops it. The three timeout classes (tick / stage / final
+review) each carry a default, a `SupervisorPolicy.Timeouts` override, and an
+`AGENT_STACK_*_TIMEOUT_SECONDS` env override — see the timeout-classes table in
+[`state-machine.md`](./state-machine.md).
+
 ## Store / persistence separation
 
 `IssueStackStore { WriteState; ReadState }` isolates persistence.
@@ -180,7 +195,10 @@ interval until the stack reaches a terminal status, then exits with a
 status-mapped code (`superviseExitCode`: 0 completed, 1 failed, 2 blocked,
 3 cancelled). Unlike `isTerminalIssueStackStatus`, **blocked is not terminal for
 the daemon** (`superviseShouldKeepTicking`): a blocked stack keeps ticking so
-escalation can notify and a manual fix is picked up on the next tick. Shutdown is
+escalation can notify and a manual fix is picked up on the next tick. `validating`
+is likewise non-terminal, so the daemon keeps ticking until final validation
+reaches `production_ready`/`blocked` — the loop never exits before validation runs
+(#172). Shutdown is
 graceful — `superviseSignalCtx` wires SIGTERM/SIGINT so an in-flight tick finishes
 and `Store.WriteState` (atomic temp + rename) completes before exit, leaving valid,
 resumable state. The sleep/clock/rand seams (`superviseSleep`, `superviseRand`) are
