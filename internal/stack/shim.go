@@ -134,6 +134,7 @@ const (
 	IssueStackStatusCompleted           = pipeline.IssueStackStatusCompleted
 	IssueStackStatusFailed              = pipeline.IssueStackStatusFailed
 	IssueStackStatusRunning             = pipeline.IssueStackStatusRunning
+	IssueStackStatusValidating          = pipeline.IssueStackStatusValidating
 	PipelineApprovalApproved            = pipeline.PipelineApprovalApproved
 	PipelineStatusCancelled             = pipeline.PipelineStatusCancelled
 	PipelineStatusCompleted             = pipeline.PipelineStatusCompleted

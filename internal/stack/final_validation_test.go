@@ -212,8 +212,8 @@ func TestFinalValidationConcreteFindingCreatesFollowUpAndRerunsAfterCompletion(t
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
 		t.Fatalf("first ReconcileFinalValidation: %v", err)
 	}
-	if stack.Status != IssueStackStatusRunning || len(stack.Nodes) != 3 {
-		t.Fatalf("status=%s nodes=%d, want running with follow-up", stack.Status, len(stack.Nodes))
+	if stack.Status != IssueStackStatusValidating || len(stack.Nodes) != 3 {
+		t.Fatalf("status=%s nodes=%d, want validating with follow-up", stack.Status, len(stack.Nodes))
 	}
 	finding := stack.FinalValidation.Findings[0]
 	if finding.Status != IssueStackFinalFindingTicketed || finding.IssueRef != "teslashibe/agent-pipeline-go#120" {

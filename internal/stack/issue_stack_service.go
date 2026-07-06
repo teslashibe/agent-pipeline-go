@@ -9,7 +9,16 @@ import (
 )
 
 const (
+	// DefaultIssueStackTimeout bounds a single reconcile tick (git/gh ops, state
+	// writes). It is deliberately short because a tick is polled repeatedly.
 	DefaultIssueStackTimeout = 5 * time.Second
+	// DefaultIssueStackStageTimeout bounds a provider stage (plan/build/review of
+	// a child node) — minutes, not seconds.
+	DefaultIssueStackStageTimeout = 30 * time.Minute
+	// DefaultIssueStackFinalReviewTimeout bounds the final-validation review,
+	// which can take 5+ minutes for a large diff. It must never be sized to a
+	// reconcile tick or the review is SIGKILLed mid-run (#172).
+	DefaultIssueStackFinalReviewTimeout = 30 * time.Minute
 )
 
 type IssueStackStore interface {
@@ -18,9 +27,15 @@ type IssueStackStore interface {
 }
 
 type IssueStackService struct {
-	Store   IssueStackStore
-	Now     func() time.Time
-	Timeout time.Duration
+	Store IssueStackStore
+	Now   func() time.Time
+	// Timeout is the tick timeout class: it bounds a single reconcile tick and
+	// the boundedContext derived from it. StageTimeout and FinalReviewTimeout are
+	// the longer per-operation classes wired into provider stages and the final
+	// review respectively (#172).
+	Timeout            time.Duration
+	StageTimeout       time.Duration
+	FinalReviewTimeout time.Duration
 }
 
 type IssueStackSubmitRequest struct {
@@ -181,7 +196,7 @@ func (s IssueStackService) Reconcile(ctx context.Context, stackID string) (Issue
 	if stack.Status == IssueStackStatusCancelled {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
 	}
-	supervisor := defaultIssueStackSupervisor(s.Store, s.Now, s.Timeout)
+	supervisor := defaultIssueStackSupervisor(s.Store, s.Now, s.timeouts())
 	return supervisor.Reconcile(ctx, stack.StackID)
 }
 
@@ -204,6 +219,31 @@ func (s IssueStackService) read(ctx context.Context, stackID string) (*IssueStac
 	}
 	sortIssueStackState(stack)
 	return stack, nil
+}
+
+// issueStackTimeouts bundles the three per-operation timeout classes so they can
+// be resolved once (env/policy override -> built-in default) and threaded into the
+// supervisor and its collaborators together.
+type issueStackTimeouts struct {
+	Tick        time.Duration
+	Stage       time.Duration
+	FinalReview time.Duration
+}
+
+// timeouts resolves the per-class timeouts, falling back to the built-in defaults
+// when a class was not configured.
+func (s IssueStackService) timeouts() issueStackTimeouts {
+	t := issueStackTimeouts{Tick: s.Timeout, Stage: s.StageTimeout, FinalReview: s.FinalReviewTimeout}
+	if t.Tick <= 0 {
+		t.Tick = DefaultIssueStackTimeout
+	}
+	if t.Stage <= 0 {
+		t.Stage = DefaultIssueStackStageTimeout
+	}
+	if t.FinalReview <= 0 {
+		t.FinalReview = DefaultIssueStackFinalReviewTimeout
+	}
+	return t
 }
 
 func (s IssueStackService) boundedContext(ctx context.Context) (context.Context, context.CancelFunc) {
