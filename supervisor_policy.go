@@ -52,14 +52,19 @@ type SupervisorEscalationPolicy struct {
 	Mention           string `json:"mention,omitempty" yaml:"mention,omitempty"`
 }
 
-// SupervisorOperatorPolicy governs the operator (supervise daemon) settings.
+// SupervisorOperatorPolicy governs the agent-operator recovery step (issue
+// #156) and the supervise-daemon settings. In act mode the supervisor validates
+// operator decisions against Authority and executes them; in advise mode it
+// only records the diagnosis.
 type SupervisorOperatorPolicy struct {
-	Mode      string   `json:"mode" yaml:"mode"`
-	Authority []string `json:"authority,omitempty" yaml:"authority,omitempty"`
-	Budget    string   `json:"budget,omitempty" yaml:"budget,omitempty"`
-	Provider  string   `json:"provider,omitempty" yaml:"provider,omitempty"`
-	Model     string   `json:"model,omitempty" yaml:"model,omitempty"`
-	Effort    string   `json:"effort,omitempty" yaml:"effort,omitempty"`
+	Mode            string   `json:"mode" yaml:"mode"`
+	Authority       []string `json:"authority,omitempty" yaml:"authority,omitempty"`
+	Budget          string   `json:"budget,omitempty" yaml:"budget,omitempty"`
+	ActionsPerNode  int      `json:"actions_per_node,omitempty" yaml:"actions_per_node,omitempty"`
+	ActionsPerStack int      `json:"actions_per_stack,omitempty" yaml:"actions_per_stack,omitempty"`
+	Provider        string   `json:"provider,omitempty" yaml:"provider,omitempty"`
+	Model           string   `json:"model,omitempty" yaml:"model,omitempty"`
+	Effort          string   `json:"effort,omitempty" yaml:"effort,omitempty"`
 }
 
 // SupervisorCleanupPolicy governs post-merge / post-stack cleanup. In this
@@ -87,7 +92,18 @@ const (
 // Operator mode values.
 const (
 	SupervisorOperatorModeOff    = "off"
+	SupervisorOperatorModeAdvise = "advise"
+	SupervisorOperatorModeAct    = "act"
 	SupervisorOperatorModeDaemon = "daemon"
+)
+
+// Operator provider/model/effort defaults (issue #156): claude/opus/high.
+const (
+	DefaultOperatorProvider        = "claude"
+	DefaultOperatorModel           = "opus"
+	DefaultOperatorEffort          = "high"
+	DefaultOperatorActionsPerNode  = 3
+	DefaultOperatorActionsPerStack = 10
 )
 
 // Cleanup values.
@@ -132,6 +148,21 @@ func (p *SupervisorPolicy) Normalize() {
 	}
 	if strings.TrimSpace(p.Operator.Mode) == "" {
 		p.Operator.Mode = SupervisorOperatorModeOff
+	}
+	if strings.TrimSpace(p.Operator.Provider) == "" {
+		p.Operator.Provider = DefaultOperatorProvider
+	}
+	if strings.TrimSpace(p.Operator.Model) == "" {
+		p.Operator.Model = DefaultOperatorModel
+	}
+	if strings.TrimSpace(p.Operator.Effort) == "" {
+		p.Operator.Effort = DefaultOperatorEffort
+	}
+	if p.Operator.ActionsPerNode <= 0 {
+		p.Operator.ActionsPerNode = DefaultOperatorActionsPerNode
+	}
+	if p.Operator.ActionsPerStack <= 0 {
+		p.Operator.ActionsPerStack = DefaultOperatorActionsPerStack
 	}
 	// A fresh cleanup block (both mode fields empty) has never been persisted,
 	// so we apply the full defaults including FinalPRClosesIssues=true. Once
@@ -240,6 +271,16 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 	}
 	if v := envTrim("AGENT_STACK_OPERATOR_BUDGET"); v != "" {
 		p.Operator.Budget = v
+	}
+	if v := envTrim("AGENT_STACK_OPERATOR_ACTIONS_PER_NODE"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.Operator.ActionsPerNode = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_OPERATOR_ACTIONS_PER_STACK"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.Operator.ActionsPerStack = n
+		}
 	}
 	if v := envTrim("AGENT_STACK_OPERATOR_PROVIDER"); v != "" {
 		p.Operator.Provider = v

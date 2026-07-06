@@ -31,12 +31,14 @@ escalation:
   channel: ""               # escalation channel (optional)
   mention: ""               # escalation mention/handle (optional)
 operator:
-  mode: off                 # off | daemon — supervise-daemon mode
-  authority: []             # granted authority tokens (optional)
+  mode: off                 # off | advise | act | daemon — agent-operator recovery mode
+  authority: []             # granted action tokens (empty = full default runbook set)
   budget: ""                # operator budget (optional)
-  provider: ""              # operator provider override (optional)
-  model: ""                 # operator model override (optional)
-  effort: ""                # operator effort override (optional)
+  actions_per_node: 3       # max operator actions per node before escalation
+  actions_per_stack: 10     # max operator actions per stack before escalation
+  provider: claude          # operator provider (default claude)
+  model: opus               # operator model (default opus)
+  effort: high              # operator effort (default high)
 cleanup:
   on_node_merge: delete_remote_branch   # delete_remote_branch | none
   on_stack_complete: prune              # prune | none
@@ -54,7 +56,10 @@ cleanup:
 | `review.deferred_acs` | `block` | deferred ACs block a merge unless set to `allow` |
 | `escalation.after_blocked_ticks` | `3` | |
 | `escalation.channel` / `escalation.mention` | empty | |
-| `operator.mode` | `off` | supervise daemon disabled by default |
+| `operator.mode` | `off` | agent-operator recovery disabled by default |
+| `operator.provider` / `operator.model` / `operator.effort` | `claude` / `opus` / `high` | operator invocation defaults (issue #156) |
+| `operator.actions_per_node` | `3` | operator actions on one node before escalation |
+| `operator.actions_per_stack` | `10` | operator actions across the stack before escalation |
 | `cleanup.on_node_merge` | `delete_remote_branch` | |
 | `cleanup.on_stack_complete` | `prune` | |
 | `cleanup.include_remote` | `false` | |
@@ -77,6 +82,41 @@ lands with the supervise-daemon ticket.
   field is kept in sync with `merge.child_prs==supervisor` so it remains the
   source of truth for the merge gate.
 
+## Operator plane (issue #156)
+
+When reconcile exhausts its deterministic rules and leaves a node **blocked**,
+and `operator.mode` is `advise` or `act`, the supervisor packages the case (node
+state, blocking reason, PR reference, granted authority) and invokes an agent
+operator through the `OperatorInvoker` seam (default: read-only Claude/opus/high
+via `RunStackOperatorFunc` + `ParseOperatorDecision`, with one strict-retry
+re-prompt on a parse failure). The operator returns a JSON decision:
+`{action, target, justification, follow_ups[]}`.
+
+- **advise** — the decision is recorded as a diagnosis (`operator_advice` audit,
+  `actor=operator`); no state changes.
+- **act** — the supervisor validates the decision **in code** against
+  `operator.authority` and the hard exclusions, then executes it through its own
+  service methods, stamping one audit event per action with `actor=operator` and
+  the justification. The operator never writes stack state.
+
+Initial authority actions, each mapped to one service method:
+
+| Action | Service method |
+|---|---|
+| `recover_manual_merge` | manual-merge recovery gate + node completion |
+| `accept_child_residual` | `AcceptIssueStackResidualRisk` |
+| `resume_worker` | `WorkerStarter.StartWorker(resume=true)` |
+| `refresh_stale_branch` | `BranchManager.EnsureFeatureBranch` + resume worker |
+| `file_follow_up_issue` | `GitHub.CreateIssue` |
+
+**Hard exclusions**, rejected in code regardless of authority:
+`merge_final_pr`, `modify_policy`, `push_to_main`, `edit_pipeline_source`.
+
+Outside authority, over budget (`actions_per_node` / `actions_per_stack`), past
+`escalation.after_blocked_ticks`, or on operator decline
+(`escalate`/`no_action`) → the case **escalates** (an `escalate` audit honoring
+`escalation.channel`/`mention` plus a human-input decision), per issue #155.
+
 ## Precedence
 
 Values layer **defaults → policy file → `AGENT_STACK_*` env vars**, with env
@@ -95,6 +135,8 @@ working and map onto policy fields:
 | `AGENT_STACK_OPERATOR_MODE` | `operator.mode` |
 | `AGENT_STACK_OPERATOR_AUTHORITY` | `operator.authority` (comma-separated) |
 | `AGENT_STACK_OPERATOR_BUDGET` | `operator.budget` |
+| `AGENT_STACK_OPERATOR_ACTIONS_PER_NODE` | `operator.actions_per_node` |
+| `AGENT_STACK_OPERATOR_ACTIONS_PER_STACK` | `operator.actions_per_stack` |
 | `AGENT_STACK_OPERATOR_PROVIDER` | `operator.provider` |
 | `AGENT_STACK_OPERATOR_MODEL` | `operator.model` |
 | `AGENT_STACK_EFFORT` | `operator.effort` |
@@ -111,4 +153,7 @@ working and map onto policy fields:
 | policy embedded in stack state + legacy migration | `issue_stack.go` (package `pipeline`) | `IssueStackSupervisorPolicy.Policy`, `IssueStack.NormalizeSupervisorPolicy` |
 | store policy on submit; normalize on read | `internal/stack/issue_stack_service.go` | `IssueStackSubmitRequest.Policy`, `Submit`, `sortIssueStackState` |
 | merge-gate derivation from `merge.child_prs` | `internal/stack/issue_stack_supervisor_lifecycle.go` | `PRGateInput.Approved` (`prGateInput`) |
+| operator provider seam, decision contract, authority validation | `operator.go` (package `pipeline`) | `RunStackOperatorFunc`, `OperatorDecision`, `ParseOperatorDecision`, `ValidateOperatorAuthority`, `OperatorHardExclusions` |
+| operator recovery step (case packaging, budgets, execution, escalation) | `internal/stack/issue_stack_operator.go` | `OperatorInvoker`, `runOperator`, `executeOperatorAction`, `escalate` |
+| operator/escalation audit + blocked-tick counter | `issue_stack.go` (package `pipeline`) | `IssueStackAuditEvent.Actor`/`Justification`, `AppendOperatorAudit`, `IssueStackNode.BlockedTicks` |
 | `-policy` flag + resolve at submit; status echo (JSON `state.supervisor.policy`) | `cmd/agent-stack/main.go`, `cmd/agent-stack/usage.go` | `runSubmit`, `submitUsage` |
