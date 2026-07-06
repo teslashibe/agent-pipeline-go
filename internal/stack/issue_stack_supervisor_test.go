@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	pipeline "github.com/teslashibe/agent-pipeline-go"
 )
 
 func TestIssueStackSupervisorHappyPathTargetsFeatureBranchAndStartsDependentAfterMerge(t *testing.T) {
@@ -556,5 +558,34 @@ func TestIssueStackSupervisorRevivesBlockedStackAfterDependencyBlockClears(t *te
 	dependent = issueStackNodeByIDMutable(updated, "teslashibe/agent-pipeline-go#89")
 	if dependent == nil || dependent.Status != IssueStackNodeRunning || dependent.PipelineID != "pipe-89" {
 		t.Fatalf("dependent = %#v", dependent)
+	}
+}
+
+func TestPipelineConfigForNodeUsesPersistedReviewPolicy(t *testing.T) {
+	now := time.Date(2026, 7, 6, 9, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	stack.Supervisor.Policy.Review.MaxIterations = 7
+	stack.Supervisor.Policy.Review.DeferredACs = pipeline.SupervisorDeferredACsAllow
+	node := &stack.Nodes[0]
+
+	cfg := (IssueStackSupervisor{}).pipelineConfigForNode(stack, node)
+	if cfg.MaxReviewIterations != 7 {
+		t.Fatalf("MaxReviewIterations = %d, want 7 from persisted policy", cfg.MaxReviewIterations)
+	}
+	if cfg.DeferredACs != pipeline.SupervisorDeferredACsAllow {
+		t.Fatalf("DeferredACs = %q, want %q from persisted policy", cfg.DeferredACs, pipeline.SupervisorDeferredACsAllow)
+	}
+
+	// The supervisor field wins over the persisted policy.
+	cfg = (IssueStackSupervisor{DeferredACs: "block"}).pipelineConfigForNode(stack, node)
+	if cfg.DeferredACs != "block" {
+		t.Fatalf("DeferredACs = %q, want supervisor field to win", cfg.DeferredACs)
+	}
+
+	// Env override wins over everything.
+	t.Setenv("AGENT_STACK_MAX_REVIEW_ITERATIONS", "2")
+	cfg = (IssueStackSupervisor{}).pipelineConfigForNode(stack, node)
+	if cfg.MaxReviewIterations != 2 {
+		t.Fatalf("MaxReviewIterations = %d, want env override 2", cfg.MaxReviewIterations)
 	}
 }

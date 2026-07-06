@@ -412,7 +412,12 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 		RulesDir: strings.TrimSpace(s.RulesDir), InjectAll: s.InjectAll,
 		RemoveWorktree: s.RemoveWorktree, AutoCommitProviderChanges: s.AutoCommitProviderChanges,
 		StageTimeout: s.StageTimeout, Timeout: s.PipelineTimeout,
-		DeferredACs: strings.TrimSpace(s.DeferredACs),
+		// The persisted stack policy is the base; the supervisor field and the
+		// AGENT_STACK_* env overrides below layer on top, so a policy file
+		// submitted with the stack takes effect without env plumbing.
+		MaxReviewIterations: stack.Supervisor.Policy.Review.MaxIterations,
+		DeferredACs: firstNonEmptyIntake(strings.TrimSpace(s.DeferredACs),
+			strings.TrimSpace(stack.Supervisor.Policy.Review.DeferredACs)),
 	}
 	return applyIssueStackPipelineEnv(cfg)
 }
