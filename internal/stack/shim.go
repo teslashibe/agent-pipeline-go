@@ -56,6 +56,7 @@ type (
 	RuntimeMonitorConfig        = pipeline.RuntimeMonitorConfig
 	SupervisorConfig            = pipeline.SupervisorConfig
 	SupervisorPolicy            = pipeline.SupervisorPolicy
+	SupervisorTimeoutPolicy     = pipeline.SupervisorTimeoutPolicy
 	SupervisorFinalReviewPolicy = pipeline.SupervisorFinalReviewPolicy
 	ErrorClass                  = pipeline.ErrorClass
 	StageResult                 = pipeline.StageResult
@@ -138,6 +139,7 @@ const (
 	IssueStackStatusCompleted           = pipeline.IssueStackStatusCompleted
 	IssueStackStatusFailed              = pipeline.IssueStackStatusFailed
 	IssueStackStatusRunning             = pipeline.IssueStackStatusRunning
+	IssueStackStatusValidating          = pipeline.IssueStackStatusValidating
 	PipelineApprovalApproved            = pipeline.PipelineApprovalApproved
 	PipelineStatusCancelled             = pipeline.PipelineStatusCancelled
 	PipelineStatusCompleted             = pipeline.PipelineStatusCompleted

@@ -11,12 +11,18 @@ import (
 )
 
 const (
-	IssueStackStatusPending   = "pending"
-	IssueStackStatusRunning   = "running"
-	IssueStackStatusCompleted = "completed"
-	IssueStackStatusBlocked   = "blocked"
-	IssueStackStatusFailed    = "failed"
-	IssueStackStatusCancelled = "cancelled"
+	IssueStackStatusPending = "pending"
+	IssueStackStatusRunning = "running"
+	// IssueStackStatusValidating is a non-terminal phase entered once all child
+	// nodes have merged but final validation has not yet reached a terminal phase
+	// (production_ready / blocked). It exists so loops keyed on stack status never
+	// exit before final validation runs: a stack goes running -> validating ->
+	// completed, and never straight to completed the moment nodes merge (#172).
+	IssueStackStatusValidating = "validating"
+	IssueStackStatusCompleted  = "completed"
+	IssueStackStatusBlocked    = "blocked"
+	IssueStackStatusFailed     = "failed"
+	IssueStackStatusCancelled  = "cancelled"
 )
 
 const (

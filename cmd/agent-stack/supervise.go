@@ -102,6 +102,9 @@ func superviseShouldKeepTicking(status string) bool {
 	case pipeline.IssueStackStatusCompleted, pipeline.IssueStackStatusFailed, pipeline.IssueStackStatusCancelled:
 		return false
 	default:
+		// validating (all nodes merged, final validation not yet production_ready)
+		// is non-terminal: the daemon keeps ticking so final validation runs and
+		// the loop never exits before completed/blocked (#172).
 		return true
 	}
 }
@@ -119,6 +122,9 @@ func superviseExitCode(status string) int {
 	case pipeline.IssueStackStatusCancelled:
 		return 3
 	default:
+		// Non-terminal statuses (running, pending, validating) map to success:
+		// validating is never a terminal exit state, so a run observed as
+		// validating simply exits 0 pending the next tick (#172).
 		return 0
 	}
 }
