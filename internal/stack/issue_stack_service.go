@@ -24,13 +24,14 @@ type IssueStackService struct {
 }
 
 type IssueStackSubmitRequest struct {
-	StackID       string   `json:"stack_id,omitempty"`
-	Repo          string   `json:"repo"`
-	BaseBranch    string   `json:"base_branch"`
-	FeatureBranch string   `json:"feature_branch"`
-	Issues        []string `json:"issues"`
-	Depends       []string `json:"depends,omitempty"`
-	Provider      Provider `json:"provider,omitempty"`
+	StackID       string           `json:"stack_id,omitempty"`
+	Repo          string           `json:"repo"`
+	BaseBranch    string           `json:"base_branch"`
+	FeatureBranch string           `json:"feature_branch"`
+	Issues        []string         `json:"issues"`
+	Depends       []string         `json:"depends,omitempty"`
+	Provider      Provider         `json:"provider,omitempty"`
+	Policy        SupervisorPolicy `json:"policy,omitempty"`
 }
 
 type IssueStackSubmitResult struct {
@@ -111,6 +112,8 @@ func (s IssueStackService) Submit(ctx context.Context, req IssueStackSubmitReque
 		return IssueStackSubmitResult{}, NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
 	}
 	stack.Provider = provider
+	stack.Supervisor.Policy = req.Policy
+	stack.NormalizeSupervisorPolicy()
 	attachIssueStackPipelineConfigs(stack, provider)
 	if err := ctx.Err(); err != nil {
 		return IssueStackSubmitResult{}, err
@@ -336,6 +339,10 @@ func sortIssueStackState(stack *IssueStack) {
 	if stack == nil {
 		return
 	}
+	// Migrate legacy autonomy knobs and fill policy defaults on every read so
+	// status always echoes the run's authority and old stacks behave
+	// identically under the new policy.
+	stack.NormalizeSupervisorPolicy()
 	sort.Slice(stack.Nodes, func(i, j int) bool {
 		return stack.Nodes[i].ID < stack.Nodes[j].ID
 	})

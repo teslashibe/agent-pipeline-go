@@ -14,7 +14,18 @@ const (
 	prAcceptanceBudget     = 16000
 	prPlanPreviewBudget    = 12000
 	prOverflowDetailBudget = githubMarkdownBodyCap - 2000
+
+	// Issue-comment budgets for the plan and review prompts. Comments are
+	// dropped oldest-first when a thread exceeds the budget so the newest
+	// (most authoritative) corrections always survive. The review budget is
+	// smaller because the review prompt must also hold the PR diff. These live
+	// alongside the PR-body budgets (referenced by issue #158 as "pipeline.go",
+	// but the budgets actually reside here in pr_content.go).
+	planCommentsBudget   = 16000
+	reviewCommentsBudget = 8000
 )
+
+const truncatedCommentsMarker = "[truncated: %d older comment(s) dropped; issue-comment thread exceeded prompt budget]"
 
 const (
 	truncatedTitleMarker      = "... [truncated: issue title exceeded PR body budget]"

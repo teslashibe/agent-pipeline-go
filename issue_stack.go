@@ -53,6 +53,9 @@ const (
 	IssueStackAuditFinalFinding        = "final_finding"
 	IssueStackAuditFinalFollowUp       = "final_follow_up"
 	IssueStackAuditFinalPR             = "final_pr"
+	IssueStackAuditEscalation          = "escalation"
+	IssueStackAuditEscalationCleared   = "escalation_cleared"
+	IssueStackAuditCleanup             = "cleanup"
 )
 
 const (
@@ -101,11 +104,50 @@ type IssueStack struct {
 	UpdatedAt       time.Time                  `json:"updated_at"`
 	CompletedAt     *time.Time                 `json:"completed_at,omitempty"`
 	BlockingReason  string                     `json:"blocking_reason,omitempty"`
+	// LastReconcileAt is the heartbeat timestamp stamped by the supervisor at
+	// the end of every reconcile tick. It lets an operator (and the daemon)
+	// observe liveness without parsing logs.
+	LastReconcileAt *time.Time `json:"last_reconcile_at,omitempty"`
+	// Escalation tracks blocked-tick counting and outward GitHub escalation
+	// state. It is persisted so deduplication survives process restarts.
+	Escalation *IssueStackEscalationState `json:"escalation,omitempty"`
 }
 
 type IssueStackSupervisorPolicy struct {
 	AllowSupervisorAutoApproval bool                `json:"allow_supervisor_auto_approval,omitempty"`
 	QARuntimePolicy             QARuntimeGatePolicy `json:"qa_runtime_policy,omitempty"`
+	Policy                      SupervisorPolicy    `json:"policy,omitempty"`
+}
+
+// IssueStackEscalationState is the persisted escalation-tracking state on a
+// stack. ConsecutiveBlockedTicks drives the escalation threshold; Active and
+// Notified deduplicate so a persistent block posts exactly one comment.
+type IssueStackEscalationState struct {
+	ConsecutiveBlockedTicks int    `json:"consecutive_blocked_ticks,omitempty"`
+	Active                  bool   `json:"active,omitempty"`
+	Notified                bool   `json:"notified,omitempty"`
+	CommentRef              string `json:"comment_ref,omitempty"`
+}
+
+// NormalizeSupervisorPolicy migrates legacy autonomy knobs onto the declarative
+// SupervisorPolicy, fills defaults, and keeps the legacy
+// AllowSupervisorAutoApproval field in sync so downstream merge-gate logic
+// behaves identically whether a run was submitted before or after the policy
+// migration. It is idempotent and safe to call on load and on submit.
+func (s *IssueStack) NormalizeSupervisorPolicy() {
+	if s == nil {
+		return
+	}
+	sup := &s.Supervisor
+	// Legacy migration: an old stack with allow_supervisor_auto_approval=true
+	// and no merge.child_prs maps to merge.child_prs=supervisor.
+	if strings.TrimSpace(sup.Policy.Merge.ChildPRs) == "" && sup.AllowSupervisorAutoApproval {
+		sup.Policy.Merge.ChildPRs = SupervisorMergeSupervisor
+	}
+	sup.Policy.Normalize()
+	// Keep the legacy field as the single source of truth for the merge gate:
+	// supervisor authority over child PRs == auto-approval.
+	sup.AllowSupervisorAutoApproval = sup.Policy.SupervisorAutoApproves()
 }
 
 type IssueStackNode struct {

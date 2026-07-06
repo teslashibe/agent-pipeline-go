@@ -246,6 +246,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 				Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: firstNonEmptyIntake(evidence.MergeSHA, "merged"),
 			}, now)
 			s.auditOnce(stack, IssueStackAuditMerge, node.ID, auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber)), "PR already merged into feature branch", now)
+			s.cleanupMergedNodeBranch(ctx, stack, node, evidence.HeadBranch, now)
 			continue
 		}
 		gateInput := s.prGateInput(stack, node, st, evidence, now)
@@ -281,6 +282,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 		}, now)
 		stack.AppendAudit(IssueStackAuditMerge, node.ID, "", IssueStackNodeCompleted, key+" merged child PR into feature branch", now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionMergeGate, "merge_pr", node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "PR passed supervisor merge gates", now))
+		s.cleanupMergedNodeBranch(ctx, stack, node, evidence.HeadBranch, now)
 		if err := s.persistSideEffect(stack); err != nil {
 			return err
 		}
@@ -294,7 +296,7 @@ func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNod
 		BaseBranch: "", CIStatus: "", LocalVerificationStatus: "passed",
 		LinkedIssue: node.IssueNumber, BranchFresh: false,
 		ReviewPresent: st.Review != nil, ReviewAllMet: ReviewMergeGatePasses(st),
-		Approved: stack.Supervisor.AllowSupervisorAutoApproval || (st.Approval != nil && st.Approval.Status == PipelineApprovalApproved),
+		Approved: stack.Supervisor.AllowSupervisorAutoApproval || stack.Supervisor.Policy.SupervisorAutoApproves() || (st.Approval != nil && st.Approval.Status == PipelineApprovalApproved),
 	}
 	if st.Checks != nil {
 		if st.Checks.Passed {

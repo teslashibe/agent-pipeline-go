@@ -772,6 +772,30 @@ func RenderIssueStackFinalPRBody(stack *IssueStack) string {
 	for _, event := range finalPRAuditSummary(stack.AuditEvents) {
 		fmt.Fprintf(&b, "- %s: %s\n", event.Action, event.Body)
 	}
+	if closes := renderIssueStackClosesLines(stack); closes != "" {
+		b.WriteString("\n## Closes\n\n")
+		b.WriteString(closes)
+	}
+	return b.String()
+}
+
+// renderIssueStackClosesLines generates one `Closes #N` line per stack node when
+// cleanup.final_pr_closes_issues is set, so merging the final PR to main closes
+// every stack issue instead of relying on hand-written PR bodies. Returns "" when
+// the policy is disabled.
+func renderIssueStackClosesLines(stack *IssueStack) string {
+	if stack == nil || !stack.Supervisor.Policy.Cleanup.FinalPRClosesIssues {
+		return ""
+	}
+	var b strings.Builder
+	seen := map[int]bool{}
+	for _, node := range stack.Nodes {
+		if node.IssueNumber <= 0 || seen[node.IssueNumber] {
+			continue
+		}
+		seen[node.IssueNumber] = true
+		fmt.Fprintf(&b, "Closes #%d\n", node.IssueNumber)
+	}
 	return b.String()
 }
 
