@@ -3,20 +3,60 @@ package pipeline
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
+// formatIssueCommentsForPrompt renders an "ISSUE COMMENTS (oldest first)"
+// section for the plan and review prompts. Comments arrive oldest-first; when
+// the rendered thread exceeds budget it drops whole comments from the oldest
+// end so the newest corrections always survive, prepending a marker noting how
+// many were dropped. It returns "" when there are no comments so callers can
+// omit the section entirely.
+func formatIssueCommentsForPrompt(comments []IssueComment, budget int) string {
+	rendered := make([]string, 0, len(comments))
+	for _, c := range comments {
+		author := strings.TrimSpace(c.Author)
+		if author == "" {
+			author = "unknown"
+		}
+		created := strings.TrimSpace(c.CreatedAt)
+		header := fmt.Sprintf("--- comment by %s", author)
+		if created != "" {
+			header += " at " + created
+		}
+		body := strings.TrimSpace(c.Body)
+		rendered = append(rendered, header+"\n"+body)
+	}
+	if len(rendered) == 0 {
+		return ""
+	}
+	// Drop oldest (front) entries until the joined thread fits the budget.
+	dropped := 0
+	for len(rendered) > 1 && len([]rune(strings.Join(rendered, "\n\n"))) > budget {
+		rendered = rendered[1:]
+		dropped++
+	}
+	body := strings.Join(rendered, "\n\n")
+	if dropped > 0 {
+		body = fmt.Sprintf(truncatedCommentsMarker, dropped) + "\n\n" + body
+	}
+	return "\n\nISSUE COMMENTS (oldest first):\n" + body +
+		"\n\n(Later comments supersede earlier statements and the issue body where they conflict.)"
+}
+
 func buildPlanPrompt(repo string, issue *Issue) string {
+	comments := formatIssueCommentsForPrompt(issue.Comments, planCommentsBudget)
 	return fmt.Sprintf(`You are planning the implementation of GitHub issue #%d in the repository %s.
 
 ISSUE TITLE: %s
 
 ISSUE BODY:
-%s
+%s%s
 
 You are working in a local git worktree of the repo. Your task:
 1. Explore the repository to understand the codebase structure and conventions (read AGENTS.md, .cursor/rules/ if present).
-2. Extract the user stories from the issue. Express each as "As a <role>, I want <goal>, so that <benefit>." If the issue does not state explicit user stories, infer them from the title and body.
-3. Extract every acceptance criterion from the issue. If the issue uses Given/When/Then form, keep each scenario as a separate criterion.
+2. Extract the user stories from the issue. Express each as "As a <role>, I want <goal>, so that <benefit>." If the issue states explicit user stories, copy them VERBATIM; only infer them from the title and body when the issue states none.
+3. Extract every acceptance criterion from the issue. If the issue contains explicit acceptance criteria, copy them VERBATIM into the AC list below (do not re-word or paraphrase); only infer acceptance criteria when the issue states none. If the issue uses Given/When/Then form, keep each scenario as a separate criterion.
 4. Identify the files and components that will need to change.
 5. Produce a concrete implementation plan.
 
@@ -43,7 +83,7 @@ OUTPUT FORMAT (your entire final reply must be this structure, nothing else):
 - <path>: <what changes>
 
 ## Risks
-- <risk>`, issue.Number, repo, issue.Title, issue.Body)
+- <risk>`, issue.Number, repo, issue.Title, issue.Body, comments)
 }
 
 func buildCodePrompt(repo string, issue *Issue, plan string) string {
@@ -79,12 +119,13 @@ CONSTRAINTS:
 
 func buildReviewPrompt(repo string, issue *Issue, plan string, diff string, history []ReviewHistoryEntry, iteration int) string {
 	historyText := formatReviewHistoryForPrompt(history)
+	comments := formatIssueCommentsForPrompt(issue.Comments, reviewCommentsBudget)
 	return fmt.Sprintf(`You are reviewing a pull request for GitHub issue #%d in the repository %s.
 
 ISSUE TITLE: %s
 
 ISSUE BODY:
-%s
+%s%s
 
 IMPLEMENTATION PLAN (the acceptance criteria the code must satisfy):
 %s
@@ -112,7 +153,7 @@ OUTPUT FORMAT (your entire final reply must be a single JSON object, nothing els
   "all_met": <true|false>,
   "summary": "<one or two sentence summary of the review>",
   "acceptance_criteria": [
-    {"criterion": "<AC text>", "met": <true|false>, "reason": "<why met or not>"}
+    {"criterion": "<AC text>", "status": "met|unmet|deferred", "reason": "<why met, unmet, or deferred>", "follow_up_title": "<required only when status is deferred: title of the post-merge tracking issue>"}
   ],
   "blocking_issues": ["<issue 1>", "<issue 2>"],
   "blocking_issue_assessments": [
@@ -121,7 +162,12 @@ OUTPUT FORMAT (your entire final reply must be a single JSON object, nothing els
   "suggestions": ["<optional non-blocking suggestion>"]
 }
 
-Set "all_met" to true ONLY if every acceptance criterion is fully met by the diff.`, issue.Number, repo, issue.Title, issue.Body, plan, iteration, diff, historyText)
+ACCEPTANCE-CRITERION STATUS:
+- "met": the criterion is demonstrably satisfied inside this diff.
+- "unmet": the criterion is demonstrably NOT satisfied and must be fixed.
+- "deferred": the criterion can ONLY be verified after merge/deploy (e.g. a real deploy, a live/real workflow run). A criterion prefixed with %q in the ticket MUST be classified "deferred". When you defer, "reason" must explain why it is post-merge and "follow_up_title" must name the tracking issue to file. Never mark a genuinely-unsatisfiable-inside-the-diff criterion "met".
+
+Set "all_met" to true when no criterion is "unmet" (deferred criteria are allowed; they are auditable post-merge residuals, not silent success).`, issue.Number, repo, issue.Title, issue.Body, comments, plan, iteration, diff, historyText, PostMergeMarker)
 }
 
 func buildFixPrompt(repo string, issue *Issue, plan string, diff string, verdict *ReviewVerdict, history []ReviewHistoryEntry, iteration int) string {

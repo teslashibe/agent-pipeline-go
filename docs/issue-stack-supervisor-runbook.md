@@ -32,14 +32,21 @@ agent-stack submit \
   -issue owner/name#1 -issue owner/name#2 \
   -depends owner/name#2:owner/name#1
 
-# 2. Reconcile in a loop (tick-based) and watch status.
-while true; do
-  agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
-  agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
-  sleep 30
-done
+# 2. Supervise: run the reconcile loop in-process until terminal (PRIMARY PATH).
+#    supervise replaces the old `while true; reconcile; sleep 30` bash loop. It
+#    ticks on a jittered interval, stamps a heartbeat in stack state each tick,
+#    escalates to GitHub when the stack stays blocked (supervisor.escalation),
+#    runs fail-open cleanup (supervisor.cleanup), shuts down cleanly on SIGTERM,
+#    and exits with a terminal-status exit code (0 completed, 1 failed,
+#    2 blocked, 3 cancelled).
+agent-stack supervise -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+
+# 2b. For a single manual tick (debugging / -once stepping), reconcile still works:
+agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 
 # 3. If a node is blocked / in manual review, get read-only recovery guidance.
+#    (supervise posts this same guidance to GitHub as an escalation comment.)
 agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 
 # 4. Final validation runs inside reconcile once children merge into the
@@ -303,21 +310,52 @@ bin/agent-stack status \
   -stack-id <stack-id>
 ```
 
-Reconcile repeatedly:
+Supervise (primary path — the in-process reconcile loop):
 
 ```bash
-while true; do
-  bin/agent-stack reconcile \
-    -state-dir "$AGENT_STATE_DIR/stacks" \
-    -stack-id <stack-id>
-  bin/agent-stack status \
-    -state-dir "$AGENT_STATE_DIR/stacks" \
-    -stack-id <stack-id>
-  sleep 30
-done
+bin/agent-stack supervise \
+  -state-dir "$AGENT_STATE_DIR/stacks" \
+  -stack-id <stack-id>
 ```
 
-Stop the loop when the stack is complete, blocked, cancelled, or waiting for manual evidence.
+`supervise` runs the reconcile tick in-process on a jittered interval until the
+stack reaches a terminal status, then exits with a status-mapped exit code
+(0 completed, 1 failed, 2 blocked, 3 cancelled). It stamps a `last_reconcile_at`
+heartbeat in stack state each tick, and — driven by the stack's
+`supervisor.escalation` / `supervisor.cleanup` policy — escalates outward to
+GitHub on a persistent block and runs fail-open cleanup. A blocked stack is not
+terminal for `supervise`: it keeps ticking (and escalating) so a manual fix is
+picked up automatically. SIGTERM/SIGINT triggers a graceful shutdown that lets
+the in-flight tick finish and write valid, resumable state.
+
+Flags: `-interval` (base tick, default 30s), `-jitter` (max added jitter,
+default 5s), `-max-ticks` (bound the run; 0 = until terminal or signal).
+
+For a single manual tick (debugging / `-once` stepping), `reconcile` still
+works:
+
+```bash
+bin/agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+bin/agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+```
+
+### Escalation & cleanup policy
+
+Set these on the stack's `supervisor` policy to control `supervise` behavior:
+
+- `supervisor.escalation.after_blocked_ticks` — post one deduplicated GitHub
+  escalation comment (with the recovery guidance and `supervisor.escalation.mention`
+  @handle) after N consecutive blocked ticks; a follow-up comment is posted when
+  the stack unblocks.
+- `supervisor.cleanup.on_node_merge=delete_remote_branch` — delete a merged child
+  PR's remote branch (fail-open).
+- `supervisor.cleanup.on_stack_complete=prune` — run the cleanup engine with
+  `-execute -prune-state` scoped to this stack on completion (fail-open).
+- `supervisor.cleanup.final_pr_closes_issues=true` — generate one `Closes #N` line
+  per stack node in the final PR body so issues close on merge to main.
+
+Cleanup failures are fail-open: they log, post an escalation comment, and never
+change stack status.
 
 ## Running Child Pipelines
 

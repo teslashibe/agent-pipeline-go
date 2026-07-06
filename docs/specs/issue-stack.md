@@ -74,11 +74,18 @@ One tick runs to convergence, in order (`issue_stack_supervisor.go:119-170`):
 5. `recoverManuallyMergedPRs` — reconcile operator-merged PRs.
 6. `unblockRecoveredDependents` / `propagateBlockedDependents`.
 7. `recoverRuns` — worker recovery (see supervisor below).
-8. `mergeReadyNodes` — merge-gate + merge child PRs into the feature branch.
-9. Follow-up issue creation (`PlanHardeningTickets` → `createFollowUpIssues`).
-10. `updateIssueStackStatus`, then `startRunnable`.
-11. `reconcileFinalValidation`.
-12. Persist via `Store.WriteState`.
+8. `runOperator` — policy-bounded agent-operator recovery for nodes still
+   blocked when `operator.mode` is `advise`/`act` (issue #156). The operator
+   returns a decision; the supervisor validates it against `operator.authority`
+   (hard exclusions enforced in code) and executes it through its own service
+   methods, stamping one `actor=operator` audit per action. Outside authority,
+   over budget, or on decline the case escalates (see
+   [`specs/supervisor-policy.md`](../../specs/supervisor-policy.md)).
+9. `mergeReadyNodes` — merge-gate + merge child PRs into the feature branch.
+10. Follow-up issue creation (`PlanHardeningTickets` → `createFollowUpIssues`).
+11. `updateIssueStackStatus`, then `startRunnable`.
+12. `reconcileFinalValidation`.
+13. Persist via `Store.WriteState`.
 
 **Idempotency** is the defining property: every side-effecting action is guarded
 by `hasAudit`/`auditOnce` keyed on a deterministic `auditKey(...)`, so re-running
@@ -145,3 +152,43 @@ follow-up issue creation, `persistFinalState` — are best-effort/**fail-open**
 (errors recorded, tick continues). Merge and final-validation **gates** are
 fail-closed: a blocked node or a blocking finding stops progression and requests
 human input.
+
+## Daemon mode: `agent-stack supervise`
+
+`reconcile` runs one supervisor tick and exits; `supervise`
+(`cmd/agent-stack/supervise.go`) runs that same tick in-process on a jittered
+interval until the stack reaches a terminal status, then exits with a
+status-mapped code (`superviseExitCode`: 0 completed, 1 failed, 2 blocked,
+3 cancelled). Unlike `isTerminalIssueStackStatus`, **blocked is not terminal for
+the daemon** (`superviseShouldKeepTicking`): a blocked stack keeps ticking so
+escalation can notify and a manual fix is picked up on the next tick. Shutdown is
+graceful — `superviseSignalCtx` wires SIGTERM/SIGINT so an in-flight tick finishes
+and `Store.WriteState` (atomic temp + rename) completes before exit, leaving valid,
+resumable state. The sleep/clock/rand seams (`superviseSleep`, `superviseRand`) are
+overridable for a fake-clock harness test.
+
+Each tick stamps `IssueStack.LastReconcileAt` (heartbeat) before `WriteState`.
+
+### Escalation (`supervisor.escalation`, `IssueStack.Escalation`)
+
+`reconcileEscalation` (`issue_stack_escalation.go`) counts
+`Escalation.ConsecutiveBlockedTicks` per tick. After
+`escalation.after_blocked_ticks` consecutive blocked ticks it posts **one**
+deduplicated GitHub comment (recovery guidance from `IssueStackRecoveryReport`
+plus the `escalation.mention` @handle) to a blocked node's PR or its tracking
+issue, sets `Active`/`Notified`, and records the comment ref. Dedup is persisted
+in stack state so a restart never re-notifies. On unblock it posts one follow-up
+"cleared" comment and resets the counter.
+
+### Fail-open cleanup (`supervisor.cleanup`)
+
+Cleanup side effects never change stack status; on failure they log, append a
+`cleanup` audit event, and post an escalation comment (`escalateCleanupFailure`):
+
+- `on_node_merge=delete_remote_branch` — `cleanupMergedNodeBranch` deletes a
+  merged child PR's head branch (never the shared feature/base branch).
+- `on_stack_complete=prune` — `cleanupOnStackComplete` runs `Cleanup` with
+  `DryRun=false, PruneState=true` scoped to this stack via `CleanupOptions.StackID`
+  / `StackPipelineIDs`.
+- `final_pr_closes_issues=true` — `renderIssueStackFinalPRBody` appends one
+  `Closes #N` line per node so issues close on merge to main.

@@ -99,6 +99,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newServic
 		// final-validate drives final validation, which runs inside reconcile
 		// once child nodes are merged into the feature branch.
 		return runReconcile(ctx, args[1:], stdout, stderr, newService, finalValidateUsage)
+	case "supervise":
+		return runSupervise(ctx, args[1:], stdout, stderr, newService)
 	case "cleanup":
 		return runCleanup(ctx, args[1:], stdout, stderr, newService)
 	case "validate-branch":
@@ -139,10 +141,16 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer, new
 	provider := fs.String("provider", string(pipeline.DefaultIssueStackProvider), "provider")
 	stateDir := fs.String("state-dir", "", "stack state directory")
 	stackID := fs.String("stack-id", "", "stack ID")
+	policyFile := fs.String("policy", "", "supervisor policy YAML file")
 	fs.Var(&issues, "issue", "issue ref; repeatable")
 	fs.Var(&depends, "depends", "dependency edge dependent:dependency; repeatable")
 	if handled, code := parseSubcommandFlags(fs, args, submitUsage, stdout, stderr); handled {
 		return code
+	}
+	policy, err := pipeline.ResolveSupervisorPolicy(*policyFile)
+	if err != nil {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
+		return 2
 	}
 	result, err := newService(*stateDir).Submit(ctx, stack.IssueStackSubmitRequest{
 		StackID:       *stackID,
@@ -152,6 +160,7 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer, new
 		Issues:        []string(issues),
 		Depends:       []string(depends),
 		Provider:      pipeline.Provider(*provider),
+		Policy:        policy,
 	})
 	return writeResult(stdout, stderr, result, err)
 }

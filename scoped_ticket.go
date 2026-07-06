@@ -66,6 +66,14 @@ func BuildScopedTicketMarkdown(d ScopedTicketDraft) (string, error) {
 	if len(nonEmptyStrings(d.Acceptance)) == 0 {
 		return "", errors.New("scoped ticket: acceptance criteria are required")
 	}
+	if findings := LintAcceptanceCriteria(d.Acceptance); len(findings) > 0 {
+		offenders := make([]string, 0, len(findings))
+		for _, f := range findings {
+			offenders = append(offenders, fmt.Sprintf("%q", f.Criterion))
+		}
+		return "", fmt.Errorf("scoped ticket: acceptance criteria describe post-merge verification and cannot be demonstrated inside a diff; rewrite them to be diff-demonstrable or prefix with %q: %s",
+			PostMergeMarker, strings.Join(offenders, ", "))
+	}
 	if len(nonEmptyStrings(d.TechnicalScope)) == 0 {
 		return "", errors.New("scoped ticket: technical scope is required")
 	}

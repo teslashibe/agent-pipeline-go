@@ -168,13 +168,14 @@ func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, ti
 			Store:          store,
 			RepoDir:        repoDir,
 			StageTimeout:   timeout,
-		}, Now: now, Timeout: timeout,
+		}, Operator: providerOperatorInvoker{}, Now: now, Timeout: timeout,
 		RepoDir:                   repoDir,
 		WorktreeParent:            strings.TrimSpace(os.Getenv("AGENT_WORKTREE_PARENT")),
 		RulesDir:                  strings.TrimSpace(os.Getenv("AGENT_RULES_DIR")),
 		InjectAll:                 strings.EqualFold(os.Getenv("AGENT_INJECT_ALL"), "true"),
 		RemoveWorktree:            strings.EqualFold(os.Getenv("AGENT_REMOVE_WORKTREE"), "true"),
 		AutoCommitProviderChanges: strings.EqualFold(os.Getenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES"), "true"),
+		DeferredACs:               strings.TrimSpace(os.Getenv("AGENT_STACK_DEFERRED_ACS")),
 	}
 }
 

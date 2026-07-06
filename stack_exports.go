@@ -41,3 +41,9 @@ const DefaultSupervisorHardeningThreshold = defaultSupervisorHardeningThreshold
 func (s *IssueStack) AppendAudit(action, nodeID, dependencyID, resultingState, body string, now time.Time) {
 	s.appendAudit(action, nodeID, dependencyID, resultingState, body, now)
 }
+
+// AppendOperatorAudit is the exported handle for appendOperatorAudit used by the
+// internal/stack operator recovery step (issue #156).
+func (s *IssueStack) AppendOperatorAudit(action, nodeID, resultingState, actor, justification, body string, now time.Time) {
+	s.appendOperatorAudit(action, nodeID, resultingState, actor, justification, body, now)
+}

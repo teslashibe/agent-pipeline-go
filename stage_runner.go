@@ -443,7 +443,28 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 
 		_ = gh.CommentPR(ctx, cfg.Repo, prNumber, buildReviewIterationComment(verdict, iter))
 
-		if verdict.AllMet {
+		// Deferred acceptance criteria are provably post-merge. Under
+		// review.deferred_acs=allow, accept each as a tracked residual (one
+		// follow-up issue + one audit event) and treat the node as review-passed;
+		// under block, they remain blockers and the run keeps iterating (#154).
+		passedReview := verdict.AllMet && !verdict.HasDeferredACs()
+		if verdict.HasDeferredACs() {
+			store.mu.Lock()
+			accepted, derr := ProcessDeferredACs(ctx, state, cfg.DeferredACs, "supervisor", gh, time.Now())
+			if derr != nil {
+				log.Printf("pipeline %s: process deferred ACs: %v", state.ID, derr)
+			}
+			if accepted && derr == nil {
+				state.MergeEligibility = EvaluatePipelineMergeEligibility(state, time.Now())
+				recordPipelineEvent(state, PipelineEventReviewVerdict,
+					fmt.Sprintf("accepted %d deferred acceptance criteria as tracked post-merge residuals", len(verdict.DeferredACs())), time.Now())
+			}
+			store.mu.Unlock()
+			persist()
+			passedReview = accepted && derr == nil
+		}
+
+		if passedReview {
 			// Mark PR ready for review.
 			if err := gh.ReadyPR(ctx, cfg.Repo, prNumber); err != nil {
 				log.Printf("pipeline %s: ready PR: %v", state.ID, err)

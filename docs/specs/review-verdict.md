@@ -37,11 +37,60 @@ type ReviewVerdict struct {
 ```
 
 There is **no verdict enum string** (no `"approve"`/`"reject"`/`"manual_review"`
-field). The outcome is the boolean `AllMet`: `true` = all acceptance criteria met
-(advance to PR), `false` = run another fix iteration. `ACAssessment` is
-`{Criterion, Met, Reason}`; `ReviewIssueAssessment` classifications are
+field). The outcome is the boolean `AllMet`: `true` = no acceptance criterion is
+demonstrably unmet (advance to PR/merge gate), `false` = run another fix
+iteration. `ReviewIssueAssessment` classifications are
 `still_failing | newly_discovered | regression | superseded`. `manual_review` is a
 **pipeline status/stage** (`PipelineStatusManualReview`), not a verdict field.
+
+### Acceptance-criterion verdict states (`ACAssessment`, `review_verdict.go`)
+
+Each acceptance criterion carries a tri-state `Status` — `met | unmet | deferred`
+— with a required `Reason`, plus a required `FollowUpTitle` when `deferred`
+(#154). The legacy boolean `Met` is retained for backward compatibility:
+`decodeReviewVerdictObject` parses either a `status` string (new agents) or a
+legacy `met` bool (persisted state / older agents), and always mirrors the result
+back into `Met` (`met → true`, `unmet`/`deferred → false`) so existing boolean
+consumers keep treating anything not fully met as "not passed."
+
+| Status | Meaning |
+|---|---|
+| `met` | Demonstrably satisfied inside the diff. |
+| `unmet` | Demonstrably **not** satisfied; must be fixed (blocks merge). |
+| `deferred` | Provably verifiable **only** after merge/deploy (e.g. a real deploy, a live/real workflow run). **Auditable risk acceptance, never silent success.** |
+
+`AllMet` means "no criterion is `unmet`"; `deferred` criteria are permitted under
+`AllMet == true`. `decodeReviewVerdictObject` still rejects `AllMet == true` with a
+genuinely `unmet` criterion or with `blocking_issues` (fail-closed invariant).
+
+### The `post-merge:` marker contract (`ac_lint.go`)
+
+A criterion the author knows is post-merge must be prefixed with `post-merge:` in
+the ticket. Intake lint (`LintAcceptanceCriteria`, wired into
+`BuildScopedTicketMarkdown`) **rejects** any criterion matching a post-merge
+pattern (validate-after-deploy, real-run verification, "validate with a real
+workflow run", …) unless it carries that marker — so a #83-style criterion is
+caught before a run starts rather than burning review iterations. A marked
+criterion passes lint and instructs the review agent to classify it `deferred`.
+
+### `review.deferred_acs` policy (allow | block, default block)
+
+The merge gate consults `review.deferred_acs` (carried from
+`WorkspacePipelineDefaults` into `PipelineConfig`, #153):
+
+- **`block` (default):** a `deferred` criterion is a blocker — legacy behavior.
+  The run keeps iterating; `pipelineReviewMergeBlockReason` keeps the gate closed.
+- **`allow`:** `ProcessDeferredACs` (`deferred_ac.go`) accepts each `deferred`
+  criterion as a **tracked residual** — it files **exactly one** follow-up issue
+  (deduped by a stable body signature) and appends **exactly one** audit event
+  (`deferred_ac`, capturing actor, reason, and follow-up reference) per deferred
+  AC, records a `DeferredACRecord` on the state, and treats the node as
+  review-passed so the pipeline proceeds to merge. Idempotent across re-ticks: a
+  criterion whose residual is already recorded is skipped (exactly-once).
+
+`deferred` is therefore never silent success — every accepted residual is
+traceable to actor, reason, and a follow-up issue. See
+[`state-machine.md`](./state-machine.md) for the surrounding node states.
 
 ## Parsing and repair
 
@@ -101,10 +150,13 @@ approval."
 
 `MaxReviewIterations` (`pipeline.go:49`): the doc comment says "default 3" but the
 enforced default is **5** (`if cfg.MaxReviewIterations <= 0 { cfg.MaxReviewIterations
-= 5 }`, `pipeline.go:482`). The loop (`pipeline.go:702`) runs review; on
-`AllMet` it readies the PR and finishes (`completed`); otherwise it runs `fix` and
-loops. When `iter >= MaxReviewIterations` without `AllMet` it **fails** the run
-("max review iterations reached; ACs not all met") — fail-closed, not success.
+= 5 }`, `pipeline.go:482`). The loop (`pipeline.go:702`) runs review; when the
+verdict passes — all criteria `met`, or all `met`-or-`deferred` under
+`review.deferred_acs=allow` (after `ProcessDeferredACs` files the follow-ups +
+audit events) — it readies the PR and finishes (`completed`); otherwise it runs
+`fix` and loops. When `iter >= MaxReviewIterations` without a passing verdict it
+**fails** the run ("max review iterations reached; ACs not all met") — fail-closed,
+not success.
 
 > **Planned change (epic #137):** reconcile the `MaxReviewIterations` doc comment
 > ("default 3") with the enforced default (5). This spec documents the

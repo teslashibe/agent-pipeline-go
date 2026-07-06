@@ -235,6 +235,7 @@ func pipelineConfigForPacket(packet ScopePacket, issue TicketRef, workspace Work
 		ReviewEffort:              workspace.Pipeline.ReviewEffort,
 		FixEffort:                 workspace.Pipeline.FixEffort,
 		MaxReviewIterations:       workspace.Pipeline.MaxReviewIterations,
+		DeferredACs:               workspace.Pipeline.DeferredACs,
 		RulesDir:                  strings.TrimSpace(in.RulesDir),
 		InjectAll:                 in.InjectAll,
 		RemoveWorktree:            in.RemoveWorktree,

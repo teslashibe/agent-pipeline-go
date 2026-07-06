@@ -246,6 +246,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 				Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: firstNonEmptyIntake(evidence.MergeSHA, "merged"),
 			}, now)
 			s.auditOnce(stack, IssueStackAuditMerge, node.ID, auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber)), "PR already merged into feature branch", now)
+			s.cleanupMergedNodeBranch(ctx, stack, node, evidence.HeadBranch, now)
 			continue
 		}
 		gateInput := s.prGateInput(stack, node, st, evidence, now)
@@ -281,6 +282,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 		}, now)
 		stack.AppendAudit(IssueStackAuditMerge, node.ID, "", IssueStackNodeCompleted, key+" merged child PR into feature branch", now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionMergeGate, "merge_pr", node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "PR passed supervisor merge gates", now))
+		s.cleanupMergedNodeBranch(ctx, stack, node, evidence.HeadBranch, now)
 		if err := s.persistSideEffect(stack); err != nil {
 			return err
 		}
@@ -293,8 +295,8 @@ func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNod
 		Repo: node.Repo, Number: node.PRNumber, ExpectedBaseBranch: stack.FeatureBranch,
 		BaseBranch: "", CIStatus: "", LocalVerificationStatus: "passed",
 		LinkedIssue: node.IssueNumber, BranchFresh: false,
-		ReviewPresent: st.Review != nil, ReviewAllMet: st.Review != nil && st.Review.AllMet,
-		Approved: stack.Supervisor.AllowSupervisorAutoApproval || (st.Approval != nil && st.Approval.Status == PipelineApprovalApproved),
+		ReviewPresent: st.Review != nil, ReviewAllMet: ReviewMergeGatePasses(st),
+		Approved: stack.Supervisor.AllowSupervisorAutoApproval || stack.Supervisor.Policy.SupervisorAutoApproves() || (st.Approval != nil && st.Approval.Status == PipelineApprovalApproved),
 	}
 	if st.Checks != nil {
 		if st.Checks.Passed {
@@ -410,6 +412,12 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 		RulesDir: strings.TrimSpace(s.RulesDir), InjectAll: s.InjectAll,
 		RemoveWorktree: s.RemoveWorktree, AutoCommitProviderChanges: s.AutoCommitProviderChanges,
 		StageTimeout: s.StageTimeout, Timeout: s.PipelineTimeout,
+		// The persisted stack policy is the base; the supervisor field and the
+		// AGENT_STACK_* env overrides below layer on top, so a policy file
+		// submitted with the stack takes effect without env plumbing.
+		MaxReviewIterations: stack.Supervisor.Policy.Review.MaxIterations,
+		DeferredACs: firstNonEmptyIntake(strings.TrimSpace(s.DeferredACs),
+			strings.TrimSpace(stack.Supervisor.Policy.Review.DeferredACs)),
 	}
 	return applyIssueStackPipelineEnv(cfg)
 }
@@ -446,6 +454,9 @@ func applyIssueStackPipelineEnv(cfg PipelineConfig) PipelineConfig {
 		if n, err := parsePositiveInt(v); err == nil {
 			cfg.MaxReviewIterations = n
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_DEFERRED_ACS")); v != "" {
+		cfg.DeferredACs = v
 	}
 	return cfg
 }

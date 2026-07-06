@@ -7,6 +7,51 @@ import (
 	"time"
 )
 
+// AC 1: a stack submitted with a policy persists it in stack state and status
+// returns it.
+func TestIssueStackServiceSubmitPersistsSupervisorPolicy(t *testing.T) {
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	store := NewIssueStackDiskStoreAt(t.TempDir())
+	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
+
+	policy := DefaultSupervisorPolicy()
+	policy.Merge.ChildPRs = "supervisor"
+	policy.Review.MaxIterations = 8
+
+	submitted, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		Repo:          "teslashibe/agent-pipeline-go",
+		BaseBranch:    "main",
+		FeatureBranch: "feature/policy",
+		Issues:        []string{"teslashibe/agent-pipeline-go#1"},
+		Policy:        policy,
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if submitted.State.Supervisor.Policy.Merge.ChildPRs != "supervisor" {
+		t.Fatalf("submitted policy merge.child_prs = %q", submitted.State.Supervisor.Policy.Merge.ChildPRs)
+	}
+	// Legacy field kept in sync so the merge gate behaves identically.
+	if !submitted.State.Supervisor.AllowSupervisorAutoApproval {
+		t.Fatalf("supervisor authority did not sync legacy auto-approval flag")
+	}
+
+	status, err := service.Status(context.Background(), submitted.StackID)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if status.State.Supervisor.Policy.Merge.ChildPRs != "supervisor" {
+		t.Fatalf("status policy merge.child_prs = %q", status.State.Supervisor.Policy.Merge.ChildPRs)
+	}
+	if status.State.Supervisor.Policy.Review.MaxIterations != 8 {
+		t.Fatalf("status policy review.max_iterations = %d, want 8", status.State.Supervisor.Policy.Review.MaxIterations)
+	}
+	// Defaults are filled and echoed even for fields the caller left unset.
+	if status.State.Supervisor.Policy.Cleanup.OnStackComplete == "" {
+		t.Fatalf("status policy cleanup defaults not echoed: %#v", status.State.Supervisor.Policy.Cleanup)
+	}
+}
+
 func TestIssueStackServiceSubmitStatusCancel(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	store := NewIssueStackDiskStoreAt(t.TempDir())

@@ -754,6 +754,7 @@ func pipelineConfigFromRequest(req mcp.CallToolRequest) pipeline.PipelineConfig 
 		ReviewEffort:              req.GetString("review_effort", ""),
 		FixEffort:                 req.GetString("fix_effort", ""),
 		MaxReviewIterations:       req.GetInt("max_review_iterations", 0),
+		DeferredACs:               req.GetString("deferred_acs", ""),
 		RulesDir:                  firstNonEmpty(req.GetString("rules_dir", ""), os.Getenv("AGENT_RULES_DIR")),
 		InjectAll:                 req.GetBool("inject_all", strings.EqualFold(os.Getenv("AGENT_INJECT_ALL_RULES"), "true")),
 		RemoveWorktree:            req.GetBool("remove_worktree", false),

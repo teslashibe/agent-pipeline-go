@@ -25,6 +25,14 @@ type IssueStackGitHubClient interface {
 	FindIssueByBodySignature(ctx context.Context, repo, signature string) (*Issue, error)
 	GetPullRequestEvidence(ctx context.Context, repo string, number int) (*IssueStackPREvidence, error)
 	MergePullRequest(ctx context.Context, repo string, number int, baseBranch string) (*IssueStackMergeEvidence, error)
+	// CommentIssue posts a comment on a GitHub issue. Used for outward
+	// escalation when a stack is persistently blocked.
+	CommentIssue(ctx context.Context, repo string, number int, body string) error
+	// CommentPR posts a comment on a PR. Used to escalate on a blocked node's PR.
+	CommentPR(ctx context.Context, repo string, number int, body string) error
+	// DeleteRemoteBranch deletes a merged child PR's remote branch per the
+	// cleanup.on_node_merge policy.
+	DeleteRemoteBranch(ctx context.Context, repo, branch string) error
 }
 
 type IssueStackWorkerStarter interface {
@@ -69,6 +77,7 @@ type IssueStackSupervisor struct {
 	Starter                   PipelineStarter
 	WorkerStarter             IssueStackWorkerStarter
 	FinalValidator            IssueStackFinalValidator
+	Operator                  OperatorInvoker
 	WorkerAlive               func(int) bool
 	Now                       func() time.Time
 	Timeout                   time.Duration
@@ -82,6 +91,18 @@ type IssueStackSupervisor struct {
 	AutoCommitProviderChanges bool
 	StageTimeout              time.Duration
 	PipelineTimeout           time.Duration
+
+	// DeferredACs is the review.deferred_acs policy ("allow"|"block") threaded
+	// into every stack-node pipeline config so the stack supervisor surface honors
+	// deferred acceptance criteria consistently with the flat pipeline (#154).
+	DeferredACs string
+	// StateDir / StackStateDir scope the on_stack_complete=prune cleanup to this
+	// stack's state directories.
+	StateDir      string
+	StackStateDir string
+	// CleanupRunner runs the cleanup engine. Overridable so tests inject a fake;
+	// defaults to Cleanup.
+	CleanupRunner func(context.Context, CleanupOptions) (CleanupResult, error)
 }
 
 func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (IssueStackReconcileResult, error) {
@@ -134,6 +155,9 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	if err := s.recoverRuns(ctx, stack, &report, now); err != nil {
 		return IssueStackReconcileResult{}, err
 	}
+	if err := s.runOperator(ctx, stack, &report, now); err != nil {
+		return IssueStackReconcileResult{}, err
+	}
 	if err := s.mergeReadyNodes(ctx, stack, &report, now); err != nil {
 		return IssueStackReconcileResult{}, err
 	}
@@ -160,6 +184,14 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	if err := s.reconcileFinalValidation(ctx, stack, &report, now); err != nil {
 		s.persistBlocked(stack, "", err.Error(), now)
 	}
+	// Outward escalation + fail-open cleanup run after the final status for this
+	// tick is known. Neither changes stack status: escalation notifies GitHub,
+	// cleanup prunes state / deletes branches and escalates on failure.
+	s.reconcileEscalation(ctx, stack, &report, now)
+	s.cleanupOnStackComplete(ctx, stack, now)
+	// Heartbeat: stamp liveness at the tick boundary so operators and the daemon
+	// can observe progress without parsing logs.
+	stack.LastReconcileAt = &now
 	sortIssueStackState(stack)
 	if err := s.Store.WriteState(stack); err != nil {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: write state failed", err)
