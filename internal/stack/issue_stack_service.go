@@ -196,7 +196,7 @@ func (s IssueStackService) Reconcile(ctx context.Context, stackID string) (Issue
 	if stack.Status == IssueStackStatusCancelled {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
 	}
-	supervisor := defaultIssueStackSupervisor(s.Store, s.Now, s.timeouts())
+	supervisor := defaultIssueStackSupervisor(s.Store, s.Now, s.timeouts(stack))
 	return supervisor.Reconcile(ctx, stack.StackID)
 }
 
@@ -230,10 +230,25 @@ type issueStackTimeouts struct {
 	FinalReview time.Duration
 }
 
-// timeouts resolves the per-class timeouts, falling back to the built-in defaults
-// when a class was not configured.
-func (s IssueStackService) timeouts() issueStackTimeouts {
+// timeouts resolves the per-class timeouts with a three-layer precedence:
+// service fields (env-configured in defaultServiceFactory) win over persisted
+// policy (stack.Supervisor.Policy.Timeouts), which wins over the built-in
+// defaults. Threading the persisted policy here is what makes
+// SupervisorPolicy.Timeouts a live override rather than dead config (#172).
+func (s IssueStackService) timeouts(stack *IssueStack) issueStackTimeouts {
 	t := issueStackTimeouts{Tick: s.Timeout, Stage: s.StageTimeout, FinalReview: s.FinalReviewTimeout}
+	if stack != nil {
+		pol := stack.Supervisor.Policy.Timeouts
+		if t.Tick <= 0 && pol.TickSeconds > 0 {
+			t.Tick = time.Duration(pol.TickSeconds) * time.Second
+		}
+		if t.Stage <= 0 && pol.StageSeconds > 0 {
+			t.Stage = time.Duration(pol.StageSeconds) * time.Second
+		}
+		if t.FinalReview <= 0 && pol.FinalReviewSeconds > 0 {
+			t.FinalReview = time.Duration(pol.FinalReviewSeconds) * time.Second
+		}
+	}
 	if t.Tick <= 0 {
 		t.Tick = DefaultIssueStackTimeout
 	}

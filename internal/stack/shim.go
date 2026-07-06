@@ -56,6 +56,7 @@ type (
 	RuntimeMonitorConfig       = pipeline.RuntimeMonitorConfig
 	SupervisorConfig           = pipeline.SupervisorConfig
 	SupervisorPolicy           = pipeline.SupervisorPolicy
+	SupervisorTimeoutPolicy    = pipeline.SupervisorTimeoutPolicy
 	SupervisorDecision         = pipeline.SupervisorDecision
 	SupervisorReport           = pipeline.SupervisorReport
 	TicketRef                  = pipeline.TicketRef
