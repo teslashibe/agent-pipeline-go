@@ -53,7 +53,15 @@ const (
 	IssueStackAuditFinalFinding        = "final_finding"
 	IssueStackAuditFinalFollowUp       = "final_follow_up"
 	IssueStackAuditFinalPR             = "final_pr"
+	IssueStackAuditOperator            = "operator_action"
+	IssueStackAuditOperatorAdvice      = "operator_advice"
+	IssueStackAuditEscalate            = "escalate"
 )
+
+// IssueStackActorOperator is the audit actor stamped on operator-driven
+// recovery events (issue #156), distinguishing autonomous agent-operator
+// actions from deterministic supervisor actions.
+const IssueStackActorOperator = "operator"
 
 const (
 	IssueStackFinalPhaseChildNodes      = "child_nodes"
@@ -146,6 +154,7 @@ type IssueStackNode struct {
 	MergeState     string                    `json:"merge_state,omitempty"`
 	Error          string                    `json:"error,omitempty"`
 	BlockingReason string                    `json:"blocking_reason,omitempty"`
+	BlockedTicks   int                       `json:"blocked_ticks,omitempty"`
 	CreatedAt      time.Time                 `json:"created_at"`
 	UpdatedAt      time.Time                 `json:"updated_at"`
 	StartedAt      *time.Time                `json:"started_at,omitempty"`
@@ -241,6 +250,8 @@ type IssueStackAuditEvent struct {
 	DependencyID   string    `json:"dependency_id,omitempty"`
 	ResultingState string    `json:"resulting_state,omitempty"`
 	Body           string    `json:"body,omitempty"`
+	Actor          string    `json:"actor,omitempty"`
+	Justification  string    `json:"justification,omitempty"`
 }
 
 type IssueStackFollowUpIssue struct {
@@ -924,6 +935,28 @@ func (s *IssueStack) appendAudit(action, nodeID, dependencyID, resultingState, b
 		DependencyID:   strings.TrimSpace(dependencyID),
 		ResultingState: strings.TrimSpace(resultingState),
 		Body:           strings.TrimSpace(body),
+	})
+}
+
+// appendOperatorAudit records an audit event carrying an actor and
+// justification, used for operator-driven recovery (issue #156).
+func (s *IssueStack) appendOperatorAudit(action, nodeID, resultingState, actor, justification, body string, now time.Time) {
+	if s == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	s.AuditEvents = append(s.AuditEvents, IssueStackAuditEvent{
+		ID:             fmt.Sprintf("stack_audit_%d_%d", now.UnixNano(), len(s.AuditEvents)+1),
+		Time:           now,
+		Action:         action,
+		StackID:        s.StackID,
+		NodeID:         strings.TrimSpace(nodeID),
+		ResultingState: strings.TrimSpace(resultingState),
+		Body:           strings.TrimSpace(body),
+		Actor:          strings.TrimSpace(actor),
+		Justification:  strings.TrimSpace(justification),
 	})
 }
 

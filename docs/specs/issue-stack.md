@@ -74,11 +74,18 @@ One tick runs to convergence, in order (`issue_stack_supervisor.go:119-170`):
 5. `recoverManuallyMergedPRs` — reconcile operator-merged PRs.
 6. `unblockRecoveredDependents` / `propagateBlockedDependents`.
 7. `recoverRuns` — worker recovery (see supervisor below).
-8. `mergeReadyNodes` — merge-gate + merge child PRs into the feature branch.
-9. Follow-up issue creation (`PlanHardeningTickets` → `createFollowUpIssues`).
-10. `updateIssueStackStatus`, then `startRunnable`.
-11. `reconcileFinalValidation`.
-12. Persist via `Store.WriteState`.
+8. `runOperator` — policy-bounded agent-operator recovery for nodes still
+   blocked when `operator.mode` is `advise`/`act` (issue #156). The operator
+   returns a decision; the supervisor validates it against `operator.authority`
+   (hard exclusions enforced in code) and executes it through its own service
+   methods, stamping one `actor=operator` audit per action. Outside authority,
+   over budget, or on decline the case escalates (see
+   [`specs/supervisor-policy.md`](../../specs/supervisor-policy.md)).
+9. `mergeReadyNodes` — merge-gate + merge child PRs into the feature branch.
+10. Follow-up issue creation (`PlanHardeningTickets` → `createFollowUpIssues`).
+11. `updateIssueStackStatus`, then `startRunnable`.
+12. `reconcileFinalValidation`.
+13. Persist via `Store.WriteState`.
 
 **Idempotency** is the defining property: every side-effecting action is guarded
 by `hasAudit`/`auditOnce` keyed on a deterministic `auditKey(...)`, so re-running

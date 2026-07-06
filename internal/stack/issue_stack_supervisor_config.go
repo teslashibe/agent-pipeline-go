@@ -168,7 +168,7 @@ func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, ti
 			Store:          store,
 			RepoDir:        repoDir,
 			StageTimeout:   timeout,
-		}, Now: now, Timeout: timeout,
+		}, Operator: providerOperatorInvoker{}, Now: now, Timeout: timeout,
 		RepoDir:                   repoDir,
 		WorktreeParent:            strings.TrimSpace(os.Getenv("AGENT_WORKTREE_PARENT")),
 		RulesDir:                  strings.TrimSpace(os.Getenv("AGENT_RULES_DIR")),

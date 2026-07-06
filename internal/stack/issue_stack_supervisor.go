@@ -69,6 +69,7 @@ type IssueStackSupervisor struct {
 	Starter                   PipelineStarter
 	WorkerStarter             IssueStackWorkerStarter
 	FinalValidator            IssueStackFinalValidator
+	Operator                  OperatorInvoker
 	WorkerAlive               func(int) bool
 	Now                       func() time.Time
 	Timeout                   time.Duration
@@ -132,6 +133,9 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	s.unblockRecoveredDependents(stack, &report, now)
 	s.propagateBlockedDependents(stack, &report, now)
 	if err := s.recoverRuns(ctx, stack, &report, now); err != nil {
+		return IssueStackReconcileResult{}, err
+	}
+	if err := s.runOperator(ctx, stack, &report, now); err != nil {
 		return IssueStackReconcileResult{}, err
 	}
 	if err := s.mergeReadyNodes(ctx, stack, &report, now); err != nil {
