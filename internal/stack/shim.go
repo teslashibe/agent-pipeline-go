@@ -65,6 +65,8 @@ const (
 	QARuntimeReportFailed               = pipeline.QARuntimeReportFailed
 	PipelineStatusManualReview          = pipeline.PipelineStatusManualReview
 	PipelineFailureProviderOutput       = pipeline.PipelineFailureProviderOutput
+	DeferredACsAllow                    = pipeline.DeferredACsAllow
+	DeferredACsBlock                    = pipeline.DeferredACsBlock
 	IssueStackStatusPending             = pipeline.IssueStackStatusPending
 	IssueStackAuditCancel               = pipeline.IssueStackAuditCancel
 	ChildIssueLabel                     = pipeline.ChildIssueLabel
@@ -162,6 +164,7 @@ var (
 	ClassifySupervisorFailure         = pipeline.ClassifySupervisorFailure
 	EvaluatePRMergeGate               = pipeline.EvaluatePRMergeGate
 	EvaluateQARuntimeGate             = pipeline.EvaluateQARuntimeGate
+	ReviewMergeGatePasses             = pipeline.ReviewMergeGatePasses
 	GitRevParse                       = pipeline.GitRevParse
 	GitStatusShort                    = pipeline.GitStatusShort
 	InsertIssueStackFinalFollowUp     = pipeline.InsertIssueStackFinalFollowUp

@@ -57,6 +57,7 @@ type PipelineState struct {
 	QARuntime        *QARuntimeState                  `json:"qa_runtime,omitempty"`
 	Events           []PipelineEvent                  `json:"events,omitempty"`
 	AuditEvents      []AuditEvent                     `json:"audit_events,omitempty"`
+	DeferredACs      []DeferredACRecord               `json:"deferred_acs,omitempty"`
 	ProcessedActions map[string]PipelineCommandResult `json:"processed_actions,omitempty"`
 	SlackTransitions map[string]string                `json:"slack_transitions,omitempty"`
 

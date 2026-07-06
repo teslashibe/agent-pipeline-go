@@ -90,6 +90,11 @@ type IssueStackSupervisor struct {
 	AutoCommitProviderChanges bool
 	StageTimeout              time.Duration
 	PipelineTimeout           time.Duration
+
+	// DeferredACs is the review.deferred_acs policy ("allow"|"block") threaded
+	// into every stack-node pipeline config so the stack supervisor surface honors
+	// deferred acceptance criteria consistently with the flat pipeline (#154).
+	DeferredACs string
 	// StateDir / StackStateDir scope the on_stack_complete=prune cleanup to this
 	// stack's state directories.
 	StateDir      string

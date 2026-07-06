@@ -295,7 +295,7 @@ func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNod
 		Repo: node.Repo, Number: node.PRNumber, ExpectedBaseBranch: stack.FeatureBranch,
 		BaseBranch: "", CIStatus: "", LocalVerificationStatus: "passed",
 		LinkedIssue: node.IssueNumber, BranchFresh: false,
-		ReviewPresent: st.Review != nil, ReviewAllMet: st.Review != nil && st.Review.AllMet,
+		ReviewPresent: st.Review != nil, ReviewAllMet: ReviewMergeGatePasses(st),
 		Approved: stack.Supervisor.AllowSupervisorAutoApproval || stack.Supervisor.Policy.SupervisorAutoApproves() || (st.Approval != nil && st.Approval.Status == PipelineApprovalApproved),
 	}
 	if st.Checks != nil {
@@ -412,6 +412,7 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 		RulesDir: strings.TrimSpace(s.RulesDir), InjectAll: s.InjectAll,
 		RemoveWorktree: s.RemoveWorktree, AutoCommitProviderChanges: s.AutoCommitProviderChanges,
 		StageTimeout: s.StageTimeout, Timeout: s.PipelineTimeout,
+		DeferredACs: strings.TrimSpace(s.DeferredACs),
 	}
 	return applyIssueStackPipelineEnv(cfg)
 }
@@ -448,6 +449,9 @@ func applyIssueStackPipelineEnv(cfg PipelineConfig) PipelineConfig {
 		if n, err := parsePositiveInt(v); err == nil {
 			cfg.MaxReviewIterations = n
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_DEFERRED_ACS")); v != "" {
+		cfg.DeferredACs = v
 	}
 	return cfg
 }

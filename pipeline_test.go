@@ -261,7 +261,7 @@ func TestParseReviewVerdictRejectsMalformedAndNonObjectJSON(t *testing.T) {
 		{name: "missing all_met", raw: `{"summary":"ok","acceptance_criteria":[],"blocking_issues":[],"suggestions":[]}`, want: "missing required field all_met"},
 		{name: "missing blocking issues", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[],"suggestions":[]}`, want: "missing required field blocking_issues"},
 		{name: "missing suggestions", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[],"blocking_issues":[]}`, want: "missing required field suggestions"},
-		{name: "missing acceptance field", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[{"criterion":"AC","reason":"covered"}],"blocking_issues":[],"suggestions":[]}`, want: "missing required field met"},
+		{name: "missing acceptance field", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[{"criterion":"AC","reason":"covered"}],"blocking_issues":[],"suggestions":[]}`, want: "missing required field status"},
 		{name: "unsafe all met with blocking issues", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[{"criterion":"AC","met":true,"reason":"covered"}],"blocking_issues":["bug"],"suggestions":[]}`, want: "unsafe ReviewVerdict"},
 		{name: "unsafe all met with unmet acceptance", raw: `{"all_met":true,"summary":"ok","acceptance_criteria":[{"criterion":"AC","met":false,"reason":"missing"}],"blocking_issues":[],"suggestions":[]}`, want: "unsafe ReviewVerdict"},
 	}
