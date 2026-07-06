@@ -21,6 +21,8 @@ func clearPolicyEnv(t *testing.T) {
 		"AGENT_STACK_EFFORT", "AGENT_STACK_CLEANUP_ON_NODE_MERGE",
 		"AGENT_STACK_CLEANUP_ON_STACK_COMPLETE", "AGENT_STACK_CLEANUP_INCLUDE_REMOTE",
 		"AGENT_STACK_FINAL_PR_CLOSES_ISSUES",
+		"AGENT_STACK_FINAL_REVIEW_PROVIDER", "AGENT_STACK_FINAL_REVIEW_MODEL",
+		"AGENT_STACK_FINAL_REVIEW_TIMEOUT", "AGENT_STACK_FINAL_REVIEW_FAILOVER",
 	} {
 		t.Setenv(k, "")
 	}
@@ -53,6 +55,53 @@ func TestDefaultSupervisorPolicy(t *testing.T) {
 	}
 	if !p.Cleanup.FinalPRClosesIssues {
 		t.Errorf("cleanup.final_pr_closes_issues default = false, want true")
+	}
+	if p.FinalReview.Provider != DefaultFinalReviewProvider {
+		t.Errorf("final_review.provider default = %q, want %q", p.FinalReview.Provider, DefaultFinalReviewProvider)
+	}
+	if p.FinalReview.Model != "" || p.FinalReview.Timeout != "" || len(p.FinalReview.Failover) != 0 {
+		t.Errorf("final_review model/timeout/failover should default empty, got %+v", p.FinalReview)
+	}
+}
+
+func TestSupervisorPolicyFinalReviewFileAndEnv(t *testing.T) {
+	clearPolicyEnv(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.yaml")
+	yaml := `
+final_review:
+  provider: codex
+  model: gpt-5-codex
+  timeout: 20m
+  failover: [claude, gemini]
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ResolveSupervisorPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.FinalReview.Provider != "codex" || p.FinalReview.Model != "gpt-5-codex" || p.FinalReview.Timeout != "20m" {
+		t.Fatalf("final_review from file = %+v", p.FinalReview)
+	}
+	if len(p.FinalReview.Failover) != 2 || p.FinalReview.Failover[0] != "claude" || p.FinalReview.Failover[1] != "gemini" {
+		t.Fatalf("final_review.failover = %#v, want [claude gemini]", p.FinalReview.Failover)
+	}
+	// Env overlay wins over the file.
+	t.Setenv("AGENT_STACK_FINAL_REVIEW_PROVIDER", "claude")
+	t.Setenv("AGENT_STACK_FINAL_REVIEW_MODEL", "opus")
+	t.Setenv("AGENT_STACK_FINAL_REVIEW_TIMEOUT", "5m")
+	t.Setenv("AGENT_STACK_FINAL_REVIEW_FAILOVER", "codex, gemini")
+	p, err = ResolveSupervisorPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.FinalReview.Provider != "claude" || p.FinalReview.Model != "opus" || p.FinalReview.Timeout != "5m" {
+		t.Fatalf("env should win, got %+v", p.FinalReview)
+	}
+	if len(p.FinalReview.Failover) != 2 || p.FinalReview.Failover[0] != "codex" || p.FinalReview.Failover[1] != "gemini" {
+		t.Fatalf("env failover = %#v, want [codex gemini]", p.FinalReview.Failover)
 	}
 }
 
