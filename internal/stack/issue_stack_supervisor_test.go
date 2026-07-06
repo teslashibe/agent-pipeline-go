@@ -697,6 +697,11 @@ func TestIssueStackSupervisorRevivesBlockedStackAfterDependencyBlockClears(t *te
 }
 
 func TestPipelineConfigForNodeUsesPersistedReviewPolicy(t *testing.T) {
+	// applyIssueStackPipelineEnv layers AGENT_STACK_* env overrides on top of the
+	// persisted policy; clear the ones this test asserts on so an operator's
+	// ambient environment can't mask the persisted-policy behavior under test.
+	t.Setenv("AGENT_STACK_MAX_REVIEW_ITERATIONS", "")
+	t.Setenv("AGENT_STACK_DEFERRED_ACS", "")
 	now := time.Date(2026, 7, 6, 9, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
 	stack.Supervisor.Policy.Review.MaxIterations = 7

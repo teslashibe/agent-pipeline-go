@@ -22,6 +22,9 @@ type sequenceStackService struct {
 func (f *sequenceStackService) Submit(context.Context, stack.IssueStackSubmitRequest) (stack.IssueStackSubmitResult, error) {
 	return stack.IssueStackSubmitResult{}, nil
 }
+func (f *sequenceStackService) Extend(context.Context, stack.IssueStackExtendRequest) (stack.IssueStackExtendResult, error) {
+	return stack.IssueStackExtendResult{OK: true}, nil
+}
 func (f *sequenceStackService) Status(context.Context, string) (stack.IssueStackStatusResult, error) {
 	return stack.IssueStackStatusResult{}, nil
 }

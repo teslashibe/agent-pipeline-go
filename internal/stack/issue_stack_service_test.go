@@ -260,6 +260,169 @@ func TestIssueStackServiceJSONShape(t *testing.T) {
 	}
 }
 
+// AC 1 + AC 5: extend on a running fixture appends pending nodes with edges to
+// existing (even completed) nodes, emits an operator_extend audit per node, and
+// reconcile starts the new nodes once their dependencies are satisfied.
+func TestIssueStackServiceExtendAppendsAndReconcileStarts(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	store := &memoryIssueStackStore{}
+	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
+	submitted, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		Repo:          "teslashibe/agent-pipeline-go",
+		BaseBranch:    "main",
+		FeatureBranch: "feature/extend",
+		Issues:        []string{"teslashibe/agent-pipeline-go#88"},
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	// Mark the existing node completed so the appended node depends on a
+	// finished node — extend must still resolve the edge and leave #88 alone.
+	if err := SetIssueStackNodeStatus(submitted.State, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status:       IssueStackNodeCompleted,
+		Merged:       boolPtr(true),
+		MergedBranch: submitted.State.FeatureBranch,
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+	if err := store.WriteState(submitted.State); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+
+	extended, err := service.Extend(context.Background(), IssueStackExtendRequest{
+		StackID: submitted.StackID,
+		Issues:  []string{"teslashibe/agent-pipeline-go#90"},
+		Depends: []string{"teslashibe/agent-pipeline-go#90:teslashibe/agent-pipeline-go#88"},
+	})
+	if err != nil {
+		t.Fatalf("Extend: %v", err)
+	}
+	if !extended.OK || len(extended.AddedNodes) != 1 || extended.AddedNodes[0] != "teslashibe/agent-pipeline-go#90" {
+		t.Fatalf("extend result = %#v", extended)
+	}
+	newNode := issueStackNodeByID(extended.State, "teslashibe/agent-pipeline-go#90")
+	if newNode == nil || newNode.Status != IssueStackNodePending {
+		t.Fatalf("appended node = %#v", newNode)
+	}
+	if len(newNode.Dependencies) != 1 || newNode.Dependencies[0] != "teslashibe/agent-pipeline-go#88" {
+		t.Fatalf("appended node deps = %#v", newNode.Dependencies)
+	}
+	if newNode.PipelineConfig == nil || newNode.PipelineConfig.BaseBranch != extended.State.FeatureBranch {
+		t.Fatalf("appended node pipeline config = %#v", newNode.PipelineConfig)
+	}
+	// Existing completed node is untouched.
+	if existing := issueStackNodeByID(extended.State, "teslashibe/agent-pipeline-go#88"); existing == nil || existing.Status != IssueStackNodeCompleted {
+		t.Fatalf("existing node disturbed = %#v", existing)
+	}
+	if got := countIssueStackAudit(extended.State, IssueStackAuditOperatorExtend); got != 1 {
+		t.Fatalf("operator_extend audit count = %d, want 1", got)
+	}
+
+	// Reconcile via the supervisor: the appended node's dependency is satisfied
+	// (its only dep is completed), so it must start.
+	memStore := newMemoryIssueStackStore(extended.State)
+	starter := &fakePipelineStarter{}
+	supervisor := issueStackSupervisorForTest(memStore, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, starter, &fakeIssueStackGitHub{}, now.Add(2*time.Minute))
+	result, err := supervisor.Reconcile(context.Background(), extended.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	started := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#90")
+	if started == nil || started.Status != IssueStackNodeRunning {
+		t.Fatalf("appended node after reconcile = %#v", started)
+	}
+}
+
+// AC 2: extend rejects duplicate node IDs and cycle-creating edges.
+func TestIssueStackServiceExtendRejectsDuplicatesAndCycles(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	store := &memoryIssueStackStore{}
+	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
+	submitted, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		Repo:          "teslashibe/agent-pipeline-go",
+		BaseBranch:    "main",
+		FeatureBranch: "feature/extend-reject",
+		Issues:        []string{"teslashibe/agent-pipeline-go#88", "teslashibe/agent-pipeline-go#89"},
+		Depends:       []string{"teslashibe/agent-pipeline-go#89:teslashibe/agent-pipeline-go#88"},
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	// Duplicate node ID (#88 already exists).
+	if _, err := service.Extend(context.Background(), IssueStackExtendRequest{
+		StackID: submitted.StackID,
+		Issues:  []string{"teslashibe/agent-pipeline-go#88"},
+	}); err == nil {
+		t.Fatal("Extend with duplicate node ID: want error, got nil")
+	}
+	// Cycle: new #90 depends on #88, and existing #88 is made to depend on #90
+	// — extend cannot rewrite existing edges, so instead build a two-node
+	// append that forms a cycle among the new nodes.
+	if _, err := service.Extend(context.Background(), IssueStackExtendRequest{
+		StackID: submitted.StackID,
+		Issues:  []string{"teslashibe/agent-pipeline-go#90", "teslashibe/agent-pipeline-go#91"},
+		Depends: []string{
+			"teslashibe/agent-pipeline-go#90:teslashibe/agent-pipeline-go#91",
+			"teslashibe/agent-pipeline-go#91:teslashibe/agent-pipeline-go#90",
+		},
+	}); err == nil {
+		t.Fatal("Extend with cycle: want error, got nil")
+	}
+	// The stack must be left unchanged after rejected extends.
+	status, err := service.Status(context.Background(), submitted.StackID)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if len(status.State.Nodes) != 2 {
+		t.Fatalf("stack node count after rejected extends = %d, want 2", len(status.State.Nodes))
+	}
+}
+
+// AC 3: submit on an existing non-terminal stack errors without -force and
+// succeeds with it.
+func TestIssueStackServiceSubmitOverwriteGuard(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	store := &memoryIssueStackStore{}
+	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
+	first, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		Repo:          "teslashibe/agent-pipeline-go",
+		BaseBranch:    "main",
+		FeatureBranch: "feature/guard",
+		Issues:        []string{"teslashibe/agent-pipeline-go#88"},
+	})
+	if err != nil {
+		t.Fatalf("first Submit: %v", err)
+	}
+	if isTerminal := IsTerminalIssueStackStatus(first.State.Status); isTerminal {
+		t.Fatalf("fresh stack unexpectedly terminal: %q", first.State.Status)
+	}
+	// Re-submit without force must be rejected.
+	if _, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		StackID:       first.StackID,
+		Repo:          "teslashibe/agent-pipeline-go",
+		BaseBranch:    "main",
+		FeatureBranch: "feature/guard",
+		Issues:        []string{"teslashibe/agent-pipeline-go#99"},
+	}); err == nil {
+		t.Fatal("re-submit without -force: want error, got nil")
+	}
+	// With force it succeeds and overwrites.
+	forced, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		StackID:       first.StackID,
+		Repo:          "teslashibe/agent-pipeline-go",
+		BaseBranch:    "main",
+		FeatureBranch: "feature/guard",
+		Issues:        []string{"teslashibe/agent-pipeline-go#99"},
+		Force:         true,
+	})
+	if err != nil {
+		t.Fatalf("forced Submit: %v", err)
+	}
+	if len(forced.State.Nodes) != 1 || forced.State.Nodes[0].ID != "teslashibe/agent-pipeline-go#99" {
+		t.Fatalf("forced overwrite nodes = %#v", forced.State.Nodes)
+	}
+}
+
 func TestIssueStackServiceReconcileRecordsDependencyBlockedAuditIdempotently(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	store := &memoryIssueStackStore{}

@@ -14,6 +14,7 @@ import (
 
 type fakeStackService struct {
 	submitReq    stack.IssueStackSubmitRequest
+	extendReq    stack.IssueStackExtendRequest
 	statusID     string
 	statusState  *pipeline.IssueStack
 	cancelID     string
@@ -30,6 +31,15 @@ func (f *fakeStackService) Submit(_ context.Context, req stack.IssueStackSubmitR
 	}
 	state := &pipeline.IssueStack{StackID: "stack-1", Status: pipeline.IssueStackStatusPending, Provider: req.Provider}
 	return stack.IssueStackSubmitResult{OK: true, StackID: "stack-1", Status: state.Status, Provider: req.Provider, State: state}, nil
+}
+
+func (f *fakeStackService) Extend(_ context.Context, req stack.IssueStackExtendRequest) (stack.IssueStackExtendResult, error) {
+	f.extendReq = req
+	if f.err != nil {
+		return stack.IssueStackExtendResult{}, f.err
+	}
+	state := &pipeline.IssueStack{StackID: req.StackID, Status: pipeline.IssueStackStatusPending}
+	return stack.IssueStackExtendResult{OK: true, StackID: req.StackID, Status: state.Status, AddedNodes: req.Issues, State: state}, nil
 }
 
 func (f *fakeStackService) Status(_ context.Context, id string) (stack.IssueStackStatusResult, error) {
@@ -262,6 +272,56 @@ func TestRunSubmitParsesRepeatedFlagsAndWritesJSON(t *testing.T) {
 		t.Fatalf("decode stdout: %v\n%s", err, stdout.String())
 	}
 	if got["ok"] != true || got["stack_id"] != "stack-1" || got["provider"] != "gemini" {
+		t.Fatalf("stdout shape = %#v", got)
+	}
+}
+
+func TestRunSubmitForcesFlag(t *testing.T) {
+	fake := &fakeStackService{}
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"submit",
+		"--repo", "teslashibe/agent-pipeline-go",
+		"--base-branch", "main",
+		"--feature-branch", "feature/stack",
+		"--issue", "teslashibe/agent-pipeline-go#88",
+		"--force",
+		"--state-dir", "/tmp/stacks",
+	}, &stdout, &stderr, func(string) stackService { return fake }, nilValidatorFactory)
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	if !fake.submitReq.Force {
+		t.Fatalf("submit req force = %v, want true", fake.submitReq.Force)
+	}
+}
+
+func TestRunExtendParsesFlagsAndDispatches(t *testing.T) {
+	fake := &fakeStackService{}
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"extend",
+		"--stack-id", "stack-9",
+		"--issue", "teslashibe/agent-pipeline-go#90",
+		"--depends", "teslashibe/agent-pipeline-go#90:teslashibe/agent-pipeline-go#88",
+		"--state-dir", "/tmp/stacks",
+	}, &stdout, &stderr, func(stateDir string) stackService {
+		if stateDir != "/tmp/stacks" {
+			t.Fatalf("stateDir = %q", stateDir)
+		}
+		return fake
+	}, nilValidatorFactory)
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	if fake.extendReq.StackID != "stack-9" || len(fake.extendReq.Issues) != 1 || len(fake.extendReq.Depends) != 1 {
+		t.Fatalf("extend req = %#v", fake.extendReq)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("decode stdout: %v\n%s", err, stdout.String())
+	}
+	if got["ok"] != true || got["stack_id"] != "stack-9" {
 		t.Fatalf("stdout shape = %#v", got)
 	}
 }

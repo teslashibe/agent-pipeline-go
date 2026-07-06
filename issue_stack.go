@@ -55,6 +55,7 @@ const (
 	IssueStackAuditFinalPR             = "final_pr"
 	IssueStackAuditOperator            = "operator_action"
 	IssueStackAuditOperatorAdvice      = "operator_advice"
+	IssueStackAuditOperatorExtend      = "operator_extend"
 	IssueStackAuditEscalate            = "escalate"
 	IssueStackAuditEscalation          = "escalation"
 	IssueStackAuditEscalationCleared   = "escalation_cleared"

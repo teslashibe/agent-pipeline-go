@@ -31,6 +31,17 @@ agent-stack submit \
   -state-dir "$AGENT_STATE_DIR/stacks" \
   -issue owner/name#1 -issue owner/name#2 \
   -depends owner/name#2:owner/name#1
+# Submit refuses to overwrite an existing NON-TERMINAL stack-id (it would discard
+# node progress). Pass -force to overwrite deliberately, or use `extend` (below)
+# to append work to a live stack.
+
+# 1b. Extend: append nodes to a stack that is already submitted/running without
+#     touching running/completed nodes. Dependency edges may reference existing
+#     nodes; duplicate IDs and cycle-creating edges are rejected. The next
+#     reconcile/supervise tick starts the new nodes once their deps are merged.
+agent-stack extend \
+  -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> \
+  -issue owner/name#3 -depends owner/name#3:owner/name#1
 
 # 2. Supervise: run the reconcile loop in-process until terminal (PRIMARY PATH).
 #    supervise replaces the old `while true; reconcile; sleep 30` bash loop. It

@@ -18,6 +18,7 @@ var (
 	IssueStackEdges                 = issueStackEdges
 	IssueStackFollowUpBySignature   = issueStackFollowUpBySignature
 	IssueStackValidationError       = issueStackValidationError
+	IsTerminalIssueStackStatus      = isTerminalIssueStackStatus
 	NormalizeProvider               = normalizeProvider
 	PipelineIsTerminalSuccess       = pipelineIsTerminalSuccess
 	PipelineNeedsManualReview       = pipelineNeedsManualReview

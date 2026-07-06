@@ -89,6 +89,7 @@ const (
 	IssueStackAuditNodeStatusChange     = pipeline.IssueStackAuditNodeStatusChange
 	IssueStackAuditOperator             = pipeline.IssueStackAuditOperator
 	IssueStackAuditOperatorAdvice       = pipeline.IssueStackAuditOperatorAdvice
+	IssueStackAuditOperatorExtend       = pipeline.IssueStackAuditOperatorExtend
 	IssueStackAuditEscalate             = pipeline.IssueStackAuditEscalate
 	IssueStackActorOperator             = pipeline.IssueStackActorOperator
 	OperatorActionRecoverManualMerge    = pipeline.OperatorActionRecoverManualMerge
@@ -186,6 +187,7 @@ var (
 	InsertIssueStackFinalFollowUp     = pipeline.InsertIssueStackFinalFollowUp
 	IssueStackNodeID                  = pipeline.IssueStackNodeID
 	IssueStackReadyForFinalValidation = pipeline.IssueStackReadyForFinalValidation
+	IsTerminalIssueStackStatus        = pipeline.IsTerminalIssueStackStatus
 	NewDiskStore                      = pipeline.NewDiskStore
 	NewGH                             = pipeline.NewGH
 	NewIssueStack                     = pipeline.NewIssueStack
