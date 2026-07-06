@@ -30,7 +30,7 @@ domain model, so the core still builds without the stack package.
 | `issue_stack_errors.go` (core) | Typed `IssueStackError` codes and idempotent-retry hints. |
 | `state_transitions.go` (core) | Pure transitions the stack consumes: `SetNodeBlocked`, `ApplyFinalValidationPhase`, `PipelineIsTerminalSuccess`, `PipelineNeedsManualReview`. |
 | `stack_exports.go` (core) | Exported handles (`AppendAudit`, `UpdateIssueStackStatus`, …) that `internal/stack` consumes one-way. |
-| `internal/stack/issue_stack_service.go` | API surface: `Submit`, `Status`, `Cancel`, `AcceptResidualRisk`, `Reconcile`. |
+| `internal/stack/issue_stack_service.go` | API surface: `Submit`, `Extend`, `Status`, `Cancel`, `AcceptResidualRisk`, `Reconcile`. |
 | `internal/stack/issue_stack_supervisor.go` | Reconcile engine top loop (`IssueStackSupervisor.Reconcile`): refresh + dispatch. |
 | `internal/stack/issue_stack_supervisor_lifecycle.go` | Node lifecycle: recover, merge-gate, dependency block/unblock, hardening follow-ups. |
 | `internal/stack/issue_stack_supervisor_config.go` | Config/env accessors and collaborator construction (`defaultIssueStackSupervisor`). |
@@ -56,6 +56,25 @@ domain model, so the core still builds without the stack package.
   `issueStackDependencyBlockReason` — the dependency must be `completed` **and**
   `Merged` **and** `MergedBranch == stack.FeatureBranch`. Merely completing a
   dependency is not enough; its PR must be merged into the feature branch.
+
+## Appending work: `Extend` and the submit overwrite guard
+
+- `IssueStackService.Extend` (`agent-stack extend`) appends new pending nodes and
+  dependency edges to an existing, non-terminal stack. Dependency edges may point
+  at nodes already in the stack (even `completed`/`merged` ones); the new
+  subgraph is validated with `ValidateIssueStack` (duplicate-node, missing-dep and
+  cycle detection). New issue IDs that already exist in the stack are rejected,
+  and running/completed nodes are left untouched. Extend emits one
+  `operator_extend` audit event (actor `operator`) per appended node, reopens the
+  stack via `updateIssueStackStatus`, and attaches pipeline configs only to the
+  new nodes — existing configs are preserved. Reconcile then starts the appended
+  nodes once their dependencies are satisfied. Extending a `cancelled` stack is
+  rejected.
+- `Submit` refuses to overwrite an existing **non-terminal** stack-id unless
+  `-force` is passed (`IssueStackSubmitRequest.Force`); re-submitting would
+  otherwise discard node progress. Terminal stacks (`completed`/`blocked`/
+  `failed`/`cancelled`) overwrite freely, matching prior behavior. Prefer
+  `extend` to add work to a live stack.
 
 ## The reconcile "tick"
 

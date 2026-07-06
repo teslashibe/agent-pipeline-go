@@ -32,6 +32,9 @@ type IssueStackSubmitRequest struct {
 	Depends       []string         `json:"depends,omitempty"`
 	Provider      Provider         `json:"provider,omitempty"`
 	Policy        SupervisorPolicy `json:"policy,omitempty"`
+	// Force allows overwriting an existing non-terminal stack. Without it,
+	// Submit refuses to clobber a live stack and lose node progress (#157).
+	Force bool `json:"force,omitempty"`
 }
 
 type IssueStackSubmitResult struct {
@@ -40,6 +43,20 @@ type IssueStackSubmitResult struct {
 	Status   string      `json:"status"`
 	Provider Provider    `json:"provider"`
 	State    *IssueStack `json:"state"`
+}
+
+type IssueStackExtendRequest struct {
+	StackID string   `json:"stack_id"`
+	Issues  []string `json:"issues"`
+	Depends []string `json:"depends,omitempty"`
+}
+
+type IssueStackExtendResult struct {
+	OK         bool        `json:"ok"`
+	StackID    string      `json:"stack_id"`
+	Status     string      `json:"status"`
+	AddedNodes []string    `json:"added_nodes"`
+	State      *IssueStack `json:"state"`
 }
 
 type IssueStackStatusResult struct {
@@ -101,6 +118,11 @@ func (s IssueStackService) Submit(ctx context.Context, req IssueStackSubmitReque
 	if stackID == "" {
 		stackID = deterministicIssueStackID(req.Repo, req.FeatureBranch)
 	}
+	// Guard against overwriting a live stack: re-submitting an existing
+	// non-terminal stack-id would discard node progress. Require -force (#157).
+	if existing, ok := s.Store.ReadState(stackID); ok && !req.Force && !IsTerminalIssueStackStatus(existing.Status) {
+		return IssueStackSubmitResult{}, NewIssueStackError(IssueStackErrorValidationFailed, fmt.Sprintf("issue stack %q already exists with status %q; pass -force to overwrite (this discards node progress) or use 'agent-stack extend' to append nodes", stackID, existing.Status), nil)
+	}
 	stack, err := NewIssueStack(IssueStackCreateInput{
 		StackID:       stackID,
 		Repo:          req.Repo,
@@ -122,6 +144,82 @@ func (s IssueStackService) Submit(ctx context.Context, req IssueStackSubmitReque
 		return IssueStackSubmitResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack service: write state failed", err)
 	}
 	return IssueStackSubmitResult{OK: true, StackID: stack.StackID, Status: stack.Status, Provider: provider, State: stack}, nil
+}
+
+// Extend appends new pending nodes (and their dependency edges) to an existing
+// stack without disturbing running/completed nodes. Dependencies may reference
+// existing nodes; duplicate IDs and cycle-creating edges are rejected (#157).
+func (s IssueStackService) Extend(ctx context.Context, req IssueStackExtendRequest) (IssueStackExtendResult, error) {
+	stack, err := s.read(ctx, req.StackID)
+	if err != nil {
+		return IssueStackExtendResult{}, err
+	}
+	ctx, cancel := s.boundedContext(ctx)
+	defer cancel()
+	// Extending a terminally cancelled stack is meaningless: the run is closed.
+	if stack.Status == IssueStackStatusCancelled {
+		return IssueStackExtendResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
+	}
+	now := s.now()
+	existing := make(map[string]bool, len(stack.Nodes))
+	for i := range stack.Nodes {
+		existing[stack.Nodes[i].ID] = true
+	}
+	inputs, err := issueStackNodesFromRequestWithExisting(req.Issues, req.Depends, existing)
+	if err != nil {
+		return IssueStackExtendResult{}, err
+	}
+	added := make([]string, 0, len(inputs))
+	for _, in := range inputs {
+		ref, err := ParseIssueRef(in.IssueRef)
+		if err != nil {
+			return IssueStackExtendResult{}, NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
+		}
+		id := IssueStackNodeID(ref)
+		deps := make([]string, 0, len(in.Dependencies))
+		for _, dep := range in.Dependencies {
+			depRef, err := ParseIssueRef(dep)
+			if err != nil {
+				return IssueStackExtendResult{}, NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
+			}
+			deps = append(deps, IssueStackNodeID(depRef))
+		}
+		stack.Nodes = append(stack.Nodes, IssueStackNode{
+			ID:           id,
+			IssueRef:     id,
+			Repo:         ref.Repo,
+			IssueNumber:  ref.IssueNumber,
+			Status:       IssueStackNodePending,
+			Dependencies: uniqueSortedStrings(deps),
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		})
+		added = append(added, id)
+	}
+	stack.Edges = issueStackEdges(stack.Nodes)
+	// ValidateIssueStack runs topological ordering (cycle detection),
+	// duplicate-node and missing-dependency checks against the full graph.
+	if err := ValidateIssueStack(stack, now); err != nil {
+		return IssueStackExtendResult{}, NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
+	}
+	// Attach pipeline configs to the newly appended nodes only; existing configs
+	// are preserved (guarded inside attachIssueStackPipelineConfigs).
+	attachIssueStackPipelineConfigs(stack, stack.Provider)
+	for _, id := range added {
+		stack.AppendOperatorAudit(IssueStackAuditOperatorExtend, id, IssueStackNodePending, IssueStackActorOperator, "", "node appended via extend", now)
+	}
+	stack.UpdatedAt = now
+	stack.Version++
+	// Reopen the stack so reconcile picks up the new pending nodes even if it
+	// had already reached a completed status.
+	updateIssueStackStatus(stack, now)
+	if err := ctx.Err(); err != nil {
+		return IssueStackExtendResult{}, err
+	}
+	if err := s.Store.WriteState(stack); err != nil {
+		return IssueStackExtendResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack service: write state failed", err)
+	}
+	return IssueStackExtendResult{OK: true, StackID: stack.StackID, Status: stack.Status, AddedNodes: added, State: stack}, nil
 }
 
 func (s IssueStackService) Status(ctx context.Context, stackID string) (IssueStackStatusResult, error) {
@@ -238,6 +336,16 @@ func normalizeIssueStackProvider(provider Provider) (Provider, error) {
 }
 
 func issueStackNodesFromRequest(issues, edges []string) ([]IssueStackNodeInput, error) {
+	return issueStackNodesFromRequestWithExisting(issues, edges, nil)
+}
+
+// issueStackNodesFromRequestWithExisting builds node inputs for the given
+// issues, resolving dependency edges against the union of the new issues and
+// any pre-existing node IDs. When existing is nil (submit), edges may only
+// reference the new issues. When existing is set (extend), edges may point at
+// nodes already in the stack, but a new issue that duplicates an existing node
+// ID is rejected.
+func issueStackNodesFromRequestWithExisting(issues, edges []string, existing map[string]bool) ([]IssueStackNodeInput, error) {
 	if len(issues) == 0 {
 		return nil, issueStackValidationError("at least one issue is required")
 	}
@@ -252,9 +360,20 @@ func issueStackNodesFromRequest(issues, edges []string) ([]IssueStackNodeInput, 
 		if _, ok := nodes[id]; ok {
 			return nil, issueStackValidationError("duplicate issue %q", id)
 		}
+		if existing[id] {
+			return nil, issueStackValidationError("issue %q already exists in stack", id)
+		}
 		node := &IssueStackNodeInput{IssueRef: id}
 		nodes[id] = node
 		order = append(order, id)
+	}
+	// resolvable is the set of node IDs an edge endpoint may reference: the new
+	// issues plus any existing stack nodes.
+	resolvable := func(id string) bool {
+		if _, ok := nodes[id]; ok {
+			return true
+		}
+		return existing[id]
 	}
 	for _, edge := range edges {
 		dependent, dependency, err := parseIssueStackDependency(edge)
@@ -265,7 +384,7 @@ func issueStackNodesFromRequest(issues, edges []string) ([]IssueStackNodeInput, 
 		if !ok {
 			return nil, issueStackValidationError("dependency edge references missing issue %q", dependent)
 		}
-		if _, ok := nodes[dependency]; !ok {
+		if !resolvable(dependency) {
 			return nil, issueStackValidationError("dependency edge references missing issue %q", dependency)
 		}
 		node.Dependencies = append(node.Dependencies, dependency)
@@ -322,6 +441,11 @@ func attachIssueStackPipelineConfigs(stack *IssueStack, provider Provider) {
 	}
 	for i := range stack.Nodes {
 		node := &stack.Nodes[i]
+		// Preserve configs already attached to existing (possibly running)
+		// nodes so extend never regenerates live pipeline state.
+		if node.PipelineID != "" && node.PipelineConfig != nil {
+			continue
+		}
 		pipelineID := "agent-pipe-" + sanitizeIssueStackID(stack.StackID+"-"+node.ID)
 		node.PipelineID = pipelineID
 		cfg := IssueStackPipelineConfig{
