@@ -48,6 +48,15 @@ type CleanupOptions struct {
 	// PruneState deletes terminal pipeline/stack state files whose worktree and
 	// branch are gone or also being cleaned.
 	PruneState bool
+
+	// StackID, when set, scopes state pruning to a single issue stack: only that
+	// stack's state file and the pipeline states listed in StackPipelineIDs are
+	// considered, so an on_stack_complete=prune cleanup never touches unrelated
+	// stacks' state.
+	StackID string
+	// StackPipelineIDs restricts pipeline-state pruning to this set when StackID
+	// is set. Ignored when StackID is empty.
+	StackPipelineIDs []string
 }
 
 // CleanupAction is the disposition of a candidate.
@@ -364,8 +373,20 @@ func recordRef(refs *stateRefs, branch, worktree string, active bool) {
 func summarizePipelineState(opts CleanupOptions, worktreesToRemove, branchesToDelete, existingBranches map[string]bool) CleanupStateSummary {
 	store := NewDiskStoreAt(stateDirOrDefault(opts.StateDir, StateDir()))
 	summary := CleanupStateSummary{ByStatus: map[string]int{}}
+	var scope map[string]bool
+	if strings.TrimSpace(opts.StackID) != "" {
+		scope = make(map[string]bool, len(opts.StackPipelineIDs))
+		for _, id := range opts.StackPipelineIDs {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				scope[trimmed] = true
+			}
+		}
+	}
 	for _, st := range store.ListStates() {
 		if st == nil {
+			continue
+		}
+		if scope != nil && !scope[st.ID] {
 			continue
 		}
 		summary.Total++
@@ -392,8 +413,12 @@ func summarizePipelineState(opts CleanupOptions, worktreesToRemove, branchesToDe
 func summarizeStackState(opts CleanupOptions, branchesToDelete, existingBranches map[string]bool) CleanupStateSummary {
 	store := NewIssueStackDiskStoreAt(stateDirOrDefault(opts.StackStateDir, IssueStackStateDir()))
 	summary := CleanupStateSummary{ByStatus: map[string]int{}}
+	scopeID := strings.TrimSpace(opts.StackID)
 	for _, stack := range store.ListStates() {
 		if stack == nil {
+			continue
+		}
+		if scopeID != "" && stack.StackID != scopeID {
 			continue
 		}
 		summary.Total++

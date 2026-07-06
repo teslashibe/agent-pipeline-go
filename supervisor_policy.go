@@ -86,7 +86,7 @@ const (
 
 // Operator mode values.
 const (
-	SupervisorOperatorModeOff   = "off"
+	SupervisorOperatorModeOff    = "off"
 	SupervisorOperatorModeDaemon = "daemon"
 )
 
