@@ -523,15 +523,140 @@ func TestParseIssueStackFinalReviewKeepsRealTrailingFindings(t *testing.T) {
 }
 
 func TestFinalReviewProviderResolution(t *testing.T) {
+	empty := SupervisorFinalReviewPolicy{}
 	t.Setenv("AGENT_STACK_FINAL_REVIEW_PROVIDER", "")
-	if p := (ProviderIssueStackFinalReviewer{}).finalReviewProvider(); p != ProviderCodex {
+	if p := (ProviderIssueStackFinalReviewer{}).finalReviewProvider(empty); p != ProviderCodex {
 		t.Fatalf("default provider = %q, want codex", p)
 	}
+	// Policy provider wins over the codex default when nothing else is set.
+	if p := (ProviderIssueStackFinalReviewer{}).finalReviewProvider(SupervisorFinalReviewPolicy{Provider: "gemini"}); p != Provider("gemini") {
+		t.Fatalf("policy provider = %q, want gemini", p)
+	}
+	// Env override wins over policy (AC3).
 	t.Setenv("AGENT_STACK_FINAL_REVIEW_PROVIDER", "claude")
-	if p := (ProviderIssueStackFinalReviewer{}).finalReviewProvider(); p != ProviderClaude {
+	if p := (ProviderIssueStackFinalReviewer{}).finalReviewProvider(SupervisorFinalReviewPolicy{Provider: "gemini"}); p != ProviderClaude {
 		t.Fatalf("env provider = %q, want claude", p)
 	}
-	if p := (ProviderIssueStackFinalReviewer{Provider: ProviderCodex}).finalReviewProvider(); p != ProviderCodex {
+	// Explicit field wins over env and policy (AC3).
+	if p := (ProviderIssueStackFinalReviewer{Provider: ProviderCodex}).finalReviewProvider(SupervisorFinalReviewPolicy{Provider: "gemini"}); p != ProviderCodex {
 		t.Fatalf("explicit field must win over env, got %q", p)
 	}
+}
+
+// stubFinalReviewGit stubs the git prep so ReviewFinalBranch can run without a
+// real repo; remote and local HEAD match so no reset is issued.
+func stubFinalReviewGit(t *testing.T, branch string) func() {
+	t.Helper()
+	sha := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+	remoteRef := "refs/remotes/origin/" + branch
+	return stubGitRun(t, []gitCall{
+		{args: []string{"fetch", "origin", branch + ":" + remoteRef}},
+		{args: []string{"rev-parse", "--verify", remoteRef}, out: sha},
+		{args: []string{"checkout", branch}},
+		{args: []string{"status", "--short"}},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: sha},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: sha},
+	})
+}
+
+func TestFinalReviewPolicyReachesConfig(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	stack.Supervisor.Policy.FinalReview = SupervisorFinalReviewPolicy{Provider: "gemini", Model: "gemini-pro", Timeout: "7m"}
+	t.Setenv("AGENT_STACK_FINAL_REVIEW_PROVIDER", "")
+	t.Setenv("AGENT_STACK_FINAL_REVIEW_MODEL", "")
+
+	defer stubFinalReviewGit(t, stack.FeatureBranch)()
+	var captured PipelineConfig
+	orig := RunProviderStageFunc
+	RunProviderStageFunc = func(_ context.Context, cfg PipelineConfig, _, _, _ string) (*StageResult, error) {
+		captured = cfg
+		return &StageResult{Result: `{"clean":true,"summary":"ok","findings":[]}`}, nil
+	}
+	defer func() { RunProviderStageFunc = orig }()
+
+	reviewer := ProviderIssueStackFinalReviewer{RepoDir: "/tmp/repo"}
+	review, _, err := reviewer.ReviewFinalBranch(context.Background(), stack, QARuntimeGateSummary{}, now)
+	if err != nil {
+		t.Fatalf("ReviewFinalBranch: %v", err)
+	}
+	if captured.Provider != Provider("gemini") {
+		t.Fatalf("cfg.Provider = %q, want gemini", captured.Provider)
+	}
+	if captured.PlanModel != "gemini-pro" {
+		t.Fatalf("cfg.PlanModel = %q, want gemini-pro", captured.PlanModel)
+	}
+	if captured.StageTimeout != 7*time.Minute {
+		t.Fatalf("cfg.StageTimeout = %v, want 7m", captured.StageTimeout)
+	}
+	if review.ProviderUsed != "gemini" {
+		t.Fatalf("review.ProviderUsed = %q, want gemini", review.ProviderUsed)
+	}
+}
+
+func TestFinalReviewFailoverOnRateLimit(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	stack.Supervisor.Policy.FinalReview = SupervisorFinalReviewPolicy{Provider: "codex", Failover: []string{"claude"}}
+	t.Setenv("AGENT_STACK_FINAL_REVIEW_PROVIDER", "")
+
+	defer stubFinalReviewGit(t, stack.FeatureBranch)()
+	var providers []string
+	orig := RunProviderStageFunc
+	RunProviderStageFunc = func(_ context.Context, cfg PipelineConfig, _, _, _ string) (*StageResult, error) {
+		providers = append(providers, string(cfg.Provider))
+		if cfg.Provider == ProviderCodex {
+			return nil, ErrRateLimited
+		}
+		return &StageResult{Result: `{"clean":true,"summary":"ok","findings":[]}`}, nil
+	}
+	defer func() { RunProviderStageFunc = orig }()
+
+	reviewer := ProviderIssueStackFinalReviewer{RepoDir: "/tmp/repo"}
+	review, _, err := reviewer.ReviewFinalBranch(context.Background(), stack, QARuntimeGateSummary{}, now)
+	if err != nil {
+		t.Fatalf("ReviewFinalBranch: %v", err)
+	}
+	if len(providers) != 2 || providers[0] != "codex" || providers[1] != "claude" {
+		t.Fatalf("providers tried = %#v, want [codex claude]", providers)
+	}
+	if review.ProviderUsed != "claude" {
+		t.Fatalf("review.ProviderUsed = %q, want claude", review.ProviderUsed)
+	}
+	if !finalReviewAuditMentions(stack, "claude") {
+		t.Fatalf("expected failover audit event naming claude, got %#v", stack.AuditEvents)
+	}
+}
+
+func TestFinalReviewDeterministicErrorDoesNotFailOver(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	stack.Supervisor.Policy.FinalReview = SupervisorFinalReviewPolicy{Provider: "codex", Failover: []string{"claude"}}
+	t.Setenv("AGENT_STACK_FINAL_REVIEW_PROVIDER", "")
+
+	defer stubFinalReviewGit(t, stack.FeatureBranch)()
+	var providers []string
+	orig := RunProviderStageFunc
+	RunProviderStageFunc = func(_ context.Context, cfg PipelineConfig, _, _, _ string) (*StageResult, error) {
+		providers = append(providers, string(cfg.Provider))
+		return nil, errors.New("invalid config: unsupported flag")
+	}
+	defer func() { RunProviderStageFunc = orig }()
+
+	reviewer := ProviderIssueStackFinalReviewer{RepoDir: "/tmp/repo"}
+	if _, _, err := reviewer.ReviewFinalBranch(context.Background(), stack, QARuntimeGateSummary{}, now); err == nil {
+		t.Fatal("expected deterministic error to surface")
+	}
+	if len(providers) != 1 || providers[0] != "codex" {
+		t.Fatalf("providers tried = %#v, want only [codex]", providers)
+	}
+}
+
+func finalReviewAuditMentions(stack *IssueStack, substr string) bool {
+	for _, event := range stack.AuditEvents {
+		if event.Action == IssueStackAuditFinalValidation && strings.Contains(event.Body, substr) {
+			return true
+		}
+	}
+	return false
 }

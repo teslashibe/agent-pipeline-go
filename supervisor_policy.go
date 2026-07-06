@@ -21,6 +21,12 @@ type SupervisorPolicy struct {
 	Operator   SupervisorOperatorPolicy   `json:"operator" yaml:"operator"`
 	Cleanup    SupervisorCleanupPolicy    `json:"cleanup" yaml:"cleanup"`
 
+	// FinalReview declares the provider, model, and timeout for the
+	// final-validation reviewer plus an ordered failover list so a
+	// quota-limited provider fails over mid-attempt instead of stalling the
+	// run. See specs/supervisor-policy.md.
+	FinalReview SupervisorFinalReviewPolicy `json:"final_review" yaml:"final_review"`
+
 	// cleanupFinalPRClosesIssuesSet records that FinalPRClosesIssues was set
 	// explicitly by a file/env layer, so Normalize does not clobber an
 	// explicit false back to the default true. It carries no json/yaml tag,
@@ -77,6 +83,17 @@ type SupervisorCleanupPolicy struct {
 	FinalPRClosesIssues bool   `json:"final_pr_closes_issues" yaml:"final_pr_closes_issues"`
 }
 
+// SupervisorFinalReviewPolicy governs the final-validation reviewer. Provider
+// defaults to codex; Failover is an ordered list of providers tried, in order,
+// when the primary fails with a rate-limit-classified error within the same
+// validation attempt. Model and Timeout are optional overrides.
+type SupervisorFinalReviewPolicy struct {
+	Provider string   `json:"provider,omitempty" yaml:"provider,omitempty"`
+	Model    string   `json:"model,omitempty" yaml:"model,omitempty"`
+	Timeout  string   `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Failover []string `json:"failover,omitempty" yaml:"failover,omitempty"`
+}
+
 // Merge authority values.
 const (
 	SupervisorMergeSupervisor = "supervisor"
@@ -105,6 +122,10 @@ const (
 	DefaultOperatorActionsPerNode  = 3
 	DefaultOperatorActionsPerStack = 10
 )
+
+// DefaultFinalReviewProvider is the reviewer used when neither the policy nor
+// an env override names one.
+const DefaultFinalReviewProvider = "codex"
 
 // Cleanup values.
 const (
@@ -179,6 +200,9 @@ func (p *SupervisorPolicy) Normalize() {
 	}
 	if cleanupFresh && !p.cleanupFinalPRClosesIssuesSet {
 		p.Cleanup.FinalPRClosesIssues = true
+	}
+	if strings.TrimSpace(p.FinalReview.Provider) == "" {
+		p.FinalReview.Provider = DefaultFinalReviewProvider
 	}
 }
 
@@ -307,6 +331,25 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 			p.Cleanup.FinalPRClosesIssues = b
 			p.cleanupFinalPRClosesIssuesSet = true
 		}
+	}
+	if v := envTrim("AGENT_STACK_FINAL_REVIEW_PROVIDER"); v != "" {
+		p.FinalReview.Provider = v
+	}
+	if v := envTrim("AGENT_STACK_FINAL_REVIEW_MODEL"); v != "" {
+		p.FinalReview.Model = v
+	}
+	if v := envTrim("AGENT_STACK_FINAL_REVIEW_TIMEOUT"); v != "" {
+		p.FinalReview.Timeout = v
+	}
+	if v := envTrim("AGENT_STACK_FINAL_REVIEW_FAILOVER"); v != "" {
+		parts := strings.Split(v, ",")
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		p.FinalReview.Failover = out
 	}
 }
 

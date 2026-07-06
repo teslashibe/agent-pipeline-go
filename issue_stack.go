@@ -202,10 +202,11 @@ type IssueStackFinalValidation struct {
 }
 
 type IssueStackFinalCodexReview struct {
-	Summary     string    `json:"summary,omitempty"`
-	Clean       bool      `json:"clean"`
-	RawOutput   string    `json:"raw_output,omitempty"`
-	CompletedAt time.Time `json:"completed_at,omitempty"`
+	Summary      string    `json:"summary,omitempty"`
+	Clean        bool      `json:"clean"`
+	RawOutput    string    `json:"raw_output,omitempty"`
+	ProviderUsed string    `json:"provider_used,omitempty"`
+	CompletedAt  time.Time `json:"completed_at,omitempty"`
 }
 
 type IssueStackFinalFinding struct {
