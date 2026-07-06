@@ -521,3 +521,17 @@ func TestParseIssueStackFinalReviewKeepsRealTrailingFindings(t *testing.T) {
 		t.Fatalf("expected one real finding, got clean=%v findings=%#v", review.Clean, findings)
 	}
 }
+
+func TestFinalReviewProviderResolution(t *testing.T) {
+	t.Setenv("AGENT_STACK_FINAL_REVIEW_PROVIDER", "")
+	if p := (ProviderIssueStackFinalReviewer{}).finalReviewProvider(); p != ProviderCodex {
+		t.Fatalf("default provider = %q, want codex", p)
+	}
+	t.Setenv("AGENT_STACK_FINAL_REVIEW_PROVIDER", "claude")
+	if p := (ProviderIssueStackFinalReviewer{}).finalReviewProvider(); p != ProviderClaude {
+		t.Fatalf("env provider = %q, want claude", p)
+	}
+	if p := (ProviderIssueStackFinalReviewer{Provider: ProviderCodex}).finalReviewProvider(); p != ProviderCodex {
+		t.Fatalf("explicit field must win over env, got %q", p)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -383,6 +384,22 @@ type ProviderIssueStackFinalReviewer struct {
 	RepoDir      string
 	Model        string
 	StageTimeout time.Duration
+	// Provider runs the final production-readiness review. Empty resolves via
+	// AGENT_STACK_FINAL_REVIEW_PROVIDER, then falls back to codex, so a run can
+	// switch reviewers (e.g. to claude) when one provider is quota-limited.
+	Provider Provider
+}
+
+// finalReviewProvider resolves the reviewer provider: explicit field, then the
+// AGENT_STACK_FINAL_REVIEW_PROVIDER env override, then codex.
+func (r ProviderIssueStackFinalReviewer) finalReviewProvider() Provider {
+	if strings.TrimSpace(string(r.Provider)) != "" {
+		return r.Provider
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_FINAL_REVIEW_PROVIDER")); v != "" {
+		return Provider(v)
+	}
+	return ProviderCodex
 }
 
 func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, stack *IssueStack, qa QARuntimeGateSummary, now time.Time) (*IssueStackFinalCodexReview, []IssueStackFinalFinding, error) {
@@ -390,7 +407,8 @@ func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, 
 	if err := preparer.PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(r.RepoDir, ".")); err != nil {
 		return nil, nil, err
 	}
-	cfg := PipelineConfig{Provider: ProviderCodex, Repo: stack.Repo, BaseBranch: stack.FeatureBranch, RepoDir: firstNonEmptyIntake(r.RepoDir, "."), PlanModel: r.Model, StageTimeout: r.StageTimeout}
+	model := firstNonEmptyIntake(r.Model, strings.TrimSpace(os.Getenv("AGENT_STACK_FINAL_REVIEW_MODEL")))
+	cfg := PipelineConfig{Provider: r.finalReviewProvider(), Repo: stack.Repo, BaseBranch: stack.FeatureBranch, RepoDir: firstNonEmptyIntake(r.RepoDir, "."), PlanModel: model, StageTimeout: r.StageTimeout}
 	res, err := RunProviderStageFunc(ctx, cfg, "plan", cfg.RepoDir, buildIssueStackFinalReviewPrompt(stack, qa))
 	if err != nil {
 		return nil, nil, err
