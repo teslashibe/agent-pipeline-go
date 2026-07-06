@@ -20,11 +20,10 @@ USAGE:
   agent-stack <command> -h        show flags and an example for one command
 
 HAPPY PATH (new operators start here):
-  1. submit        register the issue(s)/DAG and feature branch
-  2. reconcile      tick the supervisor in a loop until terminal
+  1. submit         register the issue(s)/DAG and feature branch
+  2. supervise      run the reconcile loop in-process until terminal (primary path)
   3. status         watch progress (read-only)
-  4. final-validate run final validation on the integrated feature branch
-  5. cleanup        remove the worktree/state once the run is terminal
+  4. cleanup        remove the worktree/state once the run is terminal
 
 COMMANDS:
   Start / submit
@@ -33,7 +32,10 @@ COMMANDS:
       -depends owner/name#2:owner/name#1
     (alias: agent-stack start ...)
 
-  Reconcile (tick-based; run in a loop)
+  Supervise (primary operator path: in-process reconcile loop + GitHub escalation)
+    agent-stack supervise -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+
+  Reconcile (single tick; for -once / manual stepping — supervise runs the loop)
     agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 
   Status (read-only)
@@ -108,20 +110,44 @@ EXAMPLE:
 
 const reconcileUsage = `agent-stack reconcile — advance the stack one supervisor tick.
 
-Reconcile is tick-based, not a daemon: run it in a loop until the stack is
-terminal. Final validation runs inside reconcile once all child nodes are
-merged into the feature branch.
+Reconcile is tick-based: it runs a single tick and exits. It is the manual /
+-once primitive:
+for unattended runs use ` + "`agent-stack supervise`" + `, which runs this same
+tick in-process on a loop with heartbeat, GitHub escalation, and graceful
+shutdown. Final validation runs inside the tick once all child nodes are merged
+into the feature branch.
 
 FLAGS:
   -state-dir  stack state directory
   -stack-id   stack ID (may also be given positionally)
 
 EXAMPLE:
-  while true; do
-    agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
-    agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
-    sleep 30
-  done
+  agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+`
+
+const superviseUsage = `agent-stack supervise — run the reconcile loop in-process (primary operator path).
+
+supervise replaces the hand-written "reconcile; sleep 30" bash loop. It ticks the
+supervisor on a jittered interval, stamps a heartbeat in stack state each tick,
+and — driven by the stack's supervisor.escalation / supervisor.cleanup policy —
+escalates outward to GitHub when a stack stays blocked and runs fail-open cleanup
+(remote branch deletion on merge, scoped state prune on completion). It shuts down
+gracefully on SIGTERM/SIGINT so an in-flight tick finishes and writes valid,
+resumable state, and exits with a terminal-status exit code:
+  0 completed   1 failed   2 blocked   3 cancelled
+
+A blocked stack is NOT terminal for supervise: it keeps ticking (and escalating)
+so a manual fix is picked up automatically on the next tick.
+
+FLAGS:
+  -state-dir   stack state directory
+  -stack-id    stack ID (may also be given positionally)
+  -interval    base reconcile tick interval (default 30s)
+  -jitter      max random jitter added to each interval (default 5s)
+  -max-ticks   stop after N ticks (0 = run until terminal or signal; test hook)
+
+EXAMPLE:
+  agent-stack supervise -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 `
 
 const finalValidateUsage = `agent-stack final-validate — drive final validation on the feature branch.

@@ -30,6 +30,11 @@ type (
 	IssueStackFinalPullRequest = pipeline.IssueStackFinalPullRequest
 	IssueStackFinalValidation  = pipeline.IssueStackFinalValidation
 	IssueStackFollowUpIssue    = pipeline.IssueStackFollowUpIssue
+	IssueStackEscalationState  = pipeline.IssueStackEscalationState
+	SupervisorEscalationPolicy = pipeline.SupervisorEscalationPolicy
+	SupervisorCleanupPolicy    = pipeline.SupervisorCleanupPolicy
+	CleanupOptions             = pipeline.CleanupOptions
+	CleanupResult              = pipeline.CleanupResult
 	IssueStackNode             = pipeline.IssueStackNode
 	OperatorDecision           = pipeline.OperatorDecision
 	StackOperatorRequest       = pipeline.StackOperatorRequest
@@ -62,6 +67,8 @@ const (
 	QARuntimeReportFailed               = pipeline.QARuntimeReportFailed
 	PipelineStatusManualReview          = pipeline.PipelineStatusManualReview
 	PipelineFailureProviderOutput       = pipeline.PipelineFailureProviderOutput
+	DeferredACsAllow                    = pipeline.DeferredACsAllow
+	DeferredACsBlock                    = pipeline.DeferredACsBlock
 	IssueStackStatusPending             = pipeline.IssueStackStatusPending
 	IssueStackAuditCancel               = pipeline.IssueStackAuditCancel
 	ChildIssueLabel                     = pipeline.ChildIssueLabel
@@ -71,6 +78,9 @@ const (
 	IssueStackAuditDependencySatisfied  = pipeline.IssueStackAuditDependencySatisfied
 	IssueStackAuditFinalFinding         = pipeline.IssueStackAuditFinalFinding
 	IssueStackAuditFinalPR              = pipeline.IssueStackAuditFinalPR
+	IssueStackAuditEscalation           = pipeline.IssueStackAuditEscalation
+	IssueStackAuditEscalationCleared    = pipeline.IssueStackAuditEscalationCleared
+	IssueStackAuditCleanup              = pipeline.IssueStackAuditCleanup
 	IssueStackAuditFinalValidation      = pipeline.IssueStackAuditFinalValidation
 	IssueStackAuditFollowUpIssue        = pipeline.IssueStackAuditFollowUpIssue
 	IssueStackAuditManualMergeRecovery  = pipeline.IssueStackAuditManualMergeRecovery
@@ -117,6 +127,8 @@ const (
 	IssueStackNodeFailed                = pipeline.IssueStackNodeFailed
 	IssueStackNodePending               = pipeline.IssueStackNodePending
 	IssueStackNodeRunning               = pipeline.IssueStackNodeRunning
+	SupervisorCleanupDeleteRemoteBranch = pipeline.SupervisorCleanupDeleteRemoteBranch
+	SupervisorCleanupPrune              = pipeline.SupervisorCleanupPrune
 	IssueStackStatusBlocked             = pipeline.IssueStackStatusBlocked
 	IssueStackStatusCancelled           = pipeline.IssueStackStatusCancelled
 	IssueStackStatusCompleted           = pipeline.IssueStackStatusCompleted
@@ -161,12 +173,14 @@ const (
 
 var (
 	NewIssueStackDiskStoreAt          = pipeline.NewIssueStackDiskStoreAt
+	Cleanup                           = pipeline.Cleanup
 	IssueStackErrorCodeFor            = pipeline.IssueStackErrorCodeFor
 	AcceptIssueStackResidualRisk      = pipeline.AcceptIssueStackResidualRisk
 	CancelIssueStack                  = pipeline.CancelIssueStack
 	ClassifySupervisorFailure         = pipeline.ClassifySupervisorFailure
 	EvaluatePRMergeGate               = pipeline.EvaluatePRMergeGate
 	EvaluateQARuntimeGate             = pipeline.EvaluateQARuntimeGate
+	ReviewMergeGatePasses             = pipeline.ReviewMergeGatePasses
 	GitRevParse                       = pipeline.GitRevParse
 	GitStatusShort                    = pipeline.GitStatusShort
 	InsertIssueStackFinalFollowUp     = pipeline.InsertIssueStackFinalFollowUp

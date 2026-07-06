@@ -18,11 +18,88 @@ type ReviewVerdict struct {
 	Suggestions             []string                `json:"suggestions"`
 }
 
+// Acceptance-criterion verdict states. A criterion is either demonstrably
+// satisfied inside the diff (met), demonstrably not satisfied (unmet), or
+// provably only verifiable after merge/deploy and therefore deferred to a
+// tracked follow-up (deferred). deferred is auditable risk acceptance, never
+// silent success — see docs/specs/review-verdict.md.
+const (
+	ACStatusMet      = "met"
+	ACStatusUnmet    = "unmet"
+	ACStatusDeferred = "deferred"
+)
+
 // ACAssessment is the review agent's verdict on one acceptance criterion.
+//
+// Status is the tri-state verdict (met | unmet | deferred). Met is retained for
+// backward compatibility with persisted state and older review agents: when
+// Status is empty it is derived from Met, and Status is always mirrored back
+// into Met (met -> true, unmet/deferred -> false) so existing boolean consumers
+// keep treating anything not fully met as "not passed". FollowUpTitle is
+// required when Status is deferred and names the tracking issue to file.
 type ACAssessment struct {
-	Criterion string `json:"criterion"`
-	Met       bool   `json:"met"`
-	Reason    string `json:"reason"`
+	Criterion     string `json:"criterion"`
+	Status        string `json:"status,omitempty"`
+	Met           bool   `json:"met"`
+	Reason        string `json:"reason"`
+	FollowUpTitle string `json:"follow_up_title,omitempty"`
+}
+
+// EffectiveStatus returns the normalized tri-state verdict, deriving it from the
+// legacy Met boolean when Status is empty.
+func (a ACAssessment) EffectiveStatus() string {
+	switch strings.ToLower(strings.TrimSpace(a.Status)) {
+	case ACStatusMet:
+		return ACStatusMet
+	case ACStatusUnmet:
+		return ACStatusUnmet
+	case ACStatusDeferred:
+		return ACStatusDeferred
+	}
+	if a.Met {
+		return ACStatusMet
+	}
+	return ACStatusUnmet
+}
+
+// IsMet reports whether the criterion is demonstrably satisfied inside the diff.
+func (a ACAssessment) IsMet() bool { return a.EffectiveStatus() == ACStatusMet }
+
+// IsUnmet reports whether the criterion is demonstrably not satisfied.
+func (a ACAssessment) IsUnmet() bool { return a.EffectiveStatus() == ACStatusUnmet }
+
+// IsDeferred reports whether the criterion is accepted-as-post-merge residual.
+func (a ACAssessment) IsDeferred() bool { return a.EffectiveStatus() == ACStatusDeferred }
+
+// DeferredACs returns the acceptance criteria the review agent classified as
+// deferred (post-merge verifiable).
+func (v *ReviewVerdict) DeferredACs() []ACAssessment {
+	if v == nil {
+		return nil
+	}
+	var out []ACAssessment
+	for _, ac := range v.Acceptance {
+		if ac.IsDeferred() {
+			out = append(out, ac)
+		}
+	}
+	return out
+}
+
+// HasDeferredACs reports whether any acceptance criterion is deferred.
+func (v *ReviewVerdict) HasDeferredACs() bool { return len(v.DeferredACs()) > 0 }
+
+// HasUnmetACs reports whether any acceptance criterion is demonstrably unmet.
+func (v *ReviewVerdict) HasUnmetACs() bool {
+	if v == nil {
+		return false
+	}
+	for _, ac := range v.Acceptance {
+		if ac.IsUnmet() {
+			return true
+		}
+	}
+	return false
 }
 
 // ReviewIssueAssessment explains whether a blocker is a regression or newly
@@ -675,9 +752,11 @@ func decodeReviewVerdictObject(data []byte) (*ReviewVerdict, error) {
 	}
 	for i, item := range raw.Acceptance {
 		var ac struct {
-			Criterion *string `json:"criterion"`
-			Met       *bool   `json:"met"`
-			Reason    *string `json:"reason"`
+			Criterion     *string `json:"criterion"`
+			Status        *string `json:"status"`
+			Met           *bool   `json:"met"`
+			Reason        *string `json:"reason"`
+			FollowUpTitle *string `json:"follow_up_title"`
 		}
 		if err := json.Unmarshal(item, &ac); err != nil {
 			return nil, fmt.Errorf("acceptance_criteria[%d]: %w", i, err)
@@ -685,25 +764,53 @@ func decodeReviewVerdictObject(data []byte) (*ReviewVerdict, error) {
 		if ac.Criterion == nil || strings.TrimSpace(*ac.Criterion) == "" {
 			return nil, fmt.Errorf("acceptance_criteria[%d]: missing required field criterion", i)
 		}
-		if ac.Met == nil {
-			return nil, fmt.Errorf("acceptance_criteria[%d]: missing required field met", i)
+		// Accept either the tri-state status field (new agents) or the legacy
+		// met boolean (persisted state / older agents); require at least one.
+		if ac.Status == nil && ac.Met == nil {
+			return nil, fmt.Errorf("acceptance_criteria[%d]: missing required field status (or legacy met)", i)
+		}
+		status := ""
+		if ac.Status != nil {
+			status = strings.ToLower(strings.TrimSpace(*ac.Status))
+			switch status {
+			case ACStatusMet, ACStatusUnmet, ACStatusDeferred:
+			default:
+				return nil, fmt.Errorf("acceptance_criteria[%d]: invalid status %q (want met|unmet|deferred)", i, *ac.Status)
+			}
+		} else if *ac.Met {
+			status = ACStatusMet
+		} else {
+			status = ACStatusUnmet
 		}
 		if ac.Reason == nil || strings.TrimSpace(*ac.Reason) == "" {
 			return nil, fmt.Errorf("acceptance_criteria[%d]: missing required field reason", i)
 		}
+		followUp := ""
+		if ac.FollowUpTitle != nil {
+			followUp = strings.TrimSpace(*ac.FollowUpTitle)
+		}
+		if status == ACStatusDeferred && followUp == "" {
+			return nil, fmt.Errorf("acceptance_criteria[%d]: deferred status requires follow_up_title", i)
+		}
 		v.Acceptance = append(v.Acceptance, ACAssessment{
-			Criterion: strings.TrimSpace(*ac.Criterion),
-			Met:       *ac.Met,
-			Reason:    strings.TrimSpace(*ac.Reason),
+			Criterion:     strings.TrimSpace(*ac.Criterion),
+			Status:        status,
+			Met:           status == ACStatusMet,
+			Reason:        strings.TrimSpace(*ac.Reason),
+			FollowUpTitle: followUp,
 		})
 	}
+	// all_met means "no acceptance criterion is demonstrably unmet"; deferred
+	// criteria are permitted (they are auditable post-merge residuals, gated by
+	// review.deferred_acs policy at the merge gate, not here). A genuinely unmet
+	// criterion with all_met true is still rejected as unsafe.
 	if v.AllMet {
 		if len(v.BlockingIssues) > 0 {
 			return nil, fmt.Errorf("unsafe ReviewVerdict: all_met true with blocking_issues")
 		}
 		for i, ac := range v.Acceptance {
-			if !ac.Met {
-				return nil, fmt.Errorf("unsafe ReviewVerdict: all_met true with acceptance_criteria[%d].met false", i)
+			if ac.IsUnmet() {
+				return nil, fmt.Errorf("unsafe ReviewVerdict: all_met true with acceptance_criteria[%d] unmet", i)
 			}
 		}
 	}

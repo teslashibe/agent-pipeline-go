@@ -36,8 +36,11 @@ For full operator commands and recovery detail, read
 - Use a unique feature branch that is not checked out by another worktree.
 - Keep stack child PRs targeting the stack feature branch, not `main`.
 - Run `agent-stack preflight` before any submit/reconcile (see Preflight).
-- Reconcile is tick-based; loop `agent-stack reconcile` until the stack is
-  complete, blocked, or needs human input.
+- Prefer `agent-stack supervise` for unattended runs: it runs the reconcile loop
+  in-process (jittered tick, heartbeat, GitHub escalation on a persistent block,
+  fail-open cleanup, graceful SIGTERM shutdown, terminal-status exit codes) and
+  replaces the old `while true; reconcile; sleep 30` bash loop. `reconcile`
+  remains the single-tick primitive for manual / `-once` stepping.
 - Do not use auto-approval or admin merge paths unless the user explicitly
   authorizes that policy for the current run.
 - Never treat `manual_review` as passed just because the worker stopped; inspect
@@ -205,15 +208,21 @@ known; provider chosen (stack default is **codex**); a unique feature branch.
    Expected state: JSON result with the stack ID and per-node `pipeline_config`;
    each child config's `base_branch` is the feature branch.
 
-2. Reconcile on a loop (tick-based; not a daemon):
+2. Supervise (primary path): run the reconcile loop in-process until terminal.
+
+   ```bash
+   bin/agent-stack supervise -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+   ```
+
+   `supervise` ticks on a jittered interval, stamps a `last_reconcile_at`
+   heartbeat, escalates to GitHub on a persistent block, runs fail-open cleanup,
+   and exits with a status-mapped code (0 completed, 1 failed, 2 blocked,
+   3 cancelled). For a single manual tick, `reconcile` still works:
 
    ```bash
    bin/agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
    bin/agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
    ```
-
-   Repeat until the stack is complete, blocked, cancelled, or waiting for manual
-   evidence.
 
 3. For each runnable node, confirm the child config exists under
    `AGENT_STATE_DIR`, start or resume `agent-mcp-worker -pipeline <pipeline-id>`,

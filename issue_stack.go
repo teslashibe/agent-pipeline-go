@@ -56,6 +56,9 @@ const (
 	IssueStackAuditOperator            = "operator_action"
 	IssueStackAuditOperatorAdvice      = "operator_advice"
 	IssueStackAuditEscalate            = "escalate"
+	IssueStackAuditEscalation          = "escalation"
+	IssueStackAuditEscalationCleared   = "escalation_cleared"
+	IssueStackAuditCleanup             = "cleanup"
 )
 
 // IssueStackActorOperator is the audit actor stamped on operator-driven
@@ -109,12 +112,29 @@ type IssueStack struct {
 	UpdatedAt       time.Time                  `json:"updated_at"`
 	CompletedAt     *time.Time                 `json:"completed_at,omitempty"`
 	BlockingReason  string                     `json:"blocking_reason,omitempty"`
+	// LastReconcileAt is the heartbeat timestamp stamped by the supervisor at
+	// the end of every reconcile tick. It lets an operator (and the daemon)
+	// observe liveness without parsing logs.
+	LastReconcileAt *time.Time `json:"last_reconcile_at,omitempty"`
+	// Escalation tracks blocked-tick counting and outward GitHub escalation
+	// state. It is persisted so deduplication survives process restarts.
+	Escalation *IssueStackEscalationState `json:"escalation,omitempty"`
 }
 
 type IssueStackSupervisorPolicy struct {
 	AllowSupervisorAutoApproval bool                `json:"allow_supervisor_auto_approval,omitempty"`
 	QARuntimePolicy             QARuntimeGatePolicy `json:"qa_runtime_policy,omitempty"`
 	Policy                      SupervisorPolicy    `json:"policy,omitempty"`
+}
+
+// IssueStackEscalationState is the persisted escalation-tracking state on a
+// stack. ConsecutiveBlockedTicks drives the escalation threshold; Active and
+// Notified deduplicate so a persistent block posts exactly one comment.
+type IssueStackEscalationState struct {
+	ConsecutiveBlockedTicks int    `json:"consecutive_blocked_ticks,omitempty"`
+	Active                  bool   `json:"active,omitempty"`
+	Notified                bool   `json:"notified,omitempty"`
+	CommentRef              string `json:"comment_ref,omitempty"`
 }
 
 // NormalizeSupervisorPolicy migrates legacy autonomy knobs onto the declarative

@@ -457,6 +457,41 @@ type fakeIssueStackGitHub struct {
 	createCalls       []issueCreateCall
 	findCalls         []string
 	onGetPREvidence   func()
+	commentCalls      []commentCall
+	deleteBranchCalls []string
+	commentErr        error
+	deleteBranchErr   error
+}
+
+type commentCall struct {
+	target string // "issue" | "pr"
+	repo   string
+	number int
+	body   string
+}
+
+func (f *fakeIssueStackGitHub) CommentIssue(_ context.Context, repo string, number int, body string) error {
+	if f.commentErr != nil {
+		return f.commentErr
+	}
+	f.commentCalls = append(f.commentCalls, commentCall{target: "issue", repo: repo, number: number, body: body})
+	return nil
+}
+
+func (f *fakeIssueStackGitHub) CommentPR(_ context.Context, repo string, number int, body string) error {
+	if f.commentErr != nil {
+		return f.commentErr
+	}
+	f.commentCalls = append(f.commentCalls, commentCall{target: "pr", repo: repo, number: number, body: body})
+	return nil
+}
+
+func (f *fakeIssueStackGitHub) DeleteRemoteBranch(_ context.Context, _ string, branch string) error {
+	if f.deleteBranchErr != nil {
+		return f.deleteBranchErr
+	}
+	f.deleteBranchCalls = append(f.deleteBranchCalls, branch)
+	return nil
 }
 
 type issueCreateCall struct {

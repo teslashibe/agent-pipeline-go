@@ -24,10 +24,10 @@ type IssueStackService struct {
 }
 
 type IssueStackSubmitRequest struct {
-	StackID       string   `json:"stack_id,omitempty"`
-	Repo          string   `json:"repo"`
-	BaseBranch    string   `json:"base_branch"`
-	FeatureBranch string   `json:"feature_branch"`
+	StackID       string           `json:"stack_id,omitempty"`
+	Repo          string           `json:"repo"`
+	BaseBranch    string           `json:"base_branch"`
+	FeatureBranch string           `json:"feature_branch"`
 	Issues        []string         `json:"issues"`
 	Depends       []string         `json:"depends,omitempty"`
 	Provider      Provider         `json:"provider,omitempty"`

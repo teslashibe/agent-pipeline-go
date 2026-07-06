@@ -128,9 +128,9 @@ operator:
 		t.Fatal(err)
 	}
 	cases := []struct {
-		name   string
-		env    map[string]string
-		check  func(SupervisorPolicy) (got, want string)
+		name  string
+		env   map[string]string
+		check func(SupervisorPolicy) (got, want string)
 	}{
 		{
 			name: "child_prs env wins",
