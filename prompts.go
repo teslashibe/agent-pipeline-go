@@ -1,0 +1,174 @@
+package pipeline
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+func buildPlanPrompt(repo string, issue *Issue) string {
+	return fmt.Sprintf(`You are planning the implementation of GitHub issue #%d in the repository %s.
+
+ISSUE TITLE: %s
+
+ISSUE BODY:
+%s
+
+You are working in a local git worktree of the repo. Your task:
+1. Explore the repository to understand the codebase structure and conventions (read AGENTS.md, .cursor/rules/ if present).
+2. Extract the user stories from the issue. Express each as "As a <role>, I want <goal>, so that <benefit>." If the issue does not state explicit user stories, infer them from the title and body.
+3. Extract every acceptance criterion from the issue. If the issue uses Given/When/Then form, keep each scenario as a separate criterion.
+4. Identify the files and components that will need to change.
+5. Produce a concrete implementation plan.
+
+STRICT CONSTRAINTS:
+- This is planning only. Do NOT modify, create, or delete any files.
+- Do NOT run git, do NOT use the gh CLI, do NOT open a pull request.
+
+OUTPUT FORMAT (your entire final reply must be this structure, nothing else):
+
+## User Stories
+- US 1: As a <role>, I want <goal>, so that <benefit>.
+- US 2: As a <role>, I want <goal>, so that <benefit>.
+(add one bullet per user story)
+
+## Acceptance Criteria
+- [ ] AC 1: <criterion>
+- [ ] AC 2: <criterion>
+(add one bullet per acceptance criterion extracted from the issue)
+
+## Implementation Plan
+<numbered steps referencing concrete file paths and components>
+
+## Files to Change
+- <path>: <what changes>
+
+## Risks
+- <risk>`, issue.Number, repo, issue.Title, issue.Body)
+}
+
+func buildCodePrompt(repo string, issue *Issue, plan string) string {
+	return fmt.Sprintf(`You are implementing GitHub issue #%d in the repository %s.
+
+ISSUE TITLE: %s
+
+ISSUE BODY:
+%s
+
+IMPLEMENTATION PLAN (produced by a planning agent):
+%s
+
+You are working in a local git worktree on a feature branch. Your task:
+1. Implement the plan exactly.
+2. Follow existing repository conventions (see AGENTS.md and .cursor/rules/ if present).
+3. Ensure the code builds and any relevant tests pass.
+4. Stage and commit ALL your changes with a clear commit message.
+5. Push the branch to the origin remote (it is already configured).
+
+CRITICAL GIT REQUIREMENTS (the pipeline depends on these):
+- You MUST commit your changes. Run: git add -A && git commit -m "<message>"
+- You MUST push to origin. Run: git push -u origin HEAD
+- After pushing, VERIFY the push succeeded by running: git log --oneline origin/$(git branch --show-current) -1
+- Do not stop until git status is clean and the branch exists on origin.
+- If push fails, fix the error and retry. The pipeline cannot open a PR without a pushed branch.
+
+CONSTRAINTS:
+- Do NOT open a pull request. The pipeline handles PR creation after review.
+- Every acceptance criterion in the plan must be addressed.
+- Stay on the current branch; do not create or switch branches.`, issue.Number, repo, issue.Title, issue.Body, plan)
+}
+
+func buildReviewPrompt(repo string, issue *Issue, plan string, diff string, history []ReviewHistoryEntry, iteration int) string {
+	historyText := formatReviewHistoryForPrompt(history)
+	return fmt.Sprintf(`You are reviewing a pull request for GitHub issue #%d in the repository %s.
+
+ISSUE TITLE: %s
+
+ISSUE BODY:
+%s
+
+IMPLEMENTATION PLAN (the acceptance criteria the code must satisfy):
+%s
+
+PULL REQUEST DIFF (review iteration %d):
+%s
+
+PREVIOUS REVIEW HISTORY:
+%s
+
+Your task:
+1. Check each acceptance criterion from the plan against the diff.
+2. Identify any blocking issues (things that must be fixed before merge).
+3. For each blocking issue, classify it as one of: still_failing, newly_discovered, regression, superseded.
+4. If a finding was not present in the previous iteration, explicitly say whether it is a regression or a narrower subcase/newly discovered failure.
+5. Provide non-blocking suggestions separately.
+
+STRICT CONSTRAINTS:
+- This is review only. Do NOT modify, create, or delete any files.
+- Do NOT run git, do NOT use the gh CLI, do NOT open a pull request.
+
+OUTPUT FORMAT (your entire final reply must be a single JSON object, nothing else, no code fence):
+
+{
+  "all_met": <true|false>,
+  "summary": "<one or two sentence summary of the review>",
+  "acceptance_criteria": [
+    {"criterion": "<AC text>", "met": <true|false>, "reason": "<why met or not>"}
+  ],
+  "blocking_issues": ["<issue 1>", "<issue 2>"],
+  "blocking_issue_assessments": [
+    {"issue": "<same text as blocking_issues entry>", "classification": "still_failing|newly_discovered|regression|superseded", "reason": "<why this classification applies>"}
+  ],
+  "suggestions": ["<optional non-blocking suggestion>"]
+}
+
+Set "all_met" to true ONLY if every acceptance criterion is fully met by the diff.`, issue.Number, repo, issue.Title, issue.Body, plan, iteration, diff, historyText)
+}
+
+func buildFixPrompt(repo string, issue *Issue, plan string, diff string, verdict *ReviewVerdict, history []ReviewHistoryEntry, iteration int) string {
+	blockingJSON, _ := json.MarshalIndent(verdict.BlockingIssues, "", "  ")
+	acJSON, _ := json.MarshalIndent(verdict.Acceptance, "", "  ")
+	historyText := formatReviewHistoryForPrompt(history)
+	convergenceText := formatReviewConvergenceForPrompt(history)
+	return fmt.Sprintf(`You are fixing review findings for GitHub issue #%d in the repository %s.
+
+ISSUE TITLE: %s
+
+IMPLEMENTATION PLAN:
+%s
+
+CURRENT DIFF (before your fixes):
+%s
+
+REVIEW VERDICT (iteration %d):
+- all_met: %v
+- summary: %s
+
+ACCEPTANCE CRITERIA ASSESSMENT:
+%s
+
+BLOCKING ISSUES TO FIX:
+%s
+
+REVIEW HISTORY AND CONVERGENCE:
+%s
+
+UNRESOLVED FIX GUIDANCE:
+%s
+
+You are working in the same git worktree on the same branch. Your task:
+1. Address EVERY blocking issue listed above.
+2. Ensure every acceptance criterion not yet met becomes met.
+3. Do not introduce regressions.
+4. Preserve items that were already fixed in previous iterations.
+5. Commit your fixes to the current branch and push.
+
+CRITICAL GIT REQUIREMENTS (the pipeline depends on these):
+- You MUST commit: git add -A && git commit -m "<message>"
+- You MUST push: git push origin HEAD
+- After pushing, VERIFY: git log --oneline origin/$(git branch --show-current) -1
+- Do not stop until git status is clean and the push succeeded.
+
+CONSTRAINTS:
+- Do NOT open a pull request.
+- Stay on the current branch; do not create or switch branches.`, issue.Number, repo, issue.Title, plan, diff, iteration, verdict.AllMet, verdict.Summary, acJSON, blockingJSON, historyText, convergenceText)
+}

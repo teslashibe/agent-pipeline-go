@@ -13,10 +13,25 @@ selects the provider per call.
 ```
 agent-stack CLI  +  Cursor/Claude/Codex skill   (primary operator entrypoints)
         │
-agent-pipeline-go   plan→code→review/fix→PR, worktree, gh, rules, state, resume
-        │  depends on codegen.Agent          (optional MCP adapter: cmd/agent-mcp)
+agent-pipeline-go   plan→code→review/fix→PR, rules, state, resume   (package pipeline, repo root)
+        │  git/gh side-effect seams → internal/gitops (package gitops)
+        │  depends on codegen.Agent
+        │  optional adapters (core never imports these): cmd/agent-mcp, cmd/agent-dashboard
+        │  deferred adapter: cmd/agent-slack-server → internal/slack (package slack)
 codegen-go   →   ClaudeCode | Codex | Gemini | OpenCode presets
 ```
+
+**Final package layout.** The core library is `package pipeline` at the repo
+root. The git/GitHub side-effect seams (worktree/branch/PR operations, worker
+launch and liveness) live in `internal/gitops/` (`package gitops`). The deferred
+Slack HTTP transport lives in `internal/slack/` (`package slack`). The optional
+`cmd/agent-mcp` and `cmd/agent-dashboard` binaries and the deferred
+`cmd/agent-slack-server` binary are the only removable surfaces, and the core
+library and primary CLI/worker binaries never import them — enforced in CI by
+`mcp_boundary_test.go`, `slack_boundary_test.go`, and
+`dashboard_boundary_test.go`. See
+[`docs/cli-first-architecture.md`](./docs/cli-first-architecture.md) for the
+surface-classification contract.
 
 ## Status
 

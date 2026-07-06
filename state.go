@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -258,6 +259,15 @@ func (d *DiskStore) ApplyPipelineCommand(id string, input PipelineCommandInput) 
 	st, ok := d.ReadState(id)
 	if !ok {
 		return PipelineCommandResult{}, fmt.Errorf("disk: pipeline %s not found", id)
+	}
+	// #135: for recover, observe the current branch head from the worktree
+	// (independent of any stored Handoff) so the command can invalidate a
+	// diagnosis produced before newer commits landed. Best-effort: a missing
+	// head simply leaves ObservedBranchHead empty and never over-invalidates.
+	if input.Command == PipelineCommandRecover && strings.TrimSpace(input.ObservedBranchHead) == "" && st.WorktreePath != "" {
+		if head, herr := GitRevParse(context.Background(), st.WorktreePath, "HEAD"); herr == nil {
+			input.ObservedBranchHead = strings.TrimSpace(head)
+		}
 	}
 	result, err := HandlePipelineCommand(st, input)
 	if err != nil {

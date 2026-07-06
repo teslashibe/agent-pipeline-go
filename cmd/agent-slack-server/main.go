@@ -8,6 +8,7 @@ import (
 	"os"
 
 	pipeline "github.com/teslashibe/agent-pipeline-go"
+	"github.com/teslashibe/agent-pipeline-go/internal/slack"
 )
 
 func main() {
@@ -23,7 +24,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
-	server, err := pipeline.NewSlackHTTPServerFromConfig(cfg, pipeline.NewGH(""))
+	server, err := slack.NewSlackHTTPServerFromConfig(cfg, pipeline.NewGH(""))
 	if err != nil {
 		log.Fatalf("server: %v", err)
 	}
@@ -43,7 +44,7 @@ func hasArg(want string) bool {
 }
 
 func runSmoke() error {
-	server := &pipeline.SlackHTTPServer{
+	server := &slack.SlackHTTPServer{
 		SigningSecret: "smoke-secret",
 		StartWorker: func(context.Context, string, bool) error {
 			return nil

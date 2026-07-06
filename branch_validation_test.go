@@ -282,11 +282,11 @@ func (s *fakeBranchValidationStore) WriteReport(report *BranchValidationReport) 
 }
 
 func stubBranchValidationProvider(output string) func() {
-	orig := runProviderStageFunc
-	runProviderStageFunc = func(_ context.Context, _ PipelineConfig, _, _, _ string) (*StageResult, error) {
+	orig := RunProviderStageFunc
+	RunProviderStageFunc = func(_ context.Context, _ PipelineConfig, _, _, _ string) (*StageResult, error) {
 		return &StageResult{Result: output, Output: output}, nil
 	}
-	return func() { runProviderStageFunc = orig }
+	return func() { RunProviderStageFunc = orig }
 }
 
 func TestBranchValidationServiceFailsWhenOutputDoesNotCiteFeatureSHA(t *testing.T) {

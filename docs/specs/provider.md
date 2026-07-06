@@ -1,0 +1,107 @@
+# Provider spec — provider seam, per-stage model/effort, env overrides
+
+> **Living per-subsystem spec.** Current, code-verified behavior of the provider
+> seam over `codegen-go`, per-stage model/effort resolution, and the
+> `AGENT_STACK_*` env overrides. Read this before touching provider selection or
+> stage-config resolution. Introduced by
+> [#138](https://github.com/teslashibe/agent-pipeline-go/issues/138); surface
+> classification stays in [`../cli-first-architecture.md`](../cli-first-architecture.md).
+
+## Purpose
+
+Select a provider per call and run read-only/write stages behind one seam, with
+per-stage model/effort resolution and env-driven overrides for unattended stack
+runs. Claude and Codex are first-class; Gemini and OpenCode remain supported
+presets.
+
+## Owning paths
+
+| Path | Responsibility |
+|---|---|
+| `provider.go` | `Provider` presets, `BuildAgent` over `codegen.Agent`, `StageMode`, `runProviderStage`, auth helpers. |
+| `pipeline.go` | `PipelineConfig` model/effort fields, `modelForStage`, `effortForStage`. |
+| `issue_stack_supervisor.go` | `applyIssueStackPipelineEnv` — the `AGENT_STACK_*` override reader. |
+| `cmd/agent-mcp/main.go` | `AGENT_DEFAULT_PROVIDER` consumption for the MCP path. |
+
+## The provider seam
+
+`BuildAgent(p Provider, model string, mode StageMode)` (`provider.go:42`) builds a
+`codegen.Config`, calls `codegen.NewAgent`, and returns the agent plus
+`[]codegen.RunOption`. `Provider` is a string with presets (`provider.go:17-22`):
+
+| Preset | Value | `codegen` type | Read-only mode |
+|---|---|---|---|
+| `ProviderClaude` | `claude` | `claude-code` | restrict tools to `Read, Grep, Glob` |
+| `ProviderCodex` | `codex` | `codex` | sandbox `read-only` |
+| `ProviderGemini` | `gemini` | `gemini` | approval `plan` |
+| `ProviderOpenCode` | `opencode` | `opencode` | `SkipPermissions` |
+
+`normalizeProvider` (`provider.go:89`) maps aliases (`""`/`claude-code`→Claude,
+`open-code`→OpenCode). `StageMode` is `ModeReadOnly`/`ModeWrite`; `modeForStage`
+(`provider.go:104`) makes `plan` and `review` read-only and everything else write.
+`runProviderStage` (`provider.go:113`) resolves model via `modelForStage`, mode via
+`modeForStage`, and applies effort through the `CLAUDE_CODE_EFFORT_LEVEL` env var.
+
+**Provider default (MCP path):** read in exactly one place —
+`cmd/agent-mcp/main.go:772`: request `provider` arg → `AGENT_DEFAULT_PROVIDER` →
+literal `"claude"`. Note the **issue-stack path** defaults separately to
+`DefaultIssueStackProvider = ProviderCodex` (`issue_stack_service.go:12`).
+
+## Per-stage model / effort resolution
+
+`PipelineConfig` (`pipeline.go:35-46`) holds `PlanModel/CodeModel/ReviewModel/
+FixModel` and `Effort/PlanEffort/CodeEffort/ReviewEffort/FixEffort`.
+
+- `modelForStage` (`pipeline.go:1445`): `plan→PlanModel`, `code→CodeModel`,
+  `review→ReviewModel`, `fix→FixModel`, falling back to `CodeModel`; no match →
+  `""`.
+- `effortForStage` (`pipeline.go:1462`): per-stage effort field if set, else the
+  global `Effort`. `fix` falls back to `CodeEffort` before `Effort`. **Precedence:
+  per-stage field → global `Effort`.**
+
+**No default model or effort constants exist.** An empty model means the provider
+CLI's own default (`BuildAgent` only sets `WithModel` when non-empty); empty effort
+means `CLAUDE_CODE_EFFORT_LEVEL` is unset. The effort value domain is
+`low/medium/high/xhigh/max` (`pipeline.go:40`).
+
+## `AGENT_STACK_*` env overrides
+
+`applyIssueStackPipelineEnv(cfg)` (`issue_stack_supervisor.go:675`) is the single
+reader. `pipelineConfigForNode` builds a base `PipelineConfig` from the stack/node,
+then each non-empty (trimmed) env var **overwrites** the corresponding field.
+**Precedence: `AGENT_STACK_*` env → node/stack config**; the resulting fields then
+feed `modelForStage`/`effortForStage` at runtime.
+
+| Env var | Sets field |
+|---|---|
+| `AGENT_STACK_PLAN_MODEL` | `PlanModel` |
+| `AGENT_STACK_CODE_MODEL` | `CodeModel` |
+| `AGENT_STACK_REVIEW_MODEL` | `ReviewModel` |
+| `AGENT_STACK_FIX_MODEL` | `FixModel` |
+| `AGENT_STACK_EFFORT` | `Effort` (global) |
+| `AGENT_STACK_PLAN_EFFORT` | `PlanEffort` |
+| `AGENT_STACK_CODE_EFFORT` | `CodeEffort` |
+| `AGENT_STACK_REVIEW_EFFORT` | `ReviewEffort` |
+| `AGENT_STACK_FIX_EFFORT` | `FixEffort` |
+| `AGENT_STACK_MAX_REVIEW_ITERATIONS` | `MaxReviewIterations` (via `parsePositiveInt`) |
+
+This propagation landed in commits `dfa7746` / `c083b9f` (tests at
+`issue_stack_supervisor_test.go:1054+`). Other `AGENT_STACK_*` vars are unrelated
+to model/effort: `AGENT_STACK_TIMEOUT_SECONDS` (per-call bound, default 5s,
+`cmd/agent-stack/main.go:279`) and `AGENT_STACK_STATE_DIR`
+(`cmd/agent-stack/cleanup.go:60`).
+
+## CI invariant
+
+Per `AGENTS.md`, `go build/vet/test ./...` must pass with no provider login or
+network. Provider auth (`ProviderAuthStatus/Login/Logout`, `provider.go:299`) is
+invoked only by explicit operator/preflight paths, never by the build. See
+[`cleanup-validation.md`](./cleanup-validation.md) for the preflight provider
+check.
+
+## Hook contract
+
+Provider execution runs **agent stages**, which are **fail-closed**: a provider
+error propagates and stops the stage (see
+[`state-machine.md`](./state-machine.md)). Provider selection carries no fail-open
+infrastructure hook.

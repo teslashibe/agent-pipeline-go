@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 // PreflightCheckStatus is the outcome of a single preflight check.
@@ -72,7 +74,7 @@ type Preflight struct {
 func (p *Preflight) ensureDefaults() {
 	if p.GitRun == nil {
 		p.GitRun = func(ctx context.Context, dir string, args ...string) (string, error) {
-			return gitRun(ctx, dir, args...)
+			return gitops.GitRun(ctx, dir, args...)
 		}
 	}
 	if p.GH == nil {

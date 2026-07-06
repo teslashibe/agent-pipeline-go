@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 // agentNamePattern matches agent-managed branch and worktree names. Branches are
@@ -450,7 +452,7 @@ func executeCleanup(ctx context.Context, opts CleanupOptions, result *CleanupRes
 	}
 	for _, cand := range result.Branches {
 		// Branches reach this loop only after passing the merge/force gate.
-		if out, err := gitRun(ctx, opts.RepoDir, "branch", "-D", cand.Name); err != nil {
+		if out, err := gitops.GitRun(ctx, opts.RepoDir, "branch", "-D", cand.Name); err != nil {
 			if !strings.Contains(strings.ToLower(out), "not found") {
 				errs = append(errs, fmt.Sprintf("delete branch %s: %v: %s", cand.Name, err, strings.TrimSpace(out)))
 			}
@@ -468,7 +470,7 @@ func executeCleanup(ctx context.Context, opts CleanupOptions, result *CleanupRes
 		pruneState(opts, result)
 	}
 	// Clear stale admin worktree entries best-effort.
-	_, _ = gitRun(ctx, opts.RepoDir, "worktree", "prune")
+	_, _ = gitops.GitRun(ctx, opts.RepoDir, "worktree", "prune")
 	if len(errs) > 0 {
 		return fmt.Errorf("cleanup encountered %d error(s): %s", len(errs), strings.Join(errs, "; "))
 	}
@@ -493,7 +495,7 @@ func pruneState(opts CleanupOptions, result *CleanupResult) {
 }
 
 // cleanupRemoteClient is overridable so tests can inject a fake. It returns a
-// real GHClient by default; the underlying ghRun is itself overridable.
+// real GHClient by default; the underlying GhRun is itself overridable.
 var cleanupRemoteClient = func() cleanupRemoteDeleter { return NewGH("") }
 
 // cleanupTerminalPipelineStatus reports whether a pipeline run is finished for

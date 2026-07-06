@@ -13,6 +13,236 @@ import (
 // the on-disk JSON shape of PipelineState/IssueStack — they only consolidate the
 // logic that writes the existing fields.
 
+// ---------------------------------------------------------------------------
+// Pure pipeline transition model (#142)
+//
+// applyPipelineTransition is a pure function: (state, event, now) -> (new state,
+// actions). It performs no I/O — no disk writes, no gh/git calls, no event
+// emission, and it never reads the wall clock (now is a parameter). The stage
+// runner and the command handlers are the callers that execute the returned
+// actions (persist, emit event, remove worktree). Modeling every transition
+// trigger as an explicit event makes the whole matrix table-testable.
+// ---------------------------------------------------------------------------
+
+// PipelineTransitionKind enumerates the explicit events that move a pipeline run
+// between states. Every trigger — stage completion, review verdict, retry
+// exhaustion, dependency merge, provider-output staleness — is a first-class,
+// testable input rather than an inline mutation.
+type PipelineTransitionKind string
+
+const (
+	TransitionStarted             PipelineTransitionKind = "started"
+	TransitionStageChanged        PipelineTransitionKind = "stage_changed"
+	TransitionStageFailed         PipelineTransitionKind = "stage_failed"
+	TransitionRateLimited         PipelineTransitionKind = "rate_limited"
+	TransitionManualReview        PipelineTransitionKind = "manual_review"
+	TransitionRetryExhausted      PipelineTransitionKind = "retry_exhausted"
+	TransitionDependencyMerged    PipelineTransitionKind = "dependency_merged"
+	TransitionProviderOutputStale PipelineTransitionKind = "provider_output_stale"
+	TransitionCompleted           PipelineTransitionKind = "completed"
+	TransitionCancelled           PipelineTransitionKind = "cancelled"
+)
+
+// PipelineTransitionEvent is the tagged input to applyPipelineTransition.
+type PipelineTransitionEvent struct {
+	Kind    PipelineTransitionKind
+	Stage   string // target/failing stage; empty preserves the current stage
+	Message string // human-readable detail carried onto the recorded event
+
+	// Observed carries the currently-observed root-cause inputs for a
+	// TransitionProviderOutputStale event. When it differs from the diagnosis's
+	// recorded Freshness, the prior diagnosis is invalidated (#135).
+	Observed *DiagnosisFreshness
+
+	// RemoveWorktree requests worktree cleanup as part of a terminal transition.
+	RemoveWorktree bool
+}
+
+// PipelineActionKind enumerates the side effects a caller must execute after a
+// transition. The pure function only *describes* them.
+type PipelineActionKind string
+
+const (
+	ActionPersistState   PipelineActionKind = "persist_state"
+	ActionRecordEvent    PipelineActionKind = "record_event"
+	ActionRemoveWorktree PipelineActionKind = "remove_worktree"
+)
+
+// PipelineAction is one side effect the caller executes. RecordEvent carries the
+// event type/message so the caller records it via recordPipelineEvent (which is
+// the one place that also emits to the configured sink).
+type PipelineAction struct {
+	Kind      PipelineActionKind
+	EventType PipelineEventType
+	Message   string
+}
+
+// applyPipelineTransition applies an event to a copy of state and returns the new
+// state plus the side effects the caller must execute. It is pure: no I/O, no
+// event emission, no time.Now(). The manual_review / failed / cancelled boundary
+// is preserved by routing through markPipelineTerminal, so a stopped run can
+// never be mistaken for success (see pipelineIsTerminalSuccess).
+func applyPipelineTransition(state PipelineState, event PipelineTransitionEvent, now time.Time) (PipelineState, []PipelineAction) {
+	var actions []PipelineAction
+	record := func(t PipelineEventType, msg string) {
+		actions = append(actions, PipelineAction{Kind: ActionRecordEvent, EventType: t, Message: msg})
+	}
+	persist := func() {
+		actions = append(actions, PipelineAction{Kind: ActionPersistState})
+	}
+	removeWorktree := func() {
+		if event.RemoveWorktree {
+			actions = append(actions, PipelineAction{Kind: ActionRemoveWorktree})
+		}
+	}
+
+	switch event.Kind {
+	case TransitionStarted:
+		record(PipelineEventStarted, firstNonEmptyIntake(event.Message, "pipeline started"))
+		persist()
+	case TransitionStageChanged:
+		if event.Stage != "" {
+			state.Stage = event.Stage
+		}
+		state.UpdatedAt = now
+		record(PipelineEventStageChanged, firstNonEmptyIntake(event.Message, "stage changed to "+event.Stage))
+		persist()
+	case TransitionStageFailed:
+		markPipelineTerminal(&state, PipelineStatusFailed, event.Stage, now)
+		state.Error = event.Message
+		record(PipelineEventFailed, event.Message)
+		persist()
+		removeWorktree()
+	case TransitionRetryExhausted:
+		// Retry-exhausted is a failed terminal transition surfaced from the retry
+		// surfaces (handoff/branch checks). Modeled as its own event so #141's
+		// taxonomy can plug in without changing the caller.
+		markPipelineTerminal(&state, PipelineStatusFailed, event.Stage, now)
+		state.Error = firstNonEmptyIntake(event.Message, "retries exhausted")
+		record(PipelineEventFailed, state.Error)
+		persist()
+		removeWorktree()
+	case TransitionRateLimited:
+		markPipelineNonTerminal(&state, PipelineStatusPaused, event.Stage, now) // paused is not terminal
+		state.Error = event.Message
+		record(PipelineEventPaused, event.Message)
+		persist()
+	case TransitionManualReview:
+		// A provider-output failure stops the run for evidence-based human
+		// recovery. It is never success and never mergeable (AC-3).
+		state.PreviousStatus = state.Status
+		markPipelineTerminal(&state, PipelineStatusManualReview, "manual_review", now)
+		state.FailureKind = PipelineFailureProviderOutput
+		state.Error = event.Message
+		record(PipelineEventManualReview, event.Message)
+		persist()
+	case TransitionCompleted:
+		markPipelineTerminal(&state, PipelineStatusCompleted, "done", now)
+		record(PipelineEventCompleted, firstNonEmptyIntake(event.Message, "pipeline completed"))
+		persist()
+		removeWorktree()
+	case TransitionCancelled:
+		// Preserve the stage the run was cancelled at by passing "".
+		markPipelineTerminal(&state, PipelineStatusCancelled, event.Stage, now)
+		record(PipelineEventCancelled, firstNonEmptyIntake(event.Message, "pipeline cancelled"))
+		persist()
+		removeWorktree()
+	case TransitionDependencyMerged:
+		state.UpdatedAt = now
+		record(PipelineEventStageChanged, firstNonEmptyIntake(event.Message, "dependency merged"))
+		persist()
+	case TransitionProviderOutputStale:
+		if invalidateStaleDiagnosis(&state, event.Observed, now) {
+			reason := "diagnosis invalidated: " + state.ReviewOutput.InvalidatedReason
+			record(PipelineEventStageChanged, firstNonEmptyIntake(event.Message, reason))
+			persist()
+		}
+	}
+	return state, actions
+}
+
+// invalidateStaleDiagnosis marks the run's provider-output diagnosis stale when
+// the observed root-cause inputs differ from those the diagnosis was produced
+// against. It returns true iff it invalidated a previously-actionable diagnosis.
+// This is the #135 fix: a diagnosis produced before a root-cause correction is
+// invalidated by an explicit event rather than silently trusted. It also clears
+// the provider-output FailureKind so the run is no longer pinned in manual_review
+// on outdated evidence.
+func invalidateStaleDiagnosis(state *PipelineState, observed *DiagnosisFreshness, now time.Time) bool {
+	if state == nil || observed == nil || state.ReviewOutput == nil {
+		return false
+	}
+	diag := state.ReviewOutput
+	if diag.Invalidated {
+		return false
+	}
+	reason := staleDiagnosisReason(diag.Freshness, observed)
+	if reason == "" {
+		return false
+	}
+	diag.Invalidated = true
+	diag.InvalidatedReason = reason
+	if state.FailureKind == PipelineFailureProviderOutput {
+		state.FailureKind = ""
+	}
+	state.UpdatedAt = now
+	return true
+}
+
+// staleDiagnosisReason reports why a diagnosis recorded against prior is stale
+// given the currently-observed inputs, or "" if it is still fresh. Only fields
+// present in BOTH revisions are compared: an empty observed or prior field is
+// treated as "not observed" and never triggers invalidation (avoids
+// over-invalidating a diagnosis on missing signal).
+func staleDiagnosisReason(prior, observed *DiagnosisFreshness) string {
+	if prior == nil || observed == nil {
+		return ""
+	}
+	if prior.BranchHead != "" && observed.BranchHead != "" && prior.BranchHead != observed.BranchHead {
+		return "newer commits on branch (" + shortSHA(prior.BranchHead) + " -> " + shortSHA(observed.BranchHead) + ")"
+	}
+	if prior.IssueRevision != "" && observed.IssueRevision != "" && prior.IssueRevision != observed.IssueRevision {
+		return "issue body was refreshed"
+	}
+	if prior.ProviderOutputID != "" && observed.ProviderOutputID != "" && prior.ProviderOutputID != observed.ProviderOutputID {
+		return "newer provider output"
+	}
+	return ""
+}
+
+// pipelineHasActionableDiagnosis reports whether the run carries a provider-output
+// diagnosis that a staleness event has NOT invalidated. Recovery decisions must
+// ignore invalidated (stale) diagnoses (#135).
+func pipelineHasActionableDiagnosis(state *PipelineState) bool {
+	if state == nil || state.ReviewOutput == nil {
+		return false
+	}
+	return state.ReviewOutput.FailureKind == PipelineFailureProviderOutput && !state.ReviewOutput.Invalidated
+}
+
+// pipelineObservedFreshness derives the currently-observed root-cause inputs from
+// the branch head the worker last recorded. It prefers LastObservedHead — which
+// is stamped at every code/fix handoff and survives the successful handoff that
+// clears Handoff — so a provider-output diagnosis produced during the review
+// stage still carries a real BranchHead (#135). It falls back to live
+// handoff-failure diagnostics when a head has not been recorded yet, and returns
+// nil when no head has been observed so callers never invalidate on a missing
+// signal. This is the seam the recover command and stage runner use to build a
+// TransitionProviderOutputStale event.
+func pipelineObservedFreshness(state *PipelineState) *DiagnosisFreshness {
+	if state == nil {
+		return nil
+	}
+	head := strings.TrimSpace(state.LastObservedHead)
+	if head == "" && state.Handoff != nil {
+		head = strings.TrimSpace(firstNonEmptyIntake(state.Handoff.LocalHead, state.Handoff.RemoteHead))
+	}
+	if head == "" || strings.HasPrefix(head, "error:") {
+		return nil
+	}
+	return &DiagnosisFreshness{BranchHead: head}
+}
+
 // pipelineNeedsManualReview reports whether a pipeline run is stopped awaiting
 // evidence-based human recovery. That is true when the run is explicitly in
 // manual_review, or when it recorded a provider-output failure (an unparsable

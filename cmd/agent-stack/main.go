@@ -13,14 +13,15 @@ import (
 	"time"
 
 	pipeline "github.com/teslashibe/agent-pipeline-go"
+	"github.com/teslashibe/agent-pipeline-go/internal/stack"
 )
 
 type stackService interface {
-	Submit(context.Context, pipeline.IssueStackSubmitRequest) (pipeline.IssueStackSubmitResult, error)
-	Status(context.Context, string) (pipeline.IssueStackStatusResult, error)
-	Cancel(context.Context, string, string) (pipeline.IssueStackCancelResult, error)
-	AcceptResidualRisk(context.Context, pipeline.IssueStackAcceptResidualRequest) (pipeline.IssueStackAcceptResidualResult, error)
-	Reconcile(context.Context, string) (pipeline.IssueStackReconcileResult, error)
+	Submit(context.Context, stack.IssueStackSubmitRequest) (stack.IssueStackSubmitResult, error)
+	Status(context.Context, string) (stack.IssueStackStatusResult, error)
+	Cancel(context.Context, string, string) (stack.IssueStackCancelResult, error)
+	AcceptResidualRisk(context.Context, stack.IssueStackAcceptResidualRequest) (stack.IssueStackAcceptResidualResult, error)
+	Reconcile(context.Context, string) (stack.IssueStackReconcileResult, error)
 }
 
 type serviceFactory func(stateDir string) stackService
@@ -143,7 +144,7 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer, new
 	if handled, code := parseSubcommandFlags(fs, args, submitUsage, stdout, stderr); handled {
 		return code
 	}
-	result, err := newService(*stateDir).Submit(ctx, pipeline.IssueStackSubmitRequest{
+	result, err := newService(*stateDir).Submit(ctx, stack.IssueStackSubmitRequest{
 		StackID:       *stackID,
 		Repo:          *repo,
 		BaseBranch:    *baseBranch,
@@ -191,7 +192,7 @@ func runAcceptResidual(ctx context.Context, args []string, stdout, stderr io.Wri
 		return code
 	}
 	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
-	result, err := newService(*stateDir).AcceptResidualRisk(ctx, pipeline.IssueStackAcceptResidualRequest{
+	result, err := newService(*stateDir).AcceptResidualRisk(ctx, stack.IssueStackAcceptResidualRequest{
 		StackID:   id,
 		FindingID: *findingID,
 		Actor:     *actor,
@@ -271,7 +272,7 @@ func defaultBranchValidationFactory(stateDir string) branchValidationService {
 }
 
 func defaultServiceFactory(stateDir string) stackService {
-	svc := pipeline.IssueStackService{Store: pipeline.NewIssueStackDiskStoreAt(stateDir)}
+	svc := stack.IssueStackService{Store: pipeline.NewIssueStackDiskStoreAt(stateDir)}
 	// AGENT_STACK_TIMEOUT_SECONDS overrides the default per-call bound (5s),
 	// which is too tight when a single reconcile tick merges a PR and starts
 	// several child workers (git/gh ops can exceed 5s). Opt-in; unset keeps

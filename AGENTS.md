@@ -22,8 +22,12 @@ boundary.
   defines the CLI-first modular direction (Git/GitHub + CLI + Cursor/Claude/Codex
   skills primary; MCP optional; Slack deferred) and supersedes the historical
   specs for this refactor. Hardening tickets should depend on it.
-- The original build specs in [`docs/specs/`](./docs/specs) are historical
-  traceability, not the universal source of truth for current work.
+- [`docs/specs/`](./docs/specs/README.md) holds the **living per-subsystem design
+  specs** (state machine, issue stack, review verdict, provider, gitops,
+  cleanup/validation) — code-verified and mapped to their owning files. Read the
+  relevant spec before touching a subsystem. The numbered `01–08` build specs and
+  `EPIC.md` in the same directory remain historical traceability, not the source
+  of truth for current work.
 - The single-issue pipeline remains valid for isolated issues.
 - The v1.2.0 stack runner exists under `cmd/agent-stack` and is the preferred
   path for related issues, issue DAGs, feature-branch stacks, final validation,
@@ -57,6 +61,13 @@ boundary.
 - Library package name: `pipeline`. Binaries include `cmd/agent-mcp`,
   `cmd/agent-mcp-worker`, `cmd/agent-stack`, `cmd/agent-slack-server`, and
   read-only dashboard/QA lanes.
+- The deferred Slack HTTP transport lives in `internal/slack` (`package slack`)
+  and is consumed only by `cmd/agent-slack-server`. The dependency is one-way:
+  `internal/slack` imports the core `pipeline` package; the core must never
+  import `internal/slack` (enforced by `TestSlackBoundary`). Slack/intake seams
+  the core and MCP worker genuinely use (`SlackActor`, `SlackThreadRef`,
+  `SlackWebClient`, `IntakeService`, the intake disk store/commands) stay in the
+  core `pipeline` package by design.
 - Keep the library testable: put side effects (`git`, `gh`, agent exec) behind
   small interfaces or overridable function vars so tests can fake them — mirror
   `codegen-go`'s `var claudeBinary` fake-binary pattern.

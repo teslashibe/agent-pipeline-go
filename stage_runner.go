@@ -1,0 +1,546 @@
+package pipeline
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+)
+
+// RunPipeline executes the plan -> code -> review/fix loop -> PR pipeline
+// asynchronously in the current process. Prefer RunPipelineDetached (which
+// spawns a worker subprocess) for production use; this entry point is kept for
+// the in-process E2E harness and tests.
+func RunPipeline(parentCtx context.Context, gh *GHClient, cfg PipelineConfig, store *pipelineStore) (*PipelineState, error) {
+	if gh == nil {
+		return nil, fmt.Errorf("pipeline: gh client is required")
+	}
+	if cfg.Repo == "" || cfg.IssueNumber == 0 {
+		return nil, fmt.Errorf("pipeline: repo and issue_number are required")
+	}
+	if cfg.RepoDir == "" {
+		return nil, fmt.Errorf("pipeline: repo_dir is required (local checkout to fork worktree from)")
+	}
+	defaultConfig(&cfg)
+
+	pid := fmt.Sprintf("agent-pipe-%s-%d-%d", normalizeProvider(cfg.Provider), cfg.IssueNumber, time.Now().UnixNano())
+	state := &PipelineState{
+		ID:        pid,
+		Repo:      cfg.Repo,
+		Issue:     cfg.IssueNumber,
+		Status:    "running",
+		Stage:     "plan",
+		StartedAt: time.Now(),
+		UpdatedAt: time.Now(),
+		Slack:     cfg.Slack,
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, cfg.Timeout)
+	store.Add(pid, state, cancel)
+
+	go runPipelineAsync(ctx, gh, cfg, state, store, nil)
+	return state, nil
+}
+
+// RunPipelineDetached runs the pipeline synchronously in the current process
+// (the worker). disk is required; every state transition is persisted so a
+// restarted MCP server can read progress. parentCtx should carry the pipeline
+// timeout. The workerPID is written to every state file so the MCP server can
+// cancel by sending SIGTERM to this process.
+func RunPipelineDetached(parentCtx context.Context, gh *GHClient, cfg PipelineConfig, disk *DiskStore, workerPID int) (*PipelineState, error) {
+	if disk == nil {
+		return nil, fmt.Errorf("pipeline: disk store is required for detached run")
+	}
+	if err := disk.EnsureDir(); err != nil {
+		return nil, fmt.Errorf("pipeline: ensure state dir: %w", err)
+	}
+	defaultConfig(&cfg)
+
+	pid := cfg.PipelineID
+	if pid == "" {
+		pid = fmt.Sprintf("agent-pipe-%s-%d-%d", normalizeProvider(cfg.Provider), cfg.IssueNumber, time.Now().UnixNano())
+	}
+	state := &PipelineState{
+		ID:        pid,
+		Repo:      cfg.Repo,
+		Issue:     cfg.IssueNumber,
+		Status:    "running",
+		Stage:     "plan",
+		StartedAt: time.Now(),
+		UpdatedAt: time.Now(),
+		WorkerPID: workerPID,
+		Slack:     cfg.Slack,
+	}
+	// Persist the worker PID on the very first write so a quick MCP server
+	// restart can still cancel us.
+	if err := disk.WriteState(state, workerPID); err != nil {
+		return nil, fmt.Errorf("pipeline: write initial state: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(parentCtx, cfg.Timeout)
+	defer cancel()
+	store := NewPipelineStore()
+	store.Add(pid, state, cancel)
+
+	// Run synchronously; the worker blocks here until the pipeline terminates.
+	runPipelineAsync(ctx, gh, cfg, state, store, disk)
+	final, _ := disk.ReadState(pid)
+	if final == nil {
+		final = state
+	}
+	return final, nil
+}
+
+// ResumePipeline resumes a paused or failed pipeline from its last completed
+// stage. It reads the existing state and config from disk, reconstructs the
+// PipelineState, marks it running, and re-enters runPipelineAsync — which
+// skips stages whose results are already present (plan, code commits, PR).
+// Used when a provider rate-limits a long session and the user wants to continue
+// without restarting from scratch.
+func ResumePipeline(parentCtx context.Context, gh *GHClient, disk *DiskStore, pipelineID string, workerPID int) (*PipelineState, error) {
+	if disk == nil {
+		return nil, fmt.Errorf("resume: disk store is required")
+	}
+	state, ok := disk.ReadState(pipelineID)
+	if !ok {
+		return nil, fmt.Errorf("resume: pipeline %s not found", pipelineID)
+	}
+	if state.Status == "completed" {
+		return state, nil // nothing to do
+	}
+	cfg, err := disk.ReadConfig(pipelineID)
+	if err != nil {
+		return nil, fmt.Errorf("resume: read config: %w", err)
+	}
+	defaultConfig(cfg)
+
+	// Clear the error, mark running, update the worker PID.
+	state.Status = "running"
+	state.Error = ""
+	state.Handoff = nil
+	state.EndedAt = nil
+	state.UpdatedAt = time.Now()
+	state.WorkerPID = workerPID
+	recordPipelineEvent(state, PipelineEventStageChanged, "pipeline resumed", time.Now())
+	if err := disk.WriteState(state, workerPID); err != nil {
+		return nil, fmt.Errorf("resume: write state: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(parentCtx, cfg.Timeout)
+	defer cancel()
+	store := NewPipelineStore()
+	store.Add(pipelineID, state, cancel)
+
+	log.Printf("pipeline %s resuming from stage %s iter %d", pipelineID, state.Stage, state.Iteration)
+	runPipelineAsync(ctx, gh, *cfg, state, store, disk)
+
+	final, _ := disk.ReadState(pipelineID)
+	if final == nil {
+		final = state
+	}
+	return final, nil
+}
+
+func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, state *PipelineState, store *pipelineStore, disk *DiskStore) {
+	persist := func() {
+		if disk != nil {
+			if err := disk.WriteState(state, 0); err != nil {
+				log.Printf("pipeline %s: persist state: %v", state.ID, err)
+			}
+		}
+	}
+	// applyEvent is the single caller seam for the pure transition model (#142):
+	// it applies an event to the current state via applyPipelineTransition and then
+	// executes the returned actions (record event, persist, remove worktree). All
+	// decision logic lives in the pure function; this closure only performs I/O.
+	applyEvent := func(ev PipelineTransitionEvent) {
+		store.mu.Lock()
+		now := time.Now()
+		newState, actions := applyPipelineTransition(*state, ev, now)
+		*state = newState
+		var doPersist, doRemoveWorktree bool
+		for _, a := range actions {
+			switch a.Kind {
+			case ActionRecordEvent:
+				recordPipelineEvent(state, a.EventType, a.Message, now)
+			case ActionPersistState:
+				doPersist = true
+			case ActionRemoveWorktree:
+				doRemoveWorktree = true
+			}
+		}
+		store.mu.Unlock()
+		if doPersist {
+			persist()
+		}
+		if doRemoveWorktree && cfg.RemoveWorktree && state.WorktreePath != "" {
+			wt := &Worktree{Path: state.WorktreePath, Branch: state.Branch}
+			_ = wt.Remove(context.Background())
+		}
+	}
+	if len(state.Events) == 0 {
+		applyEvent(PipelineTransitionEvent{Kind: TransitionStarted})
+	}
+	setStage := func(stage string) {
+		applyEvent(PipelineTransitionEvent{Kind: TransitionStageChanged, Stage: stage})
+	}
+	fail := func(stage, msg string) {
+		applyEvent(PipelineTransitionEvent{Kind: TransitionStageFailed, Stage: stage, Message: msg, RemoveWorktree: true})
+		log.Printf("pipeline %s failed at %s: %s", state.ID, stage, msg)
+	}
+	pause := func(stage, msg string) {
+		applyEvent(PipelineTransitionEvent{Kind: TransitionRateLimited, Stage: stage, Message: msg})
+		log.Printf("pipeline %s paused at %s: %s (resume with agent_pipeline_resume)", state.ID, stage, msg)
+	}
+	manualReviewGate := func(msg string, res *StageResult) {
+		store.mu.Lock()
+		now := time.Now()
+		state.PreviousStatus = state.Status
+		markPipelineTerminal(state, PipelineStatusManualReview, "manual_review", now)
+		state.FailureKind = PipelineFailureProviderOutput
+		state.Error = msg
+		if res != nil {
+			recordReviewOutputFailure(state, res, errors.New(msg), disk)
+		}
+		blockingReason := "review provider output could not be parsed; manual review required"
+		if state.ReviewOutput != nil {
+			if hint := strings.TrimSpace(state.ReviewOutput.RecoveryHint); hint != "" {
+				blockingReason = hint
+			}
+		}
+		state.Checks = &PipelineCheckSummary{
+			Status:         PipelineStatusManualReview,
+			Failed:         true,
+			EvaluatedAt:    now,
+			BlockingReason: blockingReason,
+		}
+		state.MergeEligibility = EvaluatePipelineMergeEligibility(state, now)
+		recordPipelineEvent(state, PipelineEventManualReview, msg, now)
+		store.mu.Unlock()
+		persist()
+		log.Printf("pipeline %s requires manual review: %s", state.ID, msg)
+	}
+	finish := func() {
+		applyEvent(PipelineTransitionEvent{Kind: TransitionCompleted, RemoveWorktree: true})
+		log.Printf("pipeline %s completed", state.ID)
+	}
+	cancelled := func() bool {
+		if ctx.Err() != nil {
+			// Preserve the stage the run was cancelled at by passing "".
+			applyEvent(PipelineTransitionEvent{Kind: TransitionCancelled, RemoveWorktree: true})
+			log.Printf("pipeline %s cancelled", state.ID)
+			return true
+		}
+		return false
+	}
+
+	// ---- Step 1: create worktree (skip if already exists on resume) ------
+	if state.WorktreePath == "" {
+		wt, err := CreateWorktree(ctx, WorktreeConfig{
+			RepoDir:     cfg.RepoDir,
+			Repo:        cfg.Repo,
+			Provider:    string(normalizeProvider(cfg.Provider)),
+			BaseBranch:  cfg.BaseBranch,
+			ParentDir:   cfg.WorktreeParent,
+			IssueNumber: cfg.IssueNumber,
+		})
+		if err != nil {
+			fail("plan", fmt.Sprintf("create worktree: %v", err))
+			return
+		}
+		store.mu.Lock()
+		state.WorktreePath = wt.Path
+		state.Branch = wt.Branch
+		store.mu.Unlock()
+		persist()
+	}
+	wt := &Worktree{Path: state.WorktreePath, Branch: state.Branch}
+
+	// ---- Step 3: plan agent (read-only) — skip if already planned -------
+	issue, err := gh.FetchIssue(ctx, cfg.Repo, cfg.IssueNumber)
+	if err != nil {
+		fail("plan", fmt.Sprintf("fetch issue #%d: %v", cfg.IssueNumber, err))
+		return
+	}
+
+	plan := state.Plan
+	if plan == "" {
+		planPrompt := buildPlanPrompt(cfg.Repo, issue)
+		planPrompt = injectRules(planPrompt, cfg, "plan")
+		planResult, err := runStage(ctx, cfg, store, state.ID, "plan", wt.Path, planPrompt)
+		if err != nil {
+			if cancelled() {
+				return
+			}
+			if errors.Is(err, ErrRateLimited) {
+				pause("plan", fmt.Sprintf("plan run rate-limited: %v", err))
+				return
+			}
+			fail("plan", classifiedReason("plan run", err))
+			return
+		}
+		plan = strings.TrimSpace(planResult.Result)
+		if plan == "" {
+			fail("plan", "plan agent returned empty result")
+			return
+		}
+		store.mu.Lock()
+		state.Plan = plan
+		store.mu.Unlock()
+		persist()
+	}
+	setStage("code")
+
+	// ---- Step 4: code agent — skip if branch already has commits --------
+	codeDone := false
+	if state.Branch != "" {
+		if has, _ := branchHasCommitsWithRetry(ctx, gh, cfg, state, wt, "code", issue); has {
+			codeDone = true
+			log.Printf("pipeline %s: resuming past code stage (branch already has commits)", state.ID)
+		}
+	}
+	if !codeDone {
+		codePrompt := buildCodePrompt(cfg.Repo, issue, plan)
+		codePrompt = injectRules(codePrompt, cfg, "code")
+		if _, err := runStage(ctx, cfg, store, state.ID, "code", wt.Path, codePrompt); err != nil {
+			if cancelled() {
+				return
+			}
+			if errors.Is(err, ErrRateLimited) {
+				pause("code", fmt.Sprintf("code run rate-limited: %v", err))
+				return
+			}
+			fail("code", classifiedReason("code run", err))
+			return
+		}
+	}
+	if err := ensureRemoteBranchReady(ctx, gh, cfg, state, wt, "code", issue); err != nil {
+		fail("code", err.Error())
+		return
+	}
+	setStage("review")
+
+	// ---- Step 5: review / fix loop ------------------------------------
+	// On resume, start the review loop from the last iteration if we were
+	// mid-review. Otherwise start at 1.
+	startIter := 1
+	if state.Iteration > 0 && state.PRNumber != 0 {
+		startIter = state.Iteration
+		log.Printf("pipeline %s: resuming review loop at iteration %d", state.ID, startIter)
+	}
+	for iter := startIter; iter <= cfg.MaxReviewIterations; iter++ {
+		store.mu.Lock()
+		state.Iteration = iter
+		store.mu.Unlock()
+		persist()
+
+		// Open draft PR on first iteration so we can fetch the diff.
+		var prNumber int
+		var prURL string
+		if iter == 1 && state.PRNumber == 0 {
+			if err := ensureRemoteBranchReady(ctx, gh, cfg, state, wt, "code", issue); err != nil {
+				fail("review", err.Error())
+				return
+			}
+			prContent := buildPRContent(issue, plan, state.Branch, cfg.Provider)
+			pr, err := gh.OpenPR(ctx, cfg.Repo, CreatePRRequest{
+				Title: fmt.Sprintf("%s (closes #%d)", issue.Title, cfg.IssueNumber),
+				Body:  prContent.Body,
+				Head:  state.Branch,
+				Base:  cfg.BaseBranch,
+				Draft: true,
+			})
+			if err != nil {
+				fail("review", fmt.Sprintf("open draft PR: %v", err))
+				return
+			}
+			prNumber = pr.Number
+			prURL = pr.URL
+			store.mu.Lock()
+			state.PRNumber = prNumber
+			state.PRURL = prURL
+			recordPipelineEvent(state, PipelineEventPROpened, "PR opened", time.Now())
+			store.mu.Unlock()
+			persist()
+			if prContent.OverflowComment != "" {
+				if prNumber == 0 {
+					log.Printf("pipeline %s: skipped oversized PR detail comment because PR number was unavailable", state.ID)
+				} else if err := gh.CommentPR(ctx, cfg.Repo, prNumber, prContent.OverflowComment); err != nil {
+					log.Printf("pipeline %s: post oversized PR detail comment: %v", state.ID, err)
+				}
+			}
+		} else {
+			store.mu.RLock()
+			prNumber = state.PRNumber
+			prURL = state.PRURL
+			store.mu.RUnlock()
+		}
+
+		diff, err := gh.FetchDiff(ctx, cfg.Repo, prNumber)
+		if err != nil {
+			fail("review", fmt.Sprintf("fetch diff (iter %d): %v", iter, err))
+			return
+		}
+
+		store.mu.RLock()
+		reviewHistory := append([]ReviewHistoryEntry(nil), state.ReviewHistory...)
+		store.mu.RUnlock()
+		reviewPrompt := buildReviewPrompt(cfg.Repo, issue, plan, diff, reviewHistory, iter)
+		reviewPrompt = injectRules(reviewPrompt, cfg, "review")
+		reviewResult, err := runStage(ctx, cfg, store, state.ID, "review", wt.Path, reviewPrompt)
+		if err != nil {
+			if reviewResult != nil {
+				store.mu.Lock()
+				recordReviewOutputFailure(state, reviewResult, err, disk)
+				store.mu.Unlock()
+				persist()
+			}
+			if cancelled() {
+				return
+			}
+			if errors.Is(err, ErrRateLimited) {
+				pause("review", fmt.Sprintf("review run (iter %d) rate-limited: %v", iter, err))
+				return
+			}
+			if errors.Is(err, ErrReviewVerdictInvalid) {
+				manualReviewGate(fmt.Sprintf("review provider output (iter %d): %v", iter, err), reviewResult)
+				return
+			}
+			fail("review", classifiedReason(fmt.Sprintf("review run (iter %d)", iter), err))
+			return
+		}
+
+		verdict, perr := parseReviewVerdictResult(reviewResult)
+		if perr != nil {
+			log.Printf("pipeline %s: parse review verdict (iter %d): %v", state.ID, iter, perr)
+			if reviewResult != nil {
+				store.mu.Lock()
+				recordReviewOutputFailure(state, reviewResult, perr, disk)
+				store.mu.Unlock()
+				persist()
+			}
+			manualReviewGate(fmt.Sprintf("review provider output (iter %d): could not parse ReviewVerdict JSON object: %v", iter, perr), reviewResult)
+			return
+		}
+		store.mu.Lock()
+		state.Review = verdict
+		clearReviewFailureDiagnostics(state, disk)
+		reviewedAt := time.Now()
+		appendReviewHistory(state, verdict, iter, reviewedAt)
+		if reviewResult != nil {
+			state.ReviewRawOutput, _ = truncateReviewOutput(reviewResult.Output, reviewRawCombinedLimit)
+			if reviewResult.ReviewOutput != nil {
+				state.ReviewOutput = reviewResult.ReviewOutput
+			}
+		}
+		state.Checks = summarizePipelineChecks(verdict, reviewedAt)
+		state.MergeEligibility = EvaluatePipelineMergeEligibility(state, reviewedAt)
+		recordPipelineEvent(state, PipelineEventReviewVerdict, verdict.Summary, reviewedAt)
+		recordPipelineEvent(state, PipelineEventChecksCompleted, state.Checks.Status, reviewedAt)
+		store.mu.Unlock()
+		persist()
+
+		_ = gh.CommentPR(ctx, cfg.Repo, prNumber, buildReviewIterationComment(verdict, iter))
+
+		if verdict.AllMet {
+			// Mark PR ready for review.
+			if err := gh.ReadyPR(ctx, cfg.Repo, prNumber); err != nil {
+				log.Printf("pipeline %s: ready PR: %v", state.ID, err)
+			}
+			store.mu.Lock()
+			if state.Approval == nil {
+				state.Approval = &PipelineApprovalState{Status: PipelineApprovalPending}
+			}
+			state.MergeEligibility = EvaluatePipelineMergeEligibility(state, time.Now())
+			recordPipelineEvent(state, PipelineEventApprovalRequested, "approval requested", time.Now())
+			store.mu.Unlock()
+			persist()
+			finish()
+			return
+		}
+
+		if iter >= cfg.MaxReviewIterations {
+			fail("review", fmt.Sprintf("max review iterations (%d) reached; ACs not all met", cfg.MaxReviewIterations))
+			return
+		}
+
+		// Fix agent on the same branch.
+		setStage("fix")
+		store.mu.RLock()
+		fixReviewHistory := append([]ReviewHistoryEntry(nil), state.ReviewHistory...)
+		store.mu.RUnlock()
+		fixPrompt := buildFixPrompt(cfg.Repo, issue, plan, diff, verdict, fixReviewHistory, iter)
+		fixPrompt = injectRules(fixPrompt, cfg, "fix")
+		if _, err := runStage(ctx, cfg, store, state.ID, "fix", wt.Path, fixPrompt); err != nil {
+			if cancelled() {
+				return
+			}
+			if errors.Is(err, ErrRateLimited) {
+				pause("fix", fmt.Sprintf("fix run (iter %d) rate-limited: %v", iter, err))
+				return
+			}
+			fail("fix", classifiedReason(fmt.Sprintf("fix run (iter %d)", iter), err))
+			return
+		}
+		if err := ensureRemoteBranchReady(ctx, gh, cfg, state, wt, "fix", issue); err != nil {
+			fail("fix", err.Error())
+			return
+		}
+		setStage("review")
+	}
+
+	fail("review", "review loop exited unexpectedly")
+}
+
+// runStage runs one provider invocation with the stage timeout and registers
+// a kill func on the store so Cancel() can terminate it.
+func runStage(ctx context.Context, cfg PipelineConfig, store *pipelineStore, pid, stage, workDir, prompt string) (*StageResult, error) {
+	stageCtx, cancel := context.WithTimeout(ctx, cfg.StageTimeout)
+	defer cancel()
+
+	// Register a kill func so the store can cancel this exact subprocess.
+	store.mu.RLock()
+	entry := store.pipes[pid]
+	store.mu.RUnlock()
+	if entry != nil && entry.current != nil {
+		entry.current.mu.Lock()
+		entry.current.stage = stage
+		entry.current.kill = func() {
+			cancel()
+		}
+		entry.current.mu.Unlock()
+		defer func() {
+			entry.current.mu.Lock()
+			entry.current.kill = nil
+			entry.current.mu.Unlock()
+		}()
+	}
+
+	// Retry loop: classify provider failures and retry only retryable classes
+	// (rate-limit / transient) with capped exponential backoff plus full jitter
+	// so parallel stack nodes do not retry in lockstep. Deterministic and auth
+	// failures surface immediately. See retry.go for the taxonomy.
+	policy := retryPolicyFromConfig(cfg)
+	var res *StageResult
+	err := policy.RunWithRetry(ctx, fmt.Sprintf("pipeline %s: stage %s", pid, stage), func() error {
+		var e error
+		res, e = RunProviderStageFunc(stageCtx, cfg, stage, workDir, prompt)
+		return e
+	}, log.Printf)
+	return res, err
+}
+
+// retryPolicyFromConfig maps the existing RateLimit* config knobs onto the
+// shared RetryPolicy: BaseDelay from RateLimitBackoff, MaxRetries from
+// RateLimitRetries, and a MaxDelay cap matching the historical 48m endpoint
+// (BaseDelay << MaxRetries) so behaviour is unchanged when the provider stays
+// rate-limited.
+func retryPolicyFromConfig(cfg PipelineConfig) RetryPolicy {
+	maxDelay := cfg.RateLimitBackoff << cfg.RateLimitRetries
+	return RetryPolicy{
+		MaxRetries: cfg.RateLimitRetries,
+		BaseDelay:  cfg.RateLimitBackoff,
+		MaxDelay:   maxDelay,
+	}
+}

@@ -170,7 +170,7 @@ func (s BranchValidationService) Validate(ctx context.Context, req BranchValidat
 		PlanModel:    req.Model,
 		StageTimeout: req.StageTimeout,
 	}
-	res, err := runProviderStageFunc(ctx, cfg, "plan", repoDir, prompt)
+	res, err := RunProviderStageFunc(ctx, cfg, "plan", repoDir, prompt)
 	if err != nil {
 		return nil, err
 	}
