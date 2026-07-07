@@ -211,6 +211,12 @@ func (s *pipelineStore) Add(id string, state *PipelineState, cancel context.Canc
 }
 
 // Get returns a copy of a pipeline state by ID.
+//
+// The snapshot is taken under the store's read lock so callers can read scalar
+// fields (e.g. Status) without racing the stage runner's guarded write to the
+// shared state. Note the copy is shallow: slice/map fields (Events,
+// ProcessedActions, etc.) still share backing storage with the live state, so
+// callers must not iterate those concurrently with a writer.
 func (s *pipelineStore) Get(id string) (*PipelineState, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -218,7 +224,8 @@ func (s *pipelineStore) Get(id string) (*PipelineState, bool) {
 	if !ok {
 		return nil, false
 	}
-	return e.state, true
+	snapshot := *e.state
+	return &snapshot, true
 }
 
 // List returns all pipeline IDs.

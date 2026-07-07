@@ -657,3 +657,42 @@ func stringsContainsAll(s string, parts ...string) bool {
 	}
 	return true
 }
+
+// TestPipelineStoreGetReturnsLockedSnapshot asserts that Get returns a distinct
+// copy of the stored state (taken under the store lock) rather than the live
+// pointer, so callers can read scalar fields without racing a concurrent writer.
+// Run under `go test -race` to catch a regression to pointer-return.
+func TestPipelineStoreGetReturnsLockedSnapshot(t *testing.T) {
+	store := NewPipelineStore()
+	state := &PipelineState{ID: "pipe-snap-1", Status: "running"}
+	store.Add(state.ID, state, func() {})
+
+	snapshot, ok := store.Get(state.ID)
+	if !ok {
+		t.Fatalf("Get returned ok=false for existing id")
+	}
+	if snapshot == state {
+		t.Fatalf("Get returned the live pointer; expected a distinct copy")
+	}
+
+	// A concurrent guarded write to the stored state must not be observable
+	// through the previously returned snapshot, and reading the snapshot must
+	// not race the writer (detected under -race).
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		store.mu.Lock()
+		*state = PipelineState{ID: state.ID, Status: "completed"}
+		store.mu.Unlock()
+	}()
+	if snapshot.Status != "running" {
+		t.Fatalf("snapshot Status = %q, want %q", snapshot.Status, "running")
+	}
+	<-done
+
+	// A fresh Get observes the new state, proving the snapshot tracks the store
+	// at read time rather than sharing the pointer.
+	if fresh, _ := store.Get(state.ID); fresh.Status != "completed" {
+		t.Fatalf("fresh Get Status = %q, want %q", fresh.Status, "completed")
+	}
+}
