@@ -90,7 +90,7 @@ func TestSlackToDoneHarnessSingleRepoVerumFlow(t *testing.T) {
 
 	starter := PipelineStarterFunc(func(ctx context.Context, cfg PipelineConfig) (string, error) {
 		cfg.RepoDir = repoDir
-		cfg.WorktreeParent = t.TempDir()
+		cfg.WorktreeParent = harnessWorktreeParent(t)
 		cfg.RemoveWorktree = true
 		store := NewPipelineStore()
 		started, err := RunPipeline(ctx, NewGH("fake-gh"), cfg, store)
@@ -334,7 +334,7 @@ func TestSlackToDoneHarnessFailureAndRetryPaths(t *testing.T) {
 			Repo:           "teslashibe/verum",
 			IssueNumber:    123,
 			RepoDir:        repoDir,
-			WorktreeParent: t.TempDir(),
+			WorktreeParent: harnessWorktreeParent(t),
 			StageTimeout:   time.Minute,
 			Timeout:        time.Minute,
 			RemoveWorktree: true,
@@ -366,7 +366,7 @@ func TestSlackToDoneHarnessFailureAndRetryPaths(t *testing.T) {
 			Repo:           "teslashibe/verum",
 			IssueNumber:    123,
 			RepoDir:        repoDir,
-			WorktreeParent: t.TempDir(),
+			WorktreeParent: harnessWorktreeParent(t),
 			StageTimeout:   time.Minute,
 			Timeout:        time.Minute,
 			RemoveWorktree: true,
@@ -763,6 +763,10 @@ func newHarnessGitRepo(t *testing.T) string {
 	root := t.TempDir()
 	origin := filepath.Join(root, "origin.git")
 	repo := filepath.Join(root, "repo")
+	t.Cleanup(func() {
+		_ = gitHarness(repo, "worktree", "prune")
+		removeHarnessTempRoot(root)
+	})
 	runHarnessCmd(t, root, "git", "init", "--bare", origin)
 	runHarnessCmd(t, root, "git", "clone", origin, repo)
 	runHarnessCmd(t, repo, "git", "checkout", "-b", "main")
@@ -776,6 +780,15 @@ func newHarnessGitRepo(t *testing.T) string {
 	runHarnessCmd(t, repo, "git", "commit", "-m", "initial")
 	runHarnessCmd(t, repo, "git", "push", "-u", "origin", "main")
 	return repo
+}
+
+func removeHarnessTempRoot(root string) {
+	for i := 0; i < 20; i++ {
+		if err := os.RemoveAll(root); err == nil {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 func gitHarness(dir string, args ...string) error {
@@ -801,16 +814,42 @@ func runHarnessCmd(t *testing.T, dir, name string, args ...string) {
 func waitHarnessPipeline(t *testing.T, store harnessPipelineStore, id string) *PipelineState {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
+	var terminal *PipelineState
 	for time.Now().Before(deadline) {
 		state, ok := store.Get(id)
 		if ok && state.Status != PipelineStatusRunning {
-			return state
+			terminal = state
+			if harnessWorktreeRemoved(state) {
+				return state
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	state, _ := store.Get(id)
+	if terminal != nil {
+		t.Fatalf("pipeline %s finished but worktree cleanup did not complete: %#v", id, terminal)
+	}
 	t.Fatalf("pipeline %s did not finish: %#v", id, state)
 	return nil
+}
+
+func harnessWorktreeParent(t *testing.T) string {
+	t.Helper()
+	parent := filepath.Join(t.TempDir(), "worktrees")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return parent
+}
+
+func harnessWorktreeRemoved(state *PipelineState) bool {
+	if state == nil || state.WorktreePath == "" {
+		return true
+	}
+	if _, err := os.Stat(state.WorktreePath); os.IsNotExist(err) {
+		return true
+	}
+	return false
 }
 
 func harnessPipelinePayload(t *testing.T, pipelineID string, command PipelineCommand, actionID, text string) []byte {

@@ -212,11 +212,9 @@ func (s *pipelineStore) Add(id string, state *PipelineState, cancel context.Canc
 
 // Get returns a copy of a pipeline state by ID.
 //
-// The snapshot is taken under the store's read lock so callers can read scalar
-// fields (e.g. Status) without racing the stage runner's guarded write to the
-// shared state. Note the copy is shallow: slice/map fields (Events,
-// ProcessedActions, etc.) still share backing storage with the live state, so
-// callers must not iterate those concurrently with a writer.
+// The snapshot is taken under the store's read lock and clones nested mutable
+// fields so callers can inspect the returned state after the lock is released
+// without racing the stage runner's guarded writes to the live state.
 func (s *pipelineStore) Get(id string) (*PipelineState, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -224,8 +222,232 @@ func (s *pipelineStore) Get(id string) (*PipelineState, bool) {
 	if !ok {
 		return nil, false
 	}
-	snapshot := *e.state
-	return &snapshot, true
+	return clonePipelineState(e.state), true
+}
+
+func clonePipelineState(state *PipelineState) *PipelineState {
+	if state == nil {
+		return nil
+	}
+	snapshot := *state
+	if state.EndedAt != nil {
+		endedAt := *state.EndedAt
+		snapshot.EndedAt = &endedAt
+	}
+	snapshot.Review = cloneReviewVerdict(state.Review)
+	snapshot.ReviewHistory = cloneReviewHistory(state.ReviewHistory)
+	snapshot.ReviewOutput = cloneReviewOutputDiagnostics(state.ReviewOutput)
+	snapshot.Recovery = clonePipelineRecovery(state.Recovery)
+	snapshot.Handoff = cloneHandoffDiagnostics(state.Handoff)
+	snapshot.Release = cloneReleaseState(state.Release)
+	snapshot.Checks = clonePipelineCheckSummary(state.Checks)
+	snapshot.Approval = clonePipelineApprovalState(state.Approval)
+	snapshot.MergeEligibility = clonePipelineMergeEligibility(state.MergeEligibility)
+	snapshot.QARuntime = cloneQARuntimeState(state.QARuntime)
+	snapshot.Events = append([]PipelineEvent(nil), state.Events...)
+	snapshot.AuditEvents = append([]AuditEvent(nil), state.AuditEvents...)
+	snapshot.DeferredACs = append([]DeferredACRecord(nil), state.DeferredACs...)
+	snapshot.ProcessedActions = clonePipelineCommandResults(state.ProcessedActions)
+	snapshot.SlackTransitions = cloneStringMap(state.SlackTransitions)
+	return &snapshot
+}
+
+func cloneReviewVerdict(verdict *ReviewVerdict) *ReviewVerdict {
+	if verdict == nil {
+		return nil
+	}
+	snapshot := *verdict
+	snapshot.Acceptance = append([]ACAssessment(nil), verdict.Acceptance...)
+	snapshot.BlockingIssues = append([]string(nil), verdict.BlockingIssues...)
+	snapshot.BlockingClassifications = append([]ReviewIssueAssessment(nil), verdict.BlockingClassifications...)
+	snapshot.Suggestions = append([]string(nil), verdict.Suggestions...)
+	return &snapshot
+}
+
+func cloneReviewHistory(history []ReviewHistoryEntry) []ReviewHistoryEntry {
+	if history == nil {
+		return nil
+	}
+	out := make([]ReviewHistoryEntry, len(history))
+	for i := range history {
+		out[i] = history[i]
+		out[i].Acceptance = append([]ACAssessment(nil), history[i].Acceptance...)
+		out[i].BlockingIssues = append([]string(nil), history[i].BlockingIssues...)
+		out[i].BlockingClassifications = append([]ReviewIssueAssessment(nil), history[i].BlockingClassifications...)
+		out[i].Delta.Fixed = append([]string(nil), history[i].Delta.Fixed...)
+		out[i].Delta.StillFailing = append([]string(nil), history[i].Delta.StillFailing...)
+		out[i].Delta.NewlyDiscovered = append([]string(nil), history[i].Delta.NewlyDiscovered...)
+		out[i].Delta.Regressed = append([]string(nil), history[i].Delta.Regressed...)
+		out[i].Delta.Superseded = append([]string(nil), history[i].Delta.Superseded...)
+	}
+	return out
+}
+
+func cloneReviewOutputDiagnostics(diag *ReviewOutputDiagnostics) *ReviewOutputDiagnostics {
+	if diag == nil {
+		return nil
+	}
+	snapshot := *diag
+	snapshot.Attempts = make([]ReviewOutputAttempt, len(diag.Attempts))
+	for i := range diag.Attempts {
+		snapshot.Attempts[i] = diag.Attempts[i]
+		snapshot.Attempts[i].Recovery = cloneReviewRecovery(diag.Attempts[i].Recovery)
+	}
+	snapshot.Recovery = cloneReviewRecovery(diag.Recovery)
+	if diag.Freshness != nil {
+		freshness := *diag.Freshness
+		snapshot.Freshness = &freshness
+	}
+	return &snapshot
+}
+
+func cloneReviewRecovery(recovery *ReviewRecovery) *ReviewRecovery {
+	if recovery == nil {
+		return nil
+	}
+	snapshot := *recovery
+	return &snapshot
+}
+
+func clonePipelineRecovery(recovery *PipelineRecovery) *PipelineRecovery {
+	if recovery == nil {
+		return nil
+	}
+	snapshot := *recovery
+	return &snapshot
+}
+
+func cloneHandoffDiagnostics(diag *HandoffDiagnostics) *HandoffDiagnostics {
+	if diag == nil {
+		return nil
+	}
+	snapshot := *diag
+	return &snapshot
+}
+
+func cloneReleaseState(release *ReleaseState) *ReleaseState {
+	if release == nil {
+		return nil
+	}
+	snapshot := *release
+	snapshot.Policy = cloneWorkspaceReleasePolicy(release.Policy)
+	if release.Approval != nil {
+		approval := *release.Approval
+		snapshot.Approval = &approval
+	}
+	if release.Deployment != nil {
+		deployment := *release.Deployment
+		snapshot.Deployment = &deployment
+	}
+	if release.Rollback != nil {
+		rollback := *release.Rollback
+		snapshot.Rollback = &rollback
+	}
+	if release.Escalation != nil {
+		escalation := *release.Escalation
+		snapshot.Escalation = &escalation
+	}
+	if release.CompletedAt != nil {
+		completedAt := *release.CompletedAt
+		snapshot.CompletedAt = &completedAt
+	}
+	snapshot.AuditEvents = append([]ReleaseAuditEvent(nil), release.AuditEvents...)
+	return &snapshot
+}
+
+func cloneWorkspaceReleasePolicy(policy WorkspaceReleasePolicy) WorkspaceReleasePolicy {
+	snapshot := policy
+	snapshot.Repos = make([]RepoReleasePolicy, len(policy.Repos))
+	for i := range policy.Repos {
+		snapshot.Repos[i] = policy.Repos[i]
+		if policy.Repos[i].AutoRelease != nil {
+			autoRelease := *policy.Repos[i].AutoRelease
+			snapshot.Repos[i].AutoRelease = &autoRelease
+		}
+		if policy.Repos[i].RequireApproval != nil {
+			requireApproval := *policy.Repos[i].RequireApproval
+			snapshot.Repos[i].RequireApproval = &requireApproval
+		}
+	}
+	if policy.RequireApproval != nil {
+		requireApproval := *policy.RequireApproval
+		snapshot.RequireApproval = &requireApproval
+	}
+	return snapshot
+}
+
+func clonePipelineCheckSummary(checks *PipelineCheckSummary) *PipelineCheckSummary {
+	if checks == nil {
+		return nil
+	}
+	snapshot := *checks
+	return &snapshot
+}
+
+func clonePipelineApprovalState(approval *PipelineApprovalState) *PipelineApprovalState {
+	if approval == nil {
+		return nil
+	}
+	snapshot := *approval
+	return &snapshot
+}
+
+func clonePipelineMergeEligibility(eligibility *PipelineMergeEligibility) *PipelineMergeEligibility {
+	if eligibility == nil {
+		return nil
+	}
+	snapshot := *eligibility
+	return &snapshot
+}
+
+func cloneQARuntimeState(qa *QARuntimeState) *QARuntimeState {
+	if qa == nil {
+		return nil
+	}
+	snapshot := *qa
+	snapshot.Policy.RequiredLanes = append([]string(nil), qa.Policy.RequiredLanes...)
+	snapshot.Policy.OptionalLanes = append([]string(nil), qa.Policy.OptionalLanes...)
+	snapshot.Reports = make([]QARuntimeReport, len(qa.Reports))
+	for i := range qa.Reports {
+		snapshot.Reports[i] = qa.Reports[i]
+		snapshot.Reports[i].Findings = append([]QARuntimeFinding(nil), qa.Reports[i].Findings...)
+		snapshot.Reports[i].Evidence = append([]QARuntimeEvidence(nil), qa.Reports[i].Evidence...)
+		snapshot.Reports[i].Steps = append([]QARuntimeStep(nil), qa.Reports[i].Steps...)
+		snapshot.Reports[i].Assertions = append([]QARuntimeAssertion(nil), qa.Reports[i].Assertions...)
+		snapshot.Reports[i].CommandsRun = append([]QARuntimeCommand(nil), qa.Reports[i].CommandsRun...)
+		snapshot.Reports[i].Artifacts = append([]QARuntimeArtifact(nil), qa.Reports[i].Artifacts...)
+		snapshot.Reports[i].Metadata = cloneStringMap(qa.Reports[i].Metadata)
+	}
+	if qa.Summary != nil {
+		summary := *qa.Summary
+		summary.Required = append([]QARuntimeLaneSummary(nil), qa.Summary.Required...)
+		summary.Optional = append([]QARuntimeLaneSummary(nil), qa.Summary.Optional...)
+		summary.BlockingReasons = append([]string(nil), qa.Summary.BlockingReasons...)
+		snapshot.Summary = &summary
+	}
+	return &snapshot
+}
+
+func clonePipelineCommandResults(results map[string]PipelineCommandResult) map[string]PipelineCommandResult {
+	if results == nil {
+		return nil
+	}
+	out := make(map[string]PipelineCommandResult, len(results))
+	for key, value := range results {
+		out[key] = value
+	}
+	return out
+}
+
+func cloneStringMap(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]string, len(values))
+	for key, value := range values {
+		out[key] = value
+	}
+	return out
 }
 
 // List returns all pipeline IDs.
