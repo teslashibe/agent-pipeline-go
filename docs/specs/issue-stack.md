@@ -89,7 +89,11 @@ One tick runs to convergence, in order (`issue_stack_supervisor.go:119-170`):
 2. `prepareFinalBranch` — mirror local checkout to `origin/<featureBranch>`.
 3. `recordDependencyBlockedAudit`.
 4. `refreshNodes` — pull child pipeline state; terminal success marks the node
-   runnable/mergeable, failure or manual_review blocks it.
+   runnable/mergeable, failure or manual_review blocks it. Before preserving a
+   stale code/fix handoff failure, reconcile re-checks the worktree/branch: when
+   the worktree is clean, local `HEAD` matches `origin/<branch>`, and GitHub
+   reports the branch ahead of the feature branch, it clears the stale handoff
+   block, records `handoff_recovery`, and resumes the child worker.
 5. `recoverManuallyMergedPRs` — reconcile operator-merged PRs.
 6. `unblockRecoveredDependents` / `propagateBlockedDependents`.
 7. `recoverRuns` — worker recovery (see supervisor below).
@@ -132,6 +136,9 @@ It decides:
   `prGateInput`: `Approved = stack.Supervisor.AllowSupervisorAutoApproval ||
   Approval.Status == PipelineApprovalApproved`.
 - **Manual-merge recovery** (`recoverManuallyMergedPRs`, `:362`).
+- **Handoff recovery** (`recoverVerifiedHandoff`): a pushed branch can invalidate
+  an older failed handoff record without manual JSON edits. The same verification
+  is available through `agent-stack recover -fix-handoff <node>`.
 - **Dependency propagation** (`propagateBlockedDependents` /
   `unblockRecoveredDependents`).
 - **Follow-up / hardening tickets** (`createFollowUpIssues`, `:850`): best-effort,

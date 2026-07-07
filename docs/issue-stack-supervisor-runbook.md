@@ -56,7 +56,7 @@ agent-stack supervise -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 
-# 3. If a node is blocked / in manual review, get read-only recovery guidance.
+# 3. If a node is blocked / in manual review, get recovery guidance.
 #    (supervise posts this same guidance to GitHub as an escalation comment.)
 agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 
@@ -180,6 +180,11 @@ agent-stack preflight \
   --provider claude \
   --check-provider
 ```
+
+For unattended Codex stacks where the supervisor is allowed to merge child PRs,
+set `AGENT_AUTO_COMMIT_PROVIDER_CHANGES=true` before preflight/submit/supervise.
+Preflight emits a warn-only `auto-commit-provider-changes` check when a Codex
+stack policy grants supervisor child-PR automation without that setting.
 
 Preflight checks (each reported with a `pass`, `warn`, `fail`, or `skip`
 status, an operator-facing message, and a remediation hint):
@@ -422,6 +427,18 @@ Start with read-only guidance, which highlights blocked/failed/running nodes and
 ```bash
 agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 ```
+
+If a code/fix handoff failed, and you have since committed and pushed the node's
+branch, use verified handoff recovery instead of editing JSON:
+
+```bash
+agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> -fix-handoff owner/name#123
+```
+
+This mutates state only after confirming the worktree is clean, local `HEAD`
+matches `origin/<branch>`, and the branch is ahead of the stack feature branch on
+GitHub. On success it clears the stale handoff block and resumes the worker so
+review/PR handling continues.
 
 Use this checklist:
 

@@ -26,7 +26,7 @@ func TestIssueStackSupervisorEscalatesAfterBlockedTicksAndClears(t *testing.T) {
 		t.Fatalf("NewIssueStack: %v", err)
 	}
 	stack.Provider = ProviderCodex
-	attachIssueStackPipelineConfigs(stack, ProviderCodex)
+	attachIssueStackPipelineConfigs(stack, ProviderCodex, false)
 	stack.Supervisor.Policy.Escalation = SupervisorEscalationPolicy{AfterBlockedTicks: 2, Mention: "operator"}
 	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{Status: IssueStackNodeBlocked, BlockingReason: "needs human input"}, now); err != nil {
 		t.Fatalf("mark blocked: %v", err)

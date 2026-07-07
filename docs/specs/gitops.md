@@ -89,6 +89,12 @@ returns `dirtyWorktreeHandoffError`; if enabled but `CommitAndPush` errors, or t
 tree is still dirty afterward, the stage returns an error and the pipeline stops.
 It does **not** silently continue. This is the fail-closed handoff gate
 `ensureRemoteBranchReady` described in [`state-machine.md`](./state-machine.md).
+For issue stacks, submit/extend persist the setting into each node's
+`pipeline_config.auto_commit_provider_changes`, and start/resume honors either
+that persisted value or the live env setting. If a historical run failed before
+the branch was pushed, stack reconcile and `agent-stack recover -fix-handoff
+<node>` can verify the now-clean pushed branch and resume review without manual
+state-file edits.
 
 > **Planned change (epic #137):** the sprint issue frames auto-commit as a
 > fail-open infrastructure hook alongside cleanup, but the current code fails the

@@ -3,6 +3,7 @@ package stack
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -57,6 +58,7 @@ type IssueStackSubmitResult struct {
 	StackID  string      `json:"stack_id"`
 	Status   string      `json:"status"`
 	Provider Provider    `json:"provider"`
+	Warnings []string    `json:"warnings,omitempty"`
 	State    *IssueStack `json:"state"`
 }
 
@@ -111,6 +113,20 @@ type IssueStackReconcileResult struct {
 	Report      *SupervisorReport `json:"report,omitempty"`
 }
 
+type IssueStackFixHandoffRequest struct {
+	StackID string `json:"stack_id"`
+	NodeID  string `json:"node_id"`
+}
+
+type IssueStackFixHandoffResult struct {
+	OK      bool              `json:"ok"`
+	StackID string            `json:"stack_id"`
+	NodeID  string            `json:"node_id"`
+	Status  string            `json:"status"`
+	State   *IssueStack       `json:"state"`
+	Report  *SupervisorReport `json:"report,omitempty"`
+}
+
 func (s IssueStackService) Submit(ctx context.Context, req IssueStackSubmitRequest) (IssueStackSubmitResult, error) {
 	ctx, cancel := s.boundedContext(ctx)
 	defer cancel()
@@ -151,14 +167,16 @@ func (s IssueStackService) Submit(ctx context.Context, req IssueStackSubmitReque
 	stack.Provider = provider
 	stack.Supervisor.Policy = req.Policy
 	stack.NormalizeSupervisorPolicy()
-	attachIssueStackPipelineConfigs(stack, provider)
+	autoCommit := issueStackAutoCommitProviderChangesFromEnv()
+	attachIssueStackPipelineConfigs(stack, provider, autoCommit)
+	warnings := issueStackAutoCommitWarnings(provider, stack.Supervisor.Policy, autoCommit)
 	if err := ctx.Err(); err != nil {
 		return IssueStackSubmitResult{}, err
 	}
 	if err := s.Store.WriteState(stack); err != nil {
 		return IssueStackSubmitResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack service: write state failed", err)
 	}
-	return IssueStackSubmitResult{OK: true, StackID: stack.StackID, Status: stack.Status, Provider: provider, State: stack}, nil
+	return IssueStackSubmitResult{OK: true, StackID: stack.StackID, Status: stack.Status, Provider: provider, Warnings: warnings, State: stack}, nil
 }
 
 // Extend appends new pending nodes (and their dependency edges) to an existing
@@ -219,7 +237,7 @@ func (s IssueStackService) Extend(ctx context.Context, req IssueStackExtendReque
 	}
 	// Attach pipeline configs to the newly appended nodes only; existing configs
 	// are preserved (guarded inside attachIssueStackPipelineConfigs).
-	attachIssueStackPipelineConfigs(stack, stack.Provider)
+	attachIssueStackPipelineConfigs(stack, stack.Provider, issueStackAutoCommitProviderChangesFromEnv())
 	for _, id := range added {
 		stack.AppendOperatorAudit(IssueStackAuditOperatorExtend, id, IssueStackNodePending, IssueStackActorOperator, "", "node appended via extend", now)
 	}
@@ -296,6 +314,22 @@ func (s IssueStackService) Reconcile(ctx context.Context, stackID string) (Issue
 	}
 	supervisor := defaultIssueStackSupervisor(s.Store, s.Now, s.timeouts(stack))
 	return supervisor.Reconcile(ctx, stack.StackID)
+}
+
+func (s IssueStackService) FixHandoff(ctx context.Context, req IssueStackFixHandoffRequest) (IssueStackFixHandoffResult, error) {
+	stack, err := s.read(ctx, req.StackID)
+	if err != nil {
+		return IssueStackFixHandoffResult{}, err
+	}
+	if stack.Status == IssueStackStatusCancelled {
+		return IssueStackFixHandoffResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
+	}
+	supervisor := defaultIssueStackSupervisor(s.Store, s.Now, s.timeouts(stack))
+	result, err := supervisor.FixHandoff(ctx, stack.StackID, req.NodeID)
+	if err != nil {
+		return IssueStackFixHandoffResult{}, err
+	}
+	return IssueStackFixHandoffResult{OK: result.OK, StackID: result.StackID, NodeID: strings.TrimSpace(req.NodeID), Status: result.Status, State: result.State, Report: result.Report}, nil
 }
 
 func (s IssueStackService) read(ctx context.Context, stackID string) (*IssueStack, error) {
@@ -490,7 +524,7 @@ func deterministicIssueStackID(repo, featureBranch string) string {
 	return id
 }
 
-func attachIssueStackPipelineConfigs(stack *IssueStack, provider Provider) {
+func attachIssueStackPipelineConfigs(stack *IssueStack, provider Provider, autoCommitProviderChanges bool) {
 	if stack == nil {
 		return
 	}
@@ -504,14 +538,30 @@ func attachIssueStackPipelineConfigs(stack *IssueStack, provider Provider) {
 		pipelineID := "agent-pipe-" + sanitizeIssueStackID(stack.StackID+"-"+node.ID)
 		node.PipelineID = pipelineID
 		cfg := IssueStackPipelineConfig{
-			Provider:    provider,
-			Repo:        node.Repo,
-			IssueNumber: node.IssueNumber,
-			BaseBranch:  stack.FeatureBranch,
-			PipelineID:  pipelineID,
+			Provider:                  provider,
+			Repo:                      node.Repo,
+			IssueNumber:               node.IssueNumber,
+			BaseBranch:                stack.FeatureBranch,
+			PipelineID:                pipelineID,
+			AutoCommitProviderChanges: autoCommitProviderChanges,
 		}
 		node.PipelineConfig = &cfg
 	}
+}
+
+func issueStackAutoCommitProviderChangesFromEnv() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES")), "true")
+}
+
+func issueStackAutoCommitWarnings(provider Provider, policy SupervisorPolicy, autoCommit bool) []string {
+	if autoCommit || normalizeProvider(provider) != ProviderCodex {
+		return nil
+	}
+	policy.Normalize()
+	if !policy.SupervisorAutoApproves() {
+		return nil
+	}
+	return []string{"Codex stack grants supervisor child-PR automation but AGENT_AUTO_COMMIT_PROVIDER_CHANGES is not true; provider-created changes may block at handoff."}
 }
 
 func sortIssueStackState(stack *IssueStack) {

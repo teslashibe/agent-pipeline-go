@@ -55,6 +55,12 @@ type PreflightRequest struct {
 	AllowDirty bool `json:"allow_dirty"`
 	// CheckProvider enables the provider binary/auth smoke check.
 	CheckProvider bool `json:"check_provider"`
+	// Policy is the normalized stack supervisor policy when preflight is run
+	// for an unattended stack.
+	Policy SupervisorPolicy `json:"policy,omitempty"`
+	// AutoCommitProviderChanges mirrors AGENT_AUTO_COMMIT_PROVIDER_CHANGES for
+	// the Codex handoff warning.
+	AutoCommitProviderChanges bool `json:"auto_commit_provider_changes"`
 }
 
 // Preflight runs CLI preflight checks. Its side-effecting dependencies are
@@ -110,6 +116,7 @@ func (p *Preflight) Run(ctx context.Context, req PreflightRequest) PreflightRepo
 	add(p.checkBaseBranch(ctx, req))
 	add(p.checkMergePermissions(ctx, req))
 	add(p.checkProvider(ctx, req))
+	add(p.checkAutoCommitProviderChanges(req))
 
 	report.OK = true
 	for _, c := range report.Checks {
@@ -119,6 +126,28 @@ func (p *Preflight) Run(ctx context.Context, req PreflightRequest) PreflightRepo
 		}
 	}
 	return report
+}
+
+func (p *Preflight) checkAutoCommitProviderChanges(req PreflightRequest) PreflightCheck {
+	const name = "auto-commit-provider-changes"
+	provider := normalizeProvider(req.Provider)
+	if provider != ProviderCodex {
+		return PreflightCheck{Name: name, Status: PreflightSkip,
+			Message: "auto-commit handoff warning applies only to Codex stacks"}
+	}
+	policy := req.Policy
+	policy.Normalize()
+	if !policy.SupervisorAutoApproves() {
+		return PreflightCheck{Name: name, Status: PreflightSkip,
+			Message: "supervisor child-PR automation is not enabled"}
+	}
+	if req.AutoCommitProviderChanges {
+		return PreflightCheck{Name: name, Status: PreflightPass,
+			Message: "AGENT_AUTO_COMMIT_PROVIDER_CHANGES is enabled for unattended Codex handoff"}
+	}
+	return PreflightCheck{Name: name, Status: PreflightWarn,
+		Message:     "Codex stack grants supervisor child-PR automation but AGENT_AUTO_COMMIT_PROVIDER_CHANGES is not true",
+		Remediation: "Set AGENT_AUTO_COMMIT_PROVIDER_CHANGES=true before submit/supervise so provider-created changes are committed and pushed for review."}
 }
 
 func (p *Preflight) checkRepo(ctx context.Context, req PreflightRequest) PreflightCheck {

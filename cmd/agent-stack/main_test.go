@@ -13,15 +13,16 @@ import (
 )
 
 type fakeStackService struct {
-	submitReq    stack.IssueStackSubmitRequest
-	extendReq    stack.IssueStackExtendRequest
-	statusID     string
-	statusState  *pipeline.IssueStack
-	cancelID     string
-	cancelReason string
-	acceptReq    stack.IssueStackAcceptResidualRequest
-	reconcileID  string
-	err          error
+	submitReq     stack.IssueStackSubmitRequest
+	extendReq     stack.IssueStackExtendRequest
+	statusID      string
+	statusState   *pipeline.IssueStack
+	cancelID      string
+	cancelReason  string
+	acceptReq     stack.IssueStackAcceptResidualRequest
+	reconcileID   string
+	fixHandoffReq stack.IssueStackFixHandoffRequest
+	err           error
 }
 
 func (f *fakeStackService) Submit(_ context.Context, req stack.IssueStackSubmitRequest) (stack.IssueStackSubmitResult, error) {
@@ -78,6 +79,15 @@ func (f *fakeStackService) Reconcile(_ context.Context, id string) (stack.IssueS
 		return stack.IssueStackReconcileResult{}, f.err
 	}
 	return stack.IssueStackReconcileResult{OK: true, StackID: id, Status: pipeline.IssueStackStatusPending, Implemented: false, Message: "active reconcile is not yet implemented"}, nil
+}
+
+func (f *fakeStackService) FixHandoff(_ context.Context, req stack.IssueStackFixHandoffRequest) (stack.IssueStackFixHandoffResult, error) {
+	f.fixHandoffReq = req
+	if f.err != nil {
+		return stack.IssueStackFixHandoffResult{}, f.err
+	}
+	state := &pipeline.IssueStack{StackID: req.StackID, Status: pipeline.IssueStackStatusRunning}
+	return stack.IssueStackFixHandoffResult{OK: true, StackID: req.StackID, NodeID: req.NodeID, Status: state.Status, State: state}, nil
 }
 
 type fakeCleanupService struct {
@@ -443,7 +453,7 @@ func TestPerCommandHelp(t *testing.T) {
 		{"reconcile", []string{"reconcile", "-h"}, "tick-based"},
 		{"supervise", []string{"supervise", "-h"}, "primary operator path"},
 		{"final-validate", []string{"final-validate", "-h"}, "alias of reconcile"},
-		{"recover", []string{"recover", "-h"}, "read-only"},
+		{"recover", []string{"recover", "-h"}, "-fix-handoff"},
 		{"cleanup", []string{"cleanup", "-h"}, "terminal"},
 		{"preflight", []string{"preflight", "-h"}, "environment"},
 	} {
@@ -514,6 +524,21 @@ func TestRecoverHighlightsAttentionNodes(t *testing.T) {
 	}
 	if strings.Contains(out, "owner/name#2") {
 		t.Fatalf("completed node should not be flagged:\n%s", out)
+	}
+}
+
+func TestRecoverFixHandoffRoutesToMutatingRecovery(t *testing.T) {
+	fake := &fakeStackService{}
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"recover", "--stack-id", "stack-r", "--fix-handoff", "o/r#1"}, &stdout, &stderr, func(string) stackService { return fake }, nilValidatorFactory)
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	if fake.fixHandoffReq.StackID != "stack-r" || fake.fixHandoffReq.NodeID != "o/r#1" {
+		t.Fatalf("fix handoff req = %#v", fake.fixHandoffReq)
+	}
+	if !strings.Contains(stdout.String(), `"node_id": "o/r#1"`) {
+		t.Fatalf("stdout missing node id: %s", stdout.String())
 	}
 }
 
