@@ -100,6 +100,7 @@ const (
 	OperatorActionAcceptChildResidual   = pipeline.OperatorActionAcceptChildResidual
 	OperatorActionResumeWorker          = pipeline.OperatorActionResumeWorker
 	OperatorActionRefreshStaleBranch    = pipeline.OperatorActionRefreshStaleBranch
+	OperatorActionRefreshChildPR        = pipeline.OperatorActionRefreshChildPR
 	OperatorActionFileFollowUpIssue     = pipeline.OperatorActionFileFollowUpIssue
 	OperatorActionEscalate              = pipeline.OperatorActionEscalate
 	OperatorActionNoAction              = pipeline.OperatorActionNoAction

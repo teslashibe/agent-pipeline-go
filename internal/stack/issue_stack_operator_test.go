@@ -32,6 +32,19 @@ func operatorBlockedNode(t *testing.T, stack *IssueStack, reason string, pr int,
 	}
 }
 
+// operatorMergeGateNode puts the node into the #178 stall shape: still running,
+// but its PR merge gate is blocked (merge_state=blocked, stale/behind reason).
+func operatorMergeGateNode(t *testing.T, stack *IssueStack, reason string, pr int, now time.Time) {
+	t.Helper()
+	update := IssueStackNodeUpdate{
+		Status: IssueStackNodeRunning, PipelineID: "pipe-88",
+		PRNumber: pr, MergeState: "blocked", BlockingReason: reason,
+	}
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", update, now); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+}
+
 func operatorAuditFor(stack *IssueStack, action, nodeID string) *IssueStackAuditEvent {
 	for i := range stack.AuditEvents {
 		ev := &stack.AuditEvents[i]
@@ -234,6 +247,71 @@ func TestIssueStackOperatorAdviseModeRecordsDiagnosisOnly(t *testing.T) {
 	}
 	if len(gh.mergeCalls) != 0 {
 		t.Fatalf("advise mode must not merge: %#v", gh.mergeCalls)
+	}
+}
+
+// AC 1 / AC 2 / AC 3 (issue #178): a still-running node whose PR merge gate is
+// blocked (stale/behind) is a recovery candidate in act mode — the operator is
+// invoked, and a refresh_child_pr decision updates the child PR branch instead
+// of stalling forever.
+func TestIssueStackOperatorActModeRefreshesStaleChildPR(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	operatorMergeGateNode(t, stack, "branch is stale or behind base", 177, now)
+	stack.Supervisor.Policy.Operator.Mode = SupervisorOperatorModeAct
+
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{177: issueStackPassingPR(177, stack.FeatureBranch)}}
+	op := &fakeOperatorInvoker{decision: &OperatorDecision{
+		Action: OperatorActionRefreshChildPR, Target: "teslashibe/agent-pipeline-go#88",
+		Justification: "child PR #177 is behind the feature branch; update its branch",
+	}}
+	supervisor := issueStackSupervisorForTest(newMemoryIssueStackStore(stack), &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+	supervisor.Operator = op
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if op.calls != 1 {
+		t.Fatalf("operator invocations = %d, want 1 (running node with blocked merge gate)", op.calls)
+	}
+	if len(gh.updateBranchCalls) != 1 || gh.updateBranchCalls[0] != 177 {
+		t.Fatalf("UpdatePullRequestBranch calls = %#v, want [177]", gh.updateBranchCalls)
+	}
+	audit := operatorAuditFor(result.State, IssueStackAuditOperator, "teslashibe/agent-pipeline-go#88")
+	if audit == nil || audit.Actor != IssueStackActorOperator {
+		t.Fatalf("missing operator action audit: %#v", audit)
+	}
+}
+
+// AC 3 (issue #178): a running node with a blocked merge gate whose conflict is
+// non-mechanical routes to deterministic escalation (operator escalate) rather
+// than being silently skipped.
+func TestIssueStackOperatorActModeEscalatesConflictingChildPR(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	operatorMergeGateNode(t, stack, "branch is stale or behind base", 173, now)
+	stack.Supervisor.Policy.Operator.Mode = SupervisorOperatorModeAct
+
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{173: issueStackPassingPR(173, stack.FeatureBranch)}}
+	op := &fakeOperatorInvoker{decision: &OperatorDecision{
+		Action: OperatorActionEscalate, Justification: "PR #173 has a real content conflict; cannot auto-rebase",
+	}}
+	supervisor := issueStackSupervisorForTest(newMemoryIssueStackStore(stack), &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, gh, now)
+	supervisor.Operator = op
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if op.calls != 1 {
+		t.Fatalf("operator invocations = %d, want 1", op.calls)
+	}
+	if !issueStackHasAudit(result.State, IssueStackAuditEscalate) {
+		t.Fatalf("expected escalation audit for a non-mechanical child-PR conflict")
+	}
+	if len(gh.updateBranchCalls) != 0 {
+		t.Fatalf("escalated conflict must not update a branch: %#v", gh.updateBranchCalls)
 	}
 }
 
