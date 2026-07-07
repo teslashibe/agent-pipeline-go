@@ -491,6 +491,7 @@ func (s IssueStackSupervisor) recoverVerifiedHandoff(ctx context.Context, stack 
 	st.Handoff = nil
 	st.EndedAt = nil
 	st.LastObservedHead = localHead
+	st.WorkerPID = 0
 	st.UpdatedAt = now
 	st.Version++
 	writer, hasWriter := s.PipelineStore.(pipelineStateWriter)
@@ -504,6 +505,7 @@ func (s IssueStackSupervisor) recoverVerifiedHandoff(ctx context.Context, stack 
 			st.Status = PipelineStatusFailed
 			st.Stage = "code"
 			st.Error = "handoff recovery verified but worker resume failed: " + err.Error()
+			st.WorkerPID = 0
 			st.UpdatedAt = now
 			if hasWriter {
 				_ = writer.WriteState(st, 0)

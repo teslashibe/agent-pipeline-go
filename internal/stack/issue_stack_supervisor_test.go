@@ -465,6 +465,7 @@ func TestIssueStackSupervisorRecoversPushedHandoffOnReconcile(t *testing.T) {
 		"pipe-88": {
 			ID: "pipe-88", Repo: stack.Repo, Issue: 88, Status: PipelineStatusFailed, Stage: "code",
 			WorktreePath: "/tmp/wt", Branch: "agent-codex-88",
+			WorkerPID: 99999,
 			Error:     "code stage left local changes, but branch agent-codex-88 has no verified remote handoff for review.",
 			Handoff:   &pipeline.HandoffDiagnostics{Stage: "code", Branch: "agent-codex-88", BaseBranch: stack.FeatureBranch, WorktreePath: "/tmp/wt"},
 			UpdatedAt: now,
@@ -483,6 +484,7 @@ func TestIssueStackSupervisorRecoversPushedHandoffOnReconcile(t *testing.T) {
 	}}
 	supervisor := issueStackSupervisorForTest(newMemoryIssueStackStore(stack), states, &fakePipelineStarter{}, gh, now)
 	supervisor.WorkerStarter = worker
+	supervisor.WorkerAlive = func(int) bool { return false }
 
 	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
 	if err != nil {
@@ -492,7 +494,7 @@ func TestIssueStackSupervisorRecoversPushedHandoffOnReconcile(t *testing.T) {
 	if node == nil || node.Status != IssueStackNodeRunning || node.BlockingReason != "" {
 		t.Fatalf("node after handoff recovery = %#v", node)
 	}
-	if got := states.states["pipe-88"]; got.Status != PipelineStatusRunning || got.Stage != "review" || got.Handoff != nil {
+	if got := states.states["pipe-88"]; got.Status != PipelineStatusRunning || got.Stage != "review" || got.Handoff != nil || got.WorkerPID != 0 {
 		t.Fatalf("pipeline after handoff recovery = %#v", got)
 	}
 	if len(worker.calls) != 1 || worker.calls[0].pipelineID != "pipe-88" || !worker.calls[0].resume {

@@ -36,16 +36,16 @@ func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return 2
 	}
 	req := pipeline.PreflightRequest{
-		Repo:           strings.TrimSpace(*repo),
-		BaseBranch:     strings.TrimSpace(*baseBranch),
-		FeatureBranch:  strings.TrimSpace(*featureBranch),
-		Provider:       pipeline.Provider(*provider),
-		RepoDir:        firstNonEmpty(*repoDir, os.Getenv("AGENT_REPO_DIR")),
-		StateDir:       firstNonEmpty(*stateDir, os.Getenv("AGENT_STATE_DIR")),
-		WorktreeParent: firstNonEmpty(*worktreeParent, os.Getenv("AGENT_WORKTREE_PARENT")),
-		AllowDirty:     *allowDirty,
-		CheckProvider:  *checkProvider,
-		Policy:         policy,
+		Repo:                      strings.TrimSpace(*repo),
+		BaseBranch:                strings.TrimSpace(*baseBranch),
+		FeatureBranch:             strings.TrimSpace(*featureBranch),
+		Provider:                  pipeline.Provider(*provider),
+		RepoDir:                   firstNonEmpty(*repoDir, os.Getenv("AGENT_REPO_DIR")),
+		StateDir:                  firstNonEmpty(*stateDir, os.Getenv("AGENT_STATE_DIR")),
+		WorktreeParent:            firstNonEmpty(*worktreeParent, os.Getenv("AGENT_WORKTREE_PARENT")),
+		AllowDirty:                *allowDirty,
+		CheckProvider:             *checkProvider,
+		Policy:                    policy,
 		AutoCommitProviderChanges: strings.EqualFold(strings.TrimSpace(os.Getenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES")), "true"),
 	}
 	report := pipeline.RunPreflight(ctx, req)
