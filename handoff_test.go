@@ -58,7 +58,7 @@ func TestEnsureRemoteBranchReadyCleanWorktreeNoRemoteCommits(t *testing.T) {
 
 	gh := &fakeBranchChecker{results: []*BranchCompare{{AheadBy: 0, BehindBy: 0, Status: "identical"}}}
 	state := handoffTestState()
-	err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), state, handoffTestWorktree(), "code", &Issue{Number: 12})
+	err := ensureRemoteBranchReady(context.Background(), gh, nil, handoffTestConfig(false), state, handoffTestWorktree(), "code", &Issue{Number: 12})
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -84,7 +84,7 @@ func TestEnsureRemoteBranchReadyDirtyWorktreeFallbackDisabled(t *testing.T) {
 	defer restore()
 
 	gh := &fakeBranchChecker{results: []*BranchCompare{{AheadBy: 0}}}
-	err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12})
+	err := ensureRemoteBranchReady(context.Background(), gh, nil, handoffTestConfig(false), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12})
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -111,7 +111,7 @@ func TestEnsureRemoteBranchReadyPushedBranchWithCommits(t *testing.T) {
 	gh := &fakeBranchChecker{results: []*BranchCompare{{AheadBy: 1, BehindBy: 0, Status: "ahead"}}}
 	state := handoffTestState()
 	state.Handoff = &HandoffDiagnostics{LocalHead: "stale"}
-	if err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), state, handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
+	if err := ensureRemoteBranchReady(context.Background(), gh, nil, handoffTestConfig(false), state, handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
 		t.Fatalf("ensureRemoteBranchReady: %v", err)
 	}
 	if state.Handoff != nil {
@@ -142,7 +142,7 @@ func TestEnsureRemoteBranchReadyRetriesStaleCompareThenSucceeds(t *testing.T) {
 		{AheadBy: 0, BehindBy: 0, Status: "identical"},
 		{AheadBy: 1, BehindBy: 0, Status: "ahead"},
 	}}
-	if err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
+	if err := ensureRemoteBranchReady(context.Background(), gh, nil, handoffTestConfig(false), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
 		t.Fatalf("ensureRemoteBranchReady: %v", err)
 	}
 	if gh.calls != 2 {
@@ -170,7 +170,7 @@ func TestEnsureRemoteBranchReadyRetriesWhenLocalRemoteDisagree(t *testing.T) {
 		{AheadBy: 1, BehindBy: 0, Status: "ahead"},
 		{AheadBy: 1, BehindBy: 0, Status: "ahead"},
 	}}
-	if err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
+	if err := ensureRemoteBranchReady(context.Background(), gh, nil, handoffTestConfig(false), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
 		t.Fatalf("ensureRemoteBranchReady: %v", err)
 	}
 	if gh.calls != 2 {
@@ -202,7 +202,7 @@ func TestPRCreationRecoveryAfterStaleCompare(t *testing.T) {
 
 	// This is the same handoff gate run immediately before OpenPR. A nil error
 	// means the pipeline continues to PR creation after the stale compare clears.
-	if err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(false), state, handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
+	if err := ensureRemoteBranchReady(context.Background(), gh, nil, handoffTestConfig(false), state, handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
 		t.Fatalf("ensureRemoteBranchReady before PR creation: %v", err)
 	}
 	if state.Handoff != nil {
@@ -227,7 +227,7 @@ func TestEnsureRemoteBranchReadyFallbackEnabledCommitsPushesAndRechecks(t *testi
 	defer restore()
 
 	gh := &fakeBranchChecker{results: []*BranchCompare{{AheadBy: 1, Status: "ahead"}}}
-	if err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(true), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
+	if err := ensureRemoteBranchReady(context.Background(), gh, nil, handoffTestConfig(true), handoffTestState(), handoffTestWorktree(), "code", &Issue{Number: 12}); err != nil {
 		t.Fatalf("ensureRemoteBranchReady: %v", err)
 	}
 	if gh.calls != 1 {
@@ -253,7 +253,7 @@ func TestEnsureRemoteBranchReadyFallbackEnabledButRemoteStillNotAhead(t *testing
 	defer restore()
 
 	gh := &fakeBranchChecker{results: []*BranchCompare{{AheadBy: 0}}}
-	err := ensureRemoteBranchReady(context.Background(), gh, handoffTestConfig(true), handoffTestState(), handoffTestWorktree(), "fix", &Issue{Number: 12})
+	err := ensureRemoteBranchReady(context.Background(), gh, nil, handoffTestConfig(true), handoffTestState(), handoffTestWorktree(), "fix", &Issue{Number: 12})
 	if err == nil {
 		t.Fatal("expected error")
 	}
