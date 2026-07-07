@@ -25,6 +25,11 @@ type IssueStackGitHubClient interface {
 	FindIssueByBodySignature(ctx context.Context, repo, signature string) (*Issue, error)
 	GetPullRequestEvidence(ctx context.Context, repo string, number int) (*IssueStackPREvidence, error)
 	MergePullRequest(ctx context.Context, repo string, number int, baseBranch string) (*IssueStackMergeEvidence, error)
+	// UpdatePullRequestBranch merges the PR's base branch into its head branch
+	// (GitHub "Update branch"), recovering a child PR that has gone stale/behind.
+	// It cannot resolve a genuine content conflict — a DIRTY/CONFLICTING PR
+	// surfaces the error so the operator routes to file_follow_up_issue + escalate.
+	UpdatePullRequestBranch(ctx context.Context, repo string, number int) error
 	// CommentIssue posts a comment on a GitHub issue. Used for outward
 	// escalation when a stack is persistently blocked.
 	CommentIssue(ctx context.Context, repo string, number int, body string) error

@@ -461,6 +461,13 @@ type fakeIssueStackGitHub struct {
 	deleteBranchCalls []string
 	commentErr        error
 	deleteBranchErr   error
+	updateBranchCalls []int
+	updateBranchErr   error
+}
+
+func (f *fakeIssueStackGitHub) UpdatePullRequestBranch(_ context.Context, _ string, number int) error {
+	f.updateBranchCalls = append(f.updateBranchCalls, number)
+	return f.updateBranchErr
 }
 
 type commentCall struct {

@@ -368,6 +368,34 @@ Set these on the stack's `supervisor` policy to control `supervise` behavior:
 Cleanup failures are fail-open: they log, post an escalation comment, and never
 change stack status.
 
+### Agent-operator recovery actions
+
+When `supervisor.operator.mode=act`, the supervisor packages a stuck node for the
+agent operator, which returns one decision the supervisor validates against
+`supervisor.operator.authority` and executes. The default authority list is:
+
+- `recover_manual_merge` — accept a child PR already merged into the feature branch.
+- `accept_child_residual` — accept a residual-risk finding by id.
+- `resume_worker` — resume a paused/exited worker.
+- `refresh_stale_branch` — re-create the **feature** branch from base and resume
+  the worker. Note this recreates the *feature* branch only; it does **not** touch
+  a child PR and cannot resolve a child-PR content conflict.
+- `refresh_child_pr` — update/rebase a stale-or-behind **child** PR by merging its
+  base branch into its head branch (GitHub "update branch"), then resume the
+  worker. Recovers a merely-behind PR; a genuine content conflict
+  (`DIRTY`/`CONFLICTING`) fails, which escalates the case.
+- `file_follow_up_issue` — file a follow-up issue and hand back to a human.
+
+Eligibility (issue #178): the operator step now also acts on a node that is still
+`running` but whose PR merge gate is blocked (`merge_state=blocked` with a
+non-dependency `blocking_reason` such as "branch is stale or behind base"). Such a
+node was previously invisible to the operator and could stall forever.
+
+Routing a stale-or-conflicting child PR: a **mechanical** stale/behind block is
+recovered with `refresh_child_pr`. A **non-mechanical** content conflict (a real
+merge conflict, e.g. `#173`) cannot be auto-rebased — the operator routes it to
+`file_follow_up_issue` + `escalate` instead.
+
 ## Running Child Pipelines
 
 For each runnable node:

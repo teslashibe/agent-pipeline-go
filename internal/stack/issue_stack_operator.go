@@ -69,7 +69,7 @@ func (s IssueStackSupervisor) runOperator(ctx context.Context, stack *IssueStack
 	changed := false
 	for i := range stack.Nodes {
 		node := &stack.Nodes[i]
-		if !operatorRecoveryCandidate(node) {
+		if !operatorRecoveryCandidate(node) && !operatorMergeGateCandidate(node) {
 			continue
 		}
 		node.BlockedTicks++
@@ -138,6 +138,26 @@ func operatorRecoveryCandidate(node *IssueStackNode) bool {
 	return !dependencyBlockedReason(node.BlockingReason)
 }
 
+// operatorMergeGateCandidate reports whether a still-progressing node is stuck
+// on a blocked PR merge gate (issue #178). Such a node keeps status=running but
+// its merge gate reports merge_state=blocked (e.g. "branch is stale or behind
+// base") — a state the deterministic reconcile loop cannot clear on its own, so
+// it stalls forever unless the operator acts. Dependency blocks are excluded
+// (they clear when the dependency recovers) and the reason must be non-empty so
+// a healthy running node is never a candidate.
+func operatorMergeGateCandidate(node *IssueStackNode) bool {
+	if node == nil || node.Status != IssueStackNodeRunning {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(node.MergeState), "blocked") {
+		return false
+	}
+	if strings.TrimSpace(node.BlockingReason) == "" {
+		return false
+	}
+	return !dependencyBlockedReason(node.BlockingReason)
+}
+
 func (s IssueStackSupervisor) operatorActionCountForNode(stack *IssueStack, nodeID string) int {
 	count := 0
 	for _, event := range stack.AuditEvents {
@@ -175,6 +195,7 @@ func (s IssueStackSupervisor) operatorRequest(stack *IssueStack, node *IssueStac
 	fmt.Fprintf(&b, "Pipeline: %s\n", node.PipelineID)
 	fmt.Fprintf(&b, "Blocked for %d ticks.\n\n", node.BlockedTicks)
 	fmt.Fprintf(&b, "Runbook actions available to you (any other action escalates to a human): %s.\n", strings.Join(operatorAuthorityList(policy.Authority), ", "))
+	fmt.Fprintf(&b, "If a child PR is merely stale/behind its base, choose refresh_child_pr to update its branch. If it has a genuine content conflict that cannot be auto-rebased, choose file_follow_up_issue or escalate instead.\n")
 	fmt.Fprintf(&b, "Return a single JSON object: {\"action\":..., \"target\":..., \"justification\":..., \"follow_ups\":[...]}\n")
 	return StackOperatorRequest{
 		Provider: provider,
@@ -190,7 +211,8 @@ func operatorAuthorityList(authority []string) []string {
 	if len(authority) == 0 {
 		return []string{
 			OperatorActionRecoverManualMerge, OperatorActionAcceptChildResidual,
-			OperatorActionResumeWorker, OperatorActionRefreshStaleBranch, OperatorActionFileFollowUpIssue,
+			OperatorActionResumeWorker, OperatorActionRefreshStaleBranch, OperatorActionRefreshChildPR,
+			OperatorActionFileFollowUpIssue,
 		}
 	}
 	return authority
@@ -238,6 +260,12 @@ func (s IssueStackSupervisor) executeOperatorAction(ctx context.Context, stack *
 		resulting = IssueStackNodeRunning
 	case OperatorActionRefreshStaleBranch:
 		if err := s.executeOperatorRefreshStaleBranch(ctx, stack, node); err != nil {
+			return err
+		}
+		s.setNodeRunningAfterOperator(node, now)
+		resulting = IssueStackNodeRunning
+	case OperatorActionRefreshChildPR:
+		if err := s.executeOperatorRefreshChildPR(ctx, node); err != nil {
 			return err
 		}
 		s.setNodeRunningAfterOperator(node, now)
@@ -311,6 +339,29 @@ func (s IssueStackSupervisor) executeOperatorRefreshStaleBranch(ctx context.Cont
 		return errors.New("branch manager is required to refresh stale branch")
 	}
 	if err := s.BranchManager.EnsureFeatureBranch(ctx, stack.Repo, stack.BaseBranch, stack.FeatureBranch); err != nil {
+		return err
+	}
+	if s.WorkerStarter != nil && strings.TrimSpace(node.PipelineID) != "" {
+		if err := s.WorkerStarter.StartWorker(ctx, node.PipelineID, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// executeOperatorRefreshChildPR updates a stale/behind child PR by merging its
+// base branch into its head branch (GitHub "update branch") and resumes the
+// node's worker (issue #178). It recovers a merely-behind PR; a genuine content
+// conflict (DIRTY/CONFLICTING) surfaces the error, which routes the case to
+// escalation so the operator can instead file a follow-up + escalate.
+func (s IssueStackSupervisor) executeOperatorRefreshChildPR(ctx context.Context, node *IssueStackNode) error {
+	if s.GitHub == nil {
+		return errors.New("github client is required to refresh a child PR")
+	}
+	if node.PRNumber <= 0 {
+		return errors.New("node has no PR to refresh")
+	}
+	if err := s.GitHub.UpdatePullRequestBranch(ctx, node.Repo, node.PRNumber); err != nil {
 		return err
 	}
 	if s.WorkerStarter != nil && strings.TrimSpace(node.PipelineID) != "" {
