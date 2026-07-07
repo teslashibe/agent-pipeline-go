@@ -130,6 +130,45 @@ func TestPreflightDirtyRepoFailsAndOverridePasses(t *testing.T) {
 	}
 }
 
+func TestPreflightWarnsForAutomatedCodexWithoutAutoCommit(t *testing.T) {
+	defer okGH(t)()
+	repoDir := newGitRepoDir(t)
+	policy := DefaultSupervisorPolicy()
+	policy.Merge.ChildPRs = SupervisorMergeSupervisor
+	report := (&Preflight{
+		GitRun: fakePreflightGit(map[string]string{
+			"status --short":                "",
+			"worktree list --porcelain":     "worktree " + repoDir + "\nHEAD abc\nbranch refs/heads/main\n",
+			"branch --list feature/x":       "",
+			"ls-remote --heads origin main": "deadbeef\trefs/heads/main",
+			"rev-parse origin/main":         "deadbeef",
+		}, nil),
+	}).Run(context.Background(), PreflightRequest{
+		Repo: "o/r", RepoDir: repoDir, StateDir: t.TempDir(), FeatureBranch: "feature/x",
+		Provider: ProviderCodex, Policy: policy,
+	})
+	check := findCheck(t, report, "auto-commit-provider-changes")
+	if check.Status != PreflightWarn || !strings.Contains(check.Message, "AGENT_AUTO_COMMIT_PROVIDER_CHANGES") {
+		t.Fatalf("auto-commit check = %+v", check)
+	}
+	if !report.OK {
+		t.Fatalf("warn-only auto-commit check must not fail report: %+v", report.Checks)
+	}
+}
+
+func TestPreflightAutoCommitPassesWhenEnabled(t *testing.T) {
+	defer okGH(t)()
+	policy := DefaultSupervisorPolicy()
+	policy.Merge.ChildPRs = SupervisorMergeSupervisor
+	report := (&Preflight{}).Run(context.Background(), PreflightRequest{
+		Provider: ProviderCodex, Policy: policy, AutoCommitProviderChanges: true,
+	})
+	check := findCheck(t, report, "auto-commit-provider-changes")
+	if check.Status != PreflightPass {
+		t.Fatalf("auto-commit check = %+v", check)
+	}
+}
+
 func TestPreflightMissingRepoDir(t *testing.T) {
 	defer okGH(t)()
 	report := (&Preflight{}).Run(context.Background(), PreflightRequest{Repo: "o/r"})

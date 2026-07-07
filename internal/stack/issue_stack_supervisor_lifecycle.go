@@ -349,7 +349,7 @@ func (s IssueStackSupervisor) startRunnable(ctx context.Context, stack *IssueSta
 		}
 		cfg.PipelineID = pipelineID
 		node.PipelineID = pipelineID
-		node.PipelineConfig = &IssueStackPipelineConfig{Provider: cfg.Provider, Repo: cfg.Repo, IssueNumber: cfg.IssueNumber, BaseBranch: cfg.BaseBranch, PipelineID: cfg.PipelineID}
+		node.PipelineConfig = &IssueStackPipelineConfig{Provider: cfg.Provider, Repo: cfg.Repo, IssueNumber: cfg.IssueNumber, BaseBranch: cfg.BaseBranch, PipelineID: cfg.PipelineID, AutoCommitProviderChanges: cfg.AutoCommitProviderChanges}
 		node.Status = IssueStackNodeRunning
 		node.StartedAt = &now
 		node.UpdatedAt = now
@@ -410,8 +410,9 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 		BaseBranch: stack.FeatureBranch, PipelineID: pipelineID,
 		RepoDir: strings.TrimSpace(s.RepoDir), WorktreeParent: strings.TrimSpace(s.WorktreeParent),
 		RulesDir: strings.TrimSpace(s.RulesDir), InjectAll: s.InjectAll,
-		RemoveWorktree: s.RemoveWorktree, AutoCommitProviderChanges: s.AutoCommitProviderChanges,
-		StageTimeout: s.StageTimeout, Timeout: s.PipelineTimeout,
+		RemoveWorktree:            s.RemoveWorktree,
+		AutoCommitProviderChanges: s.AutoCommitProviderChanges || (node.PipelineConfig != nil && node.PipelineConfig.AutoCommitProviderChanges),
+		StageTimeout:              s.StageTimeout, Timeout: s.PipelineTimeout,
 		// The persisted stack policy is the base; the supervisor field and the
 		// AGENT_STACK_* env overrides below layer on top, so a policy file
 		// submitted with the stack takes effect without env plumbing.
@@ -420,6 +421,131 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 			strings.TrimSpace(stack.Supervisor.Policy.Review.DeferredACs)),
 	}
 	return applyIssueStackPipelineEnv(cfg)
+}
+
+func (s IssueStackSupervisor) recoverVerifiedHandoff(ctx context.Context, stack *IssueStack, node *IssueStackNode, st *PipelineState, report *SupervisorReport, now time.Time, explicit bool) (bool, string, error) {
+	if stack == nil || node == nil || st == nil {
+		return false, "stack, node, and pipeline state are required", nil
+	}
+	if !handoffRecoveryCandidate(st) {
+		if explicit {
+			return false, "node pipeline is not a handoff recovery candidate", nil
+		}
+		return false, "", nil
+	}
+	branch := strings.TrimSpace(st.Branch)
+	if branch == "" && st.Handoff != nil {
+		branch = strings.TrimSpace(st.Handoff.Branch)
+	}
+	worktreePath := strings.TrimSpace(st.WorktreePath)
+	if worktreePath == "" && st.Handoff != nil {
+		worktreePath = strings.TrimSpace(st.Handoff.WorktreePath)
+	}
+	base := strings.TrimSpace(stack.FeatureBranch)
+	if base == "" && st.Handoff != nil {
+		base = strings.TrimSpace(st.Handoff.BaseBranch)
+	}
+	if branch == "" || worktreePath == "" || base == "" {
+		return false, "handoff recovery requires branch, worktree, and base branch", nil
+	}
+	if s.GitHub == nil {
+		return false, "", fmt.Errorf("github client is required for handoff recovery")
+	}
+	status, err := GitStatusShort(ctx, worktreePath)
+	if err != nil {
+		return false, "", fmt.Errorf("handoff recovery inspect worktree: %w", err)
+	}
+	if strings.TrimSpace(status) != "" {
+		return false, "worktree still has local changes; commit and push before handoff recovery", nil
+	}
+	if err := FetchBranchRefs(ctx, worktreePath, branch, base); err != nil {
+		return false, "", err
+	}
+	localHead, err := GitRevParse(ctx, worktreePath, "HEAD")
+	if err != nil {
+		return false, "", fmt.Errorf("handoff recovery read local HEAD: %w", err)
+	}
+	remoteHead, err := GitRevParse(ctx, worktreePath, "refs/remotes/origin/"+branch)
+	if err != nil {
+		return false, "", fmt.Errorf("handoff recovery read origin/%s: %w", branch, err)
+	}
+	localHead = strings.TrimSpace(localHead)
+	remoteHead = strings.TrimSpace(remoteHead)
+	if localHead == "" || localHead != remoteHead {
+		return false, fmt.Sprintf("local HEAD %s does not match origin/%s %s", localHead, branch, remoteHead), nil
+	}
+	compare, err := s.GitHub.CompareBranch(ctx, firstNonEmptyIntake(st.Repo, node.Repo, stack.Repo), branch, base)
+	if err != nil {
+		return false, "", err
+	}
+	if compare == nil || compare.AheadBy <= 0 {
+		return false, fmt.Sprintf("branch %s is not ahead of %s on GitHub", branch, base), nil
+	}
+	if compare.HeadSHA != "" && compare.HeadSHA != localHead {
+		return false, fmt.Sprintf("GitHub compare head %s does not match local HEAD %s", compare.HeadSHA, localHead), nil
+	}
+
+	st.Status = PipelineStatusRunning
+	st.Stage = "review"
+	st.Error = ""
+	st.Handoff = nil
+	st.EndedAt = nil
+	st.LastObservedHead = localHead
+	st.UpdatedAt = now
+	st.Version++
+	writer, hasWriter := s.PipelineStore.(pipelineStateWriter)
+	if hasWriter {
+		if err := writer.WriteState(st, 0); err != nil {
+			return false, "", err
+		}
+	}
+	if s.WorkerStarter != nil {
+		if err := s.WorkerStarter.StartWorker(ctx, st.ID, true); err != nil {
+			st.Status = PipelineStatusFailed
+			st.Stage = "code"
+			st.Error = "handoff recovery verified but worker resume failed: " + err.Error()
+			st.UpdatedAt = now
+			if hasWriter {
+				_ = writer.WriteState(st, 0)
+			}
+			return false, "", err
+		}
+	}
+	node.Status = IssueStackNodeRunning
+	node.Error = ""
+	node.BlockingReason = ""
+	node.CompletedAt = nil
+	node.UpdatedAt = now
+	stack.UpdatedAt = now
+	stack.Version++
+	key := auditKey(IssueStackAuditHandoffRecovery, node.ID, st.ID, localHead)
+	s.auditOnce(stack, IssueStackAuditHandoffRecovery, node.ID, key, key+" verified clean pushed handoff; resumed child pipeline", now)
+	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, "fix_handoff", node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "verified clean pushed handoff; resumed child pipeline", now))
+	return true, "", nil
+}
+
+func (s IssueStackSupervisor) pipelineStateForNode(node *IssueStackNode) (*PipelineState, bool) {
+	if s.PipelineStore == nil || node == nil || strings.TrimSpace(node.PipelineID) == "" {
+		return nil, false
+	}
+	return s.PipelineStore.ReadState(node.PipelineID)
+}
+
+func handoffRecoveryCandidate(st *PipelineState) bool {
+	if st == nil || st.Status != PipelineStatusFailed {
+		return false
+	}
+	if st.Handoff != nil {
+		stage := strings.TrimSpace(st.Handoff.Stage)
+		return stage == "" || stage == "code" || stage == "fix"
+	}
+	text := strings.ToLower(strings.Join([]string{st.Stage, st.Error}, " "))
+	if !strings.Contains(text, "handoff") {
+		return false
+	}
+	return strings.Contains(text, "no verified remote handoff") ||
+		strings.Contains(text, "left local changes") ||
+		strings.Contains(text, "no commits ahead")
 }
 
 func applyIssueStackPipelineEnv(cfg PipelineConfig) PipelineConfig {

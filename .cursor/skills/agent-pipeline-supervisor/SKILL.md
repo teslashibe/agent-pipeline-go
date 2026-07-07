@@ -190,6 +190,9 @@ pass.
 
 Prerequisites: `agent-stack preflight` is `ok: true`; issues and dependency edges
 known; provider chosen (stack default is **codex**); a unique feature branch.
+For unattended Codex stacks with supervisor child-PR automation, set
+`AGENT_AUTO_COMMIT_PROVIDER_CHANGES=true` before preflight/submit/supervise so
+child pipeline configs persist the auto-commit handoff fallback.
 
 1. Submit:
 
@@ -233,9 +236,13 @@ known; provider chosen (stack default is **codex**); a unique feature branch.
 Expected state: each node advances to a child PR merged into the feature branch;
 reconcile eventually opens final validation.
 
-Recovery: if reconcile reports a blocked or `manual_review` node, stop the loop
-and resolve that node (resume its worker or follow Manual-Review Recovery) before
-continuing. `cancel -stack-id <id> -reason "<why>"` cancels a stack.
+Recovery: if reconcile reports a blocked or `manual_review` node, inspect the
+state. For a code/fix handoff that was later committed and pushed, run
+`bin/agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+-fix-handoff <node-id>`; it verifies a clean worktree, matching `origin/<branch>`,
+and an ahead branch before clearing the stale block and resuming the worker. For
+provider-output `manual_review`, follow Manual-Review Recovery. `cancel -stack-id
+<id> -reason "<why>"` cancels a stack.
 
 ## Manual-Review Recovery
 

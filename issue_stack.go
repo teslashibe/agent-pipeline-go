@@ -54,6 +54,7 @@ const (
 	IssueStackAuditMergeGate           = "merge_gate"
 	IssueStackAuditMerge               = "merge"
 	IssueStackAuditManualMergeRecovery = "manual_merge_recovery"
+	IssueStackAuditHandoffRecovery     = "handoff_recovery"
 	IssueStackAuditFollowUpIssue       = "follow_up_issue"
 	IssueStackAuditSkipped             = "skipped"
 	IssueStackAuditFinalValidation     = "final_validation"
@@ -265,11 +266,12 @@ type IssueStackEdge struct {
 }
 
 type IssueStackPipelineConfig struct {
-	Provider    Provider `json:"provider"`
-	Repo        string   `json:"repo"`
-	IssueNumber int      `json:"issue_number"`
-	BaseBranch  string   `json:"base_branch"`
-	PipelineID  string   `json:"pipeline_id"`
+	Provider                  Provider `json:"provider"`
+	Repo                      string   `json:"repo"`
+	IssueNumber               int      `json:"issue_number"`
+	BaseBranch                string   `json:"base_branch"`
+	PipelineID                string   `json:"pipeline_id"`
+	AutoCommitProviderChanges bool     `json:"auto_commit_provider_changes,omitempty"`
 }
 
 type IssueStackAuditEvent struct {

@@ -14,6 +14,7 @@ type (
 	QARuntimeFinding            = pipeline.QARuntimeFinding
 	ReviewOutputDiagnostics     = pipeline.ReviewOutputDiagnostics
 	BackendTestConfig           = pipeline.BackendTestConfig
+	BranchCompare               = pipeline.BranchCompare
 	CreatePRRequest             = pipeline.CreatePRRequest
 	DiskStore                   = pipeline.DiskStore
 	FailureClassification       = pipeline.FailureClassification
@@ -89,6 +90,7 @@ const (
 	IssueStackAuditFinalValidation      = pipeline.IssueStackAuditFinalValidation
 	IssueStackAuditFollowUpIssue        = pipeline.IssueStackAuditFollowUpIssue
 	IssueStackAuditManualMergeRecovery  = pipeline.IssueStackAuditManualMergeRecovery
+	IssueStackAuditHandoffRecovery      = pipeline.IssueStackAuditHandoffRecovery
 	IssueStackAuditMerge                = pipeline.IssueStackAuditMerge
 	IssueStackAuditMergeGate            = pipeline.IssueStackAuditMergeGate
 	IssueStackAuditNodeStatusChange     = pipeline.IssueStackAuditNodeStatusChange
@@ -218,6 +220,7 @@ var (
 	StartWorker                       = pipeline.StartWorker
 	ValidateIssueStack                = pipeline.ValidateIssueStack
 	WorkerAlive                       = pipeline.WorkerAlive
+	FetchBranchRefs                   = pipeline.FetchBranchRefs
 
 	// unexported core helpers mapped to the names the moved code uses
 	applyFinalValidationPhase       = pipeline.ApplyFinalValidationPhase

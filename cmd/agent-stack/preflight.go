@@ -24,10 +24,16 @@ func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	repoDir := fs.String("repo-dir", "", "local repo checkout (defaults to AGENT_REPO_DIR)")
 	stateDir := fs.String("state-dir", "", "stack state directory (defaults to AGENT_STATE_DIR)")
 	worktreeParent := fs.String("worktree-parent", "", "worktree parent dir (defaults to AGENT_WORKTREE_PARENT)")
+	policyFile := fs.String("policy", "", "supervisor policy YAML file")
 	allowDirty := fs.Bool("allow-dirty", false, "allow a dirty repo checkout")
 	checkProvider := fs.Bool("check-provider", false, "run a provider binary/auth smoke check")
 	if handled, code := parseSubcommandFlags(fs, args, preflightUsage, stdout, stderr); handled {
 		return code
+	}
+	policy, err := pipeline.ResolveSupervisorPolicy(*policyFile)
+	if err != nil {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
+		return 2
 	}
 	req := pipeline.PreflightRequest{
 		Repo:           strings.TrimSpace(*repo),
@@ -39,6 +45,8 @@ func runPreflight(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		WorktreeParent: firstNonEmpty(*worktreeParent, os.Getenv("AGENT_WORKTREE_PARENT")),
 		AllowDirty:     *allowDirty,
 		CheckProvider:  *checkProvider,
+		Policy:         policy,
+		AutoCommitProviderChanges: strings.EqualFold(strings.TrimSpace(os.Getenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES")), "true"),
 	}
 	report := pipeline.RunPreflight(ctx, req)
 	enc := json.NewEncoder(stdout)

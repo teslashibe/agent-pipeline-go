@@ -451,6 +451,58 @@ func TestIssueStackSupervisorRecoversFailedProviderOutputNodeAfterManualMerge(t 
 	}
 }
 
+func TestIssueStackSupervisorRecoversPushedHandoffOnReconcile(t *testing.T) {
+	now := time.Date(2026, 7, 7, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status: IssueStackNodeBlocked, Error: "code stage left local changes, but branch agent-codex-88 has no verified remote handoff for review.",
+		BlockingReason: "code stage left local changes, but branch agent-codex-88 has no verified remote handoff for review.",
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": {
+			ID: "pipe-88", Repo: stack.Repo, Issue: 88, Status: PipelineStatusFailed, Stage: "code",
+			WorktreePath: "/tmp/wt", Branch: "agent-codex-88",
+			Error:     "code stage left local changes, but branch agent-codex-88 has no verified remote handoff for review.",
+			Handoff:   &pipeline.HandoffDiagnostics{Stage: "code", Branch: "agent-codex-88", BaseBranch: stack.FeatureBranch, WorktreePath: "/tmp/wt"},
+			UpdatedAt: now,
+		},
+	}}
+	restoreGit := stubGitRun(t, []gitCall{
+		{args: []string{"status", "--short"}, out: ""},
+		{args: []string{"fetch", "origin", "agent-codex-88:refs/remotes/origin/agent-codex-88", stack.FeatureBranch + ":refs/remotes/origin/" + stack.FeatureBranch}, out: ""},
+		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "abc123\n"},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/agent-codex-88"}, out: "abc123\n"},
+	})
+	defer restoreGit()
+	worker := &fakeIssueStackWorkerStarter{}
+	gh := &fakeIssueStackGitHub{compares: map[string]*BranchCompare{
+		"agent-codex-88:" + stack.FeatureBranch: {AheadBy: 1, HeadSHA: "abc123"},
+	}}
+	supervisor := issueStackSupervisorForTest(newMemoryIssueStackStore(stack), states, &fakePipelineStarter{}, gh, now)
+	supervisor.WorkerStarter = worker
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	node := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#88")
+	if node == nil || node.Status != IssueStackNodeRunning || node.BlockingReason != "" {
+		t.Fatalf("node after handoff recovery = %#v", node)
+	}
+	if got := states.states["pipe-88"]; got.Status != PipelineStatusRunning || got.Stage != "review" || got.Handoff != nil {
+		t.Fatalf("pipeline after handoff recovery = %#v", got)
+	}
+	if len(worker.calls) != 1 || worker.calls[0].pipelineID != "pipe-88" || !worker.calls[0].resume {
+		t.Fatalf("worker calls = %#v, want resume pipe-88", worker.calls)
+	}
+	if !issueStackHasAudit(result.State, IssueStackAuditHandoffRecovery) {
+		t.Fatalf("handoff recovery audit missing: %#v", result.State.AuditEvents)
+	}
+}
+
 func TestIssueStackSupervisorPausedResumeIsIdempotent(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
