@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"net/url"
@@ -217,6 +218,7 @@ type IssueStackFinalCodexReview struct {
 
 type IssueStackFinalFinding struct {
 	ID                 string   `json:"id"`
+	Signature          string   `json:"signature,omitempty"`
 	Kind               string   `json:"kind"`
 	Severity           string   `json:"severity,omitempty"`
 	Title              string   `json:"title"`
@@ -233,6 +235,7 @@ type IssueStackFinalFinding struct {
 
 type IssueStackAcceptedResidual struct {
 	FindingID  string    `json:"finding_id"`
+	Signature  string    `json:"signature,omitempty"`
 	Reason     string    `json:"reason,omitempty"`
 	Actor      string    `json:"actor,omitempty"`
 	AcceptedAt time.Time `json:"accepted_at,omitempty"`
@@ -651,9 +654,13 @@ func AcceptIssueStackResidualRisk(stack *IssueStack, findingID, actor, reason st
 		if finding.Kind != IssueStackFinalFindingResidual {
 			return fmt.Errorf("issue stack: finding %q is not a residual risk", findingID)
 		}
+		if strings.TrimSpace(finding.Signature) == "" {
+			finding.Signature = FinalFindingSignature(stack.Repo, finding.Kind, finding.Title)
+		}
 		finding.Status = IssueStackFinalFindingAccepted
 		stack.FinalValidation.AcceptedResidualRisks = upsertAcceptedResidual(stack.FinalValidation.AcceptedResidualRisks, IssueStackAcceptedResidual{
 			FindingID:  findingID,
+			Signature:  strings.TrimSpace(finding.Signature),
 			Actor:      strings.TrimSpace(actor),
 			Reason:     strings.TrimSpace(reason),
 			AcceptedAt: now,
@@ -669,12 +676,42 @@ func AcceptIssueStackResidualRisk(stack *IssueStack, findingID, actor, reason st
 
 func upsertAcceptedResidual(items []IssueStackAcceptedResidual, next IssueStackAcceptedResidual) []IssueStackAcceptedResidual {
 	for i := range items {
-		if items[i].FindingID == next.FindingID {
+		if acceptedResidualSameKey(items[i], next) {
 			items[i] = next
 			return items
 		}
 	}
 	return append(items, next)
+}
+
+func acceptedResidualSameKey(a, b IssueStackAcceptedResidual) bool {
+	aSig := strings.TrimSpace(a.Signature)
+	bSig := strings.TrimSpace(b.Signature)
+	if aSig != "" && bSig != "" {
+		return aSig == bSig
+	}
+	return strings.TrimSpace(a.FindingID) != "" && strings.TrimSpace(a.FindingID) == strings.TrimSpace(b.FindingID)
+}
+
+// FinalFindingSignature is the stable identity for a final-validation finding.
+// Provider-supplied finding IDs can change between review iterations, so
+// acceptance and merge logic key on repo + category + normalized title instead.
+func FinalFindingSignature(repo, kind, title string) string {
+	normalized := fmt.Sprintf("%s|%s|%s",
+		strings.TrimSpace(repo),
+		normalizeFinalFindingSignatureText(kind),
+		normalizeFinalFindingSignatureText(title),
+	)
+	sum := sha1.Sum([]byte(normalized))
+	return fmt.Sprintf("final-finding:%x", sum[:8])
+}
+
+func normalizeFinalFindingSignatureText(value string) string {
+	words := strings.Fields(strings.ToLower(strings.TrimSpace(value)))
+	for i := range words {
+		words[i] = strings.Trim(words[i], " \t\n\r.,;:!?()[]{}\"'`")
+	}
+	return strings.Join(words, " ")
 }
 
 func CancelIssueStack(stack *IssueStack, reason string, now time.Time) error {

@@ -69,6 +69,8 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	}
 
 	fv := ensureIssueStackFinalValidation(stack, now)
+	fv.Findings = assignFinalFindingSignatures(stack.Repo, fv.Findings)
+	backfillAcceptedResidualSignatures(fv)
 	s.resolveCompletedFinalFindings(stack, fv, now)
 	applyAcceptedIssueStackResidualRisks(fv, now)
 	if fv.Phase == IssueStackFinalPhaseBlocked && finalValidationHasBlockingHumanFindings(fv) {
@@ -116,6 +118,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	if err != nil {
 		return err
 	}
+	findings = assignFinalFindingSignatures(stack.Repo, findings)
 	fv.Codex = review
 	if review != nil && strings.TrimSpace(review.ProviderUsed) != "" {
 		stack.AppendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, fmt.Sprintf("final review verdict produced by provider %s", review.ProviderUsed), now)
@@ -197,18 +200,51 @@ func applyAcceptedIssueStackResidualRisks(fv *IssueStackFinalValidation, now tim
 	if fv == nil {
 		return
 	}
-	accepted := map[string]bool{}
+	acceptedIDs := map[string]bool{}
+	acceptedSignatures := map[string]bool{}
 	for _, residual := range fv.AcceptedResidualRisks {
 		if strings.TrimSpace(residual.FindingID) != "" {
-			accepted[residual.FindingID] = true
+			acceptedIDs[strings.TrimSpace(residual.FindingID)] = true
+		}
+		if strings.TrimSpace(residual.Signature) != "" {
+			acceptedSignatures[strings.TrimSpace(residual.Signature)] = true
 		}
 	}
 	for i := range fv.Findings {
-		if fv.Findings[i].Kind == IssueStackFinalFindingResidual && accepted[fv.Findings[i].ID] {
+		finding := &fv.Findings[i]
+		if finding.Kind == IssueStackFinalFindingResidual && (acceptedIDs[strings.TrimSpace(finding.ID)] || acceptedSignatures[strings.TrimSpace(finding.Signature)]) {
 			fv.Findings[i].Status = IssueStackFinalFindingAccepted
 			if !now.IsZero() {
 				fv.UpdatedAt = now
 			}
+		}
+	}
+}
+
+func assignFinalFindingSignatures(repo string, findings []IssueStackFinalFinding) []IssueStackFinalFinding {
+	out := append([]IssueStackFinalFinding(nil), findings...)
+	for i := range out {
+		if strings.TrimSpace(out[i].Signature) == "" {
+			out[i].Signature = finalFindingSignature(repo, out[i].Kind, out[i].Title)
+		}
+	}
+	return out
+}
+
+func backfillAcceptedResidualSignatures(fv *IssueStackFinalValidation) {
+	if fv == nil {
+		return
+	}
+	byID := map[string]string{}
+	for _, finding := range fv.Findings {
+		if strings.TrimSpace(finding.ID) != "" && strings.TrimSpace(finding.Signature) != "" {
+			byID[strings.TrimSpace(finding.ID)] = strings.TrimSpace(finding.Signature)
+		}
+	}
+	for i := range fv.AcceptedResidualRisks {
+		residual := &fv.AcceptedResidualRisks[i]
+		if strings.TrimSpace(residual.Signature) == "" {
+			residual.Signature = byID[strings.TrimSpace(residual.FindingID)]
 		}
 	}
 }
@@ -641,24 +677,51 @@ func normalizeFinalFindingKind(kind string) string {
 }
 
 func mergeFinalFindings(existing, next []IssueStackFinalFinding) []IssueStackFinalFinding {
-	byID := make(map[string]int, len(existing)+len(next))
+	byKey := make(map[string]int, len(existing)+len(next))
 	out := append([]IssueStackFinalFinding(nil), existing...)
 	for i := range out {
-		byID[out[i].ID] = i
+		for _, key := range finalFindingMergeKeys(out[i]) {
+			byKey[key] = i
+		}
 	}
 	for _, finding := range next {
-		if idx, ok := byID[finding.ID]; ok {
-			finding.IssueRef = firstNonEmptyIntake(out[idx].IssueRef, finding.IssueRef)
-			finding.IssueURL = firstNonEmptyIntake(out[idx].IssueURL, finding.IssueURL)
-			finding.Status = firstNonEmptyIntake(out[idx].Status, finding.Status)
+		if idx, ok := finalFindingExistingIndex(byKey, finding); ok {
+			existing := out[idx]
+			finding.ID = firstNonEmptyIntake(existing.ID, finding.ID)
+			finding.Signature = firstNonEmptyIntake(existing.Signature, finding.Signature)
+			finding.IssueRef = firstNonEmptyIntake(existing.IssueRef, finding.IssueRef)
+			finding.IssueURL = firstNonEmptyIntake(existing.IssueURL, finding.IssueURL)
+			finding.Status = firstNonEmptyIntake(existing.Status, finding.Status)
 			out[idx] = finding
 			continue
 		}
-		byID[finding.ID] = len(out)
+		for _, key := range finalFindingMergeKeys(finding) {
+			byKey[key] = len(out)
+		}
 		out = append(out, finding)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+func finalFindingExistingIndex(byKey map[string]int, finding IssueStackFinalFinding) (int, bool) {
+	for _, key := range finalFindingMergeKeys(finding) {
+		if idx, ok := byKey[key]; ok {
+			return idx, true
+		}
+	}
+	return 0, false
+}
+
+func finalFindingMergeKeys(finding IssueStackFinalFinding) []string {
+	keys := []string{}
+	if signature := strings.TrimSpace(finding.Signature); signature != "" {
+		keys = append(keys, "sig:"+signature)
+	}
+	if id := strings.TrimSpace(finding.ID); id != "" {
+		keys = append(keys, "id:"+id)
+	}
+	return keys
 }
 
 func (s IssueStackFinalValidationService) resolveCompletedFinalFindings(stack *IssueStack, fv *IssueStackFinalValidation, now time.Time) {
@@ -866,7 +929,11 @@ func RenderIssueStackFinalPRBody(stack *IssueStack) string {
 			b.WriteString("- None\n")
 		}
 		for _, residual := range fv.AcceptedResidualRisks {
-			fmt.Fprintf(&b, "- %s accepted by %s: %s\n", residual.FindingID, residual.Actor, residual.Reason)
+			fmt.Fprintf(&b, "- %s accepted by %s: %s", residual.FindingID, residual.Actor, residual.Reason)
+			if strings.TrimSpace(residual.Signature) != "" {
+				fmt.Fprintf(&b, " (%s)", residual.Signature)
+			}
+			b.WriteString("\n")
 		}
 	}
 	b.WriteString("\n## Supervisor audit summary\n\n")

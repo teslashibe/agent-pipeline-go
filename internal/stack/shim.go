@@ -27,6 +27,7 @@ type (
 	IssueStackFinalCodexReview  = pipeline.IssueStackFinalCodexReview
 	IssueStackFinalEvidence     = pipeline.IssueStackFinalEvidence
 	IssueStackFinalFinding      = pipeline.IssueStackFinalFinding
+	IssueStackAcceptedResidual  = pipeline.IssueStackAcceptedResidual
 	IssueStackFinalPullRequest  = pipeline.IssueStackFinalPullRequest
 	IssueStackFinalValidation   = pipeline.IssueStackFinalValidation
 	IssueStackFollowUpIssue     = pipeline.IssueStackFollowUpIssue
@@ -224,6 +225,7 @@ var (
 	criticalQARuntimeFinding        = pipeline.CriticalQARuntimeFinding
 	extractJSONObjects              = pipeline.ExtractJSONObjects
 	failureSignature                = pipeline.FailureSignature
+	finalFindingSignature           = pipeline.FinalFindingSignature
 	firstNonEmptyIntake             = pipeline.FirstNonEmptyIntake
 	issueStackDependencyBlockReason = pipeline.IssueStackDependencyBlockReason
 	issueStackEdges                 = pipeline.IssueStackEdges
