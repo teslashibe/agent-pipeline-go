@@ -295,7 +295,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	// ---- Step 4: code agent — skip if branch already has commits --------
 	codeDone := false
 	if state.Branch != "" {
-		if has, _ := branchHasCommitsWithRetry(ctx, gh, cfg, state, wt, "code", issue); has {
+		if has, _ := branchHasCommitsWithRetry(ctx, gh, store, cfg, state, wt, "code", issue); has {
 			codeDone = true
 			log.Printf("pipeline %s: resuming past code stage (branch already has commits)", state.ID)
 		}
@@ -315,7 +315,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			return
 		}
 	}
-	if err := ensureRemoteBranchReady(ctx, gh, cfg, state, wt, "code", issue); err != nil {
+	if err := ensureRemoteBranchReady(ctx, gh, store, cfg, state, wt, "code", issue); err != nil {
 		fail("code", err.Error())
 		return
 	}
@@ -339,7 +339,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		var prNumber int
 		var prURL string
 		if iter == 1 && state.PRNumber == 0 {
-			if err := ensureRemoteBranchReady(ctx, gh, cfg, state, wt, "code", issue); err != nil {
+			if err := ensureRemoteBranchReady(ctx, gh, store, cfg, state, wt, "code", issue); err != nil {
 				fail("review", err.Error())
 				return
 			}
@@ -504,7 +504,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			fail("fix", classifiedReason(fmt.Sprintf("fix run (iter %d)", iter), err))
 			return
 		}
-		if err := ensureRemoteBranchReady(ctx, gh, cfg, state, wt, "fix", issue); err != nil {
+		if err := ensureRemoteBranchReady(ctx, gh, store, cfg, state, wt, "fix", issue); err != nil {
 			fail("fix", err.Error())
 			return
 		}

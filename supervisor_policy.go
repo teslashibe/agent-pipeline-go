@@ -20,6 +20,13 @@ type SupervisorPolicy struct {
 	Escalation SupervisorEscalationPolicy `json:"escalation" yaml:"escalation"`
 	Operator   SupervisorOperatorPolicy   `json:"operator" yaml:"operator"`
 	Cleanup    SupervisorCleanupPolicy    `json:"cleanup" yaml:"cleanup"`
+	Timeouts   SupervisorTimeoutPolicy    `json:"timeouts" yaml:"timeouts"`
+
+	// FinalReview declares the provider, model, and timeout for the
+	// final-validation reviewer plus an ordered failover list so a
+	// quota-limited provider fails over mid-attempt instead of stalling the
+	// run. See specs/supervisor-policy.md.
+	FinalReview SupervisorFinalReviewPolicy `json:"final_review" yaml:"final_review"`
 
 	// cleanupFinalPRClosesIssuesSet records that FinalPRClosesIssues was set
 	// explicitly by a file/env layer, so Normalize does not clobber an
@@ -77,6 +84,36 @@ type SupervisorCleanupPolicy struct {
 	FinalPRClosesIssues bool   `json:"final_pr_closes_issues" yaml:"final_pr_closes_issues"`
 }
 
+// SupervisorFinalReviewPolicy governs the final-validation reviewer. Provider
+// defaults to codex; Failover is an ordered list of providers tried, in order,
+// when the primary fails with a rate-limit-classified error within the same
+// validation attempt. Model and Timeout are optional overrides.
+type SupervisorFinalReviewPolicy struct {
+	Provider string   `json:"provider,omitempty" yaml:"provider,omitempty"`
+	Model    string   `json:"model,omitempty" yaml:"model,omitempty"`
+	Timeout  string   `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Failover []string `json:"failover,omitempty" yaml:"failover,omitempty"`
+}
+
+// SupervisorTimeoutPolicy declares the three per-operation timeout classes so an
+// operator can size long-running work independently of the reconcile tick.
+// TickSeconds bounds a single reconcile tick; StageSeconds bounds a provider
+// stage; FinalReviewSeconds bounds the final-validation review (default >= 30m)
+// so a multi-minute review is never SIGKILLed by a tick-sized bound (#172).
+type SupervisorTimeoutPolicy struct {
+	TickSeconds        int `json:"tick_seconds,omitempty" yaml:"tick_seconds,omitempty"`
+	StageSeconds       int `json:"stage_seconds,omitempty" yaml:"stage_seconds,omitempty"`
+	FinalReviewSeconds int `json:"final_review_seconds,omitempty" yaml:"final_review_seconds,omitempty"`
+}
+
+// Timeout-class defaults (seconds). Tick is deliberately short (polled); the
+// final-review default is 30 minutes.
+const (
+	DefaultSupervisorTickSeconds        = 5
+	DefaultSupervisorStageSeconds       = 30 * 60
+	DefaultSupervisorFinalReviewSeconds = 30 * 60
+)
+
 // Merge authority values.
 const (
 	SupervisorMergeSupervisor = "supervisor"
@@ -105,6 +142,10 @@ const (
 	DefaultOperatorActionsPerNode  = 3
 	DefaultOperatorActionsPerStack = 10
 )
+
+// DefaultFinalReviewProvider is the reviewer used when neither the policy nor
+// an env override names one.
+const DefaultFinalReviewProvider = "codex"
 
 // Cleanup values.
 const (
@@ -169,6 +210,17 @@ func (p *SupervisorPolicy) Normalize() {
 	// the block is non-empty (i.e. round-tripped through stack state) Normalize
 	// leaves the stored FinalPRClosesIssues alone, preserving an explicit
 	// false.
+	if p.Timeouts.TickSeconds <= 0 {
+		p.Timeouts.TickSeconds = DefaultSupervisorTickSeconds
+	}
+	if p.Timeouts.StageSeconds <= 0 {
+		p.Timeouts.StageSeconds = DefaultSupervisorStageSeconds
+	}
+	// Final review must stay large; clamp any smaller/unset value up to the
+	// 30-minute default so a tick-sized policy value can never SIGKILL a review.
+	if p.Timeouts.FinalReviewSeconds < DefaultSupervisorFinalReviewSeconds {
+		p.Timeouts.FinalReviewSeconds = DefaultSupervisorFinalReviewSeconds
+	}
 	cleanupFresh := strings.TrimSpace(p.Cleanup.OnNodeMerge) == "" &&
 		strings.TrimSpace(p.Cleanup.OnStackComplete) == ""
 	if strings.TrimSpace(p.Cleanup.OnNodeMerge) == "" {
@@ -179,6 +231,9 @@ func (p *SupervisorPolicy) Normalize() {
 	}
 	if cleanupFresh && !p.cleanupFinalPRClosesIssuesSet {
 		p.Cleanup.FinalPRClosesIssues = true
+	}
+	if strings.TrimSpace(p.FinalReview.Provider) == "" {
+		p.FinalReview.Provider = DefaultFinalReviewProvider
 	}
 }
 
@@ -291,6 +346,21 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 	if v := envTrim("AGENT_STACK_EFFORT"); v != "" {
 		p.Operator.Effort = v
 	}
+	if v := envTrim("AGENT_STACK_TIMEOUT_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.Timeouts.TickSeconds = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_STAGE_TIMEOUT_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.Timeouts.StageSeconds = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.Timeouts.FinalReviewSeconds = n
+		}
+	}
 	if v := envTrim("AGENT_STACK_CLEANUP_ON_NODE_MERGE"); v != "" {
 		p.Cleanup.OnNodeMerge = v
 	}
@@ -307,6 +377,25 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 			p.Cleanup.FinalPRClosesIssues = b
 			p.cleanupFinalPRClosesIssuesSet = true
 		}
+	}
+	if v := envTrim("AGENT_STACK_FINAL_REVIEW_PROVIDER"); v != "" {
+		p.FinalReview.Provider = v
+	}
+	if v := envTrim("AGENT_STACK_FINAL_REVIEW_MODEL"); v != "" {
+		p.FinalReview.Model = v
+	}
+	if v := envTrim("AGENT_STACK_FINAL_REVIEW_TIMEOUT"); v != "" {
+		p.FinalReview.Timeout = v
+	}
+	if v := envTrim("AGENT_STACK_FINAL_REVIEW_FAILOVER"); v != "" {
+		parts := strings.Split(v, ",")
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		p.FinalReview.Failover = out
 	}
 }
 

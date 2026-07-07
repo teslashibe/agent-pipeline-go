@@ -25,6 +25,7 @@ const (
 	OperatorActionAcceptChildResidual = "accept_child_residual"
 	OperatorActionResumeWorker        = "resume_worker"
 	OperatorActionRefreshStaleBranch  = "refresh_stale_branch"
+	OperatorActionRefreshChildPR      = "refresh_child_pr"
 	OperatorActionFileFollowUpIssue   = "file_follow_up_issue"
 
 	// OperatorActionEscalate and OperatorActionNoAction are operator declines:
@@ -41,6 +42,7 @@ var DefaultOperatorAuthority = []string{
 	OperatorActionAcceptChildResidual,
 	OperatorActionResumeWorker,
 	OperatorActionRefreshStaleBranch,
+	OperatorActionRefreshChildPR,
 	OperatorActionFileFollowUpIssue,
 }
 

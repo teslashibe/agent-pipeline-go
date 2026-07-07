@@ -59,6 +59,21 @@ func (g GitHubEvidenceClient) MergePullRequest(ctx context.Context, repo string,
 	return evidence, nil
 }
 
+// UpdatePullRequestBranch merges the PR's base branch into its head branch via
+// the GitHub "update branch" API (gh pr update-branch), recovering a child PR
+// that is merely behind/stale. A genuine content conflict (DIRTY/CONFLICTING)
+// cannot be resolved this way and surfaces as an error.
+func (g GitHubEvidenceClient) UpdatePullRequestBranch(ctx context.Context, repo string, number int) error {
+	if strings.TrimSpace(repo) == "" || number <= 0 {
+		return errors.New("gh: repo and PR number are required")
+	}
+	out, err := g.Run(ctx, "pr", "update-branch", fmt.Sprintf("%d", number), "-R", repo)
+	if err != nil {
+		return fmt.Errorf("gh: update branch for PR #%d: %w: %s", number, err, out)
+	}
+	return nil
+}
+
 func parseIssueStackPREvidence(out string) (*IssueStackPREvidence, error) {
 	var raw struct {
 		Number         int        `json:"number"`

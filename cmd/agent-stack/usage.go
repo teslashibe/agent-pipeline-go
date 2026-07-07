@@ -32,6 +32,10 @@ COMMANDS:
       -depends owner/name#2:owner/name#1
     (alias: agent-stack start ...)
 
+  Extend (append nodes to a running stack; deps may reference existing nodes)
+    agent-stack extend -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> \
+      -issue owner/name#3 -depends owner/name#3:owner/name#1
+
   Supervise (primary operator path: in-process reconcile loop + GitHub escalation)
     agent-stack supervise -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 
@@ -86,6 +90,11 @@ FLAGS:
   -state-dir       stack state directory (defaults per runbook State Directories)
   -stack-id        explicit stack ID (default: derived from repo + feature branch)
   -policy          supervisor policy YAML file (merge/review/escalation/operator/cleanup)
+  -force           overwrite an existing non-terminal stack (discards node progress)
+
+Submit refuses to overwrite an existing non-terminal stack-id without -force so a
+re-submit never clobbers a running stack. To add work to a live stack, prefer
+'agent-stack extend'.
 
 The policy declares the run's authority (see specs/supervisor-policy.md). Values
 layer defaults -> -policy file -> AGENT_STACK_* env vars (env wins). The resolved
@@ -96,6 +105,25 @@ EXAMPLE:
     -state-dir "$AGENT_STATE_DIR/stacks" \
     -issue owner/name#1 -issue owner/name#2 \
     -depends owner/name#2:owner/name#1
+`
+
+const extendUsage = `agent-stack extend — append nodes to an existing stack.
+
+Extend adds new pending nodes (and dependency edges) to a stack that is already
+submitted or running, without disturbing running/completed nodes. Dependency
+edges may reference existing nodes. New IDs that duplicate existing nodes, and
+edges that would create a cycle, are rejected. reconcile starts the new nodes
+once their dependencies are satisfied.
+
+FLAGS:
+  -state-dir  stack state directory
+  -stack-id   stack ID (may also be given positionally: agent-stack extend <id>)
+  -issue      issue ref owner/name#N or GitHub issue URL; repeatable (required)
+  -depends    dependency edge dependent:dependency; repeatable (may reference existing nodes)
+
+EXAMPLE:
+  agent-stack extend -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> \
+    -issue owner/name#3 -depends owner/name#3:owner/name#1
 `
 
 const statusUsage = `agent-stack status — read-only stack status.

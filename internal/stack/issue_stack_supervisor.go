@@ -25,6 +25,11 @@ type IssueStackGitHubClient interface {
 	FindIssueByBodySignature(ctx context.Context, repo, signature string) (*Issue, error)
 	GetPullRequestEvidence(ctx context.Context, repo string, number int) (*IssueStackPREvidence, error)
 	MergePullRequest(ctx context.Context, repo string, number int, baseBranch string) (*IssueStackMergeEvidence, error)
+	// UpdatePullRequestBranch merges the PR's base branch into its head branch
+	// (GitHub "Update branch"), recovering a child PR that has gone stale/behind.
+	// It cannot resolve a genuine content conflict — a DIRTY/CONFLICTING PR
+	// surfaces the error so the operator routes to file_follow_up_issue + escalate.
+	UpdatePullRequestBranch(ctx context.Context, repo string, number int) error
 	// CommentIssue posts a comment on a GitHub issue. Used for outward
 	// escalation when a stack is persistently blocked.
 	CommentIssue(ctx context.Context, repo string, number int, body string) error
@@ -91,6 +96,11 @@ type IssueStackSupervisor struct {
 	AutoCommitProviderChanges bool
 	StageTimeout              time.Duration
 	PipelineTimeout           time.Duration
+	// FinalReviewTimeout bounds the final-validation review as its own timeout
+	// class. reconcileFinalValidation runs the validator under a context derived
+	// from this deadline (detached from the tick-bounded ctx) so a tick-sized
+	// global timeout cannot SIGKILL a multi-minute review (#172).
+	FinalReviewTimeout time.Duration
 
 	// DeferredACs is the review.deferred_acs policy ("allow"|"block") threaded
 	// into every stack-node pipeline config so the stack supervisor surface honors
@@ -106,6 +116,13 @@ type IssueStackSupervisor struct {
 }
 
 func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (IssueStackReconcileResult, error) {
+	// parentCtx carries operator cancellation / process shutdown but not the tick
+	// deadline. The final-validation review detaches onto it (below) so the
+	// tick-sized bound never SIGKILLs a multi-minute review (#172).
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	ctx, cancel := s.boundedContext(ctx)
 	defer cancel()
 	if s.Store == nil {
@@ -181,7 +198,9 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		}
 	}
 	updateIssueStackStatus(stack, now)
-	if err := s.reconcileFinalValidation(ctx, stack, &report, now); err != nil {
+	// parentCtx (not the tick-bounded ctx): final validation derives its own
+	// final-review timeout class and must not inherit the tick deadline.
+	if err := s.reconcileFinalValidation(parentCtx, stack, &report, now); err != nil {
 		s.persistBlocked(stack, "", err.Error(), now)
 	}
 	// Outward escalation + fail-open cleanup run after the final status for this
@@ -215,7 +234,29 @@ func (s IssueStackSupervisor) reconcileFinalValidation(ctx context.Context, stac
 	if validator == nil {
 		return errors.New("issue stack supervisor: final validator is required")
 	}
-	return validator.ReconcileFinalValidation(ctx, stack, report, now)
+	// Run final validation under its own timeout class. ctx here is the parent
+	// context (operator cancellation / process shutdown) without the reconcile
+	// tick deadline, so applying the final-review class means a multi-minute
+	// review is never SIGKILLed by a tick-sized bound yet still stops on an
+	// operator cancel (#172).
+	reviewCtx, cancel := s.finalReviewContext(ctx)
+	defer cancel()
+	return validator.ReconcileFinalValidation(reviewCtx, stack, report, now)
+}
+
+// finalReviewContext derives a context bounded by the final-review timeout class.
+// The caller passes the parent context (which carries operator cancellation but
+// not the reconcile tick deadline), so the review inherits cancellation while the
+// tick deadline can never cut it short.
+func (s IssueStackSupervisor) finalReviewContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := s.FinalReviewTimeout
+	if timeout <= 0 {
+		timeout = DefaultIssueStackFinalReviewTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 func (s IssueStackSupervisor) ensureFeatureBranch(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {

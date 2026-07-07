@@ -14,7 +14,19 @@ type branchCommitChecker interface {
 
 var handoffRetryDelay = 250 * time.Millisecond
 
-func ensureRemoteBranchReady(ctx context.Context, gh branchCommitChecker, cfg PipelineConfig, state *PipelineState, wt *Worktree, stage string, issue *Issue) error {
+// lockState runs fn while holding the store's write lock so mutations to the
+// shared *PipelineState are synchronized against readers (pipelineStore.Get).
+// store may be nil in unit tests that exercise the handoff helpers directly with
+// no concurrent reader; in that case fn runs unguarded.
+func lockState(store *pipelineStore, fn func()) {
+	if store != nil {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+	}
+	fn()
+}
+
+func ensureRemoteBranchReady(ctx context.Context, gh branchCommitChecker, store *pipelineStore, cfg PipelineConfig, state *PipelineState, wt *Worktree, stage string, issue *Issue) error {
 	if gh == nil {
 		return fmt.Errorf("verify branch handoff: gh client is required")
 	}
@@ -51,9 +63,9 @@ func ensureRemoteBranchReady(ctx context.Context, gh branchCommitChecker, cfg Pi
 	}
 
 	hasCommits, diagnostics := verifyBranchHandoff(ctx, gh, cfg, wt.Path, branch, stage, issue)
-	recordObservedHead(state, diagnostics)
+	lockState(store, func() { recordObservedHead(state, diagnostics) })
 	if hasCommits {
-		state.Handoff = nil
+		lockState(store, func() { state.Handoff = nil })
 		return nil
 	}
 	status, statusErr := GitStatusShort(ctx, wt.Path)
@@ -63,11 +75,11 @@ func ensureRemoteBranchReady(ctx context.Context, gh branchCommitChecker, cfg Pi
 	if strings.TrimSpace(status) != "" {
 		return dirtyWorktreeHandoffError(stage, cfg, wt.Path, branch, status, issue)
 	}
-	state.Handoff = diagnostics
+	lockState(store, func() { state.Handoff = diagnostics })
 	return cleanWorktreeHandoffError(stage, cfg, branch, diagnostics)
 }
 
-func branchHasCommitsWithRetry(ctx context.Context, gh branchCommitChecker, cfg PipelineConfig, state *PipelineState, wt *Worktree, stage string, issue *Issue) (bool, *HandoffDiagnostics) {
+func branchHasCommitsWithRetry(ctx context.Context, gh branchCommitChecker, store *pipelineStore, cfg PipelineConfig, state *PipelineState, wt *Worktree, stage string, issue *Issue) (bool, *HandoffDiagnostics) {
 	if gh == nil || wt == nil || wt.Path == "" {
 		return false, nil
 	}
@@ -79,10 +91,12 @@ func branchHasCommitsWithRetry(ctx context.Context, gh branchCommitChecker, cfg 
 		return false, nil
 	}
 	hasCommits, diagnostics := verifyBranchHandoff(ctx, gh, cfg, wt.Path, branch, stage, issue)
-	recordObservedHead(state, diagnostics)
-	if hasCommits {
-		state.Handoff = nil
-	}
+	lockState(store, func() {
+		recordObservedHead(state, diagnostics)
+		if hasCommits {
+			state.Handoff = nil
+		}
+	})
 	return hasCommits, diagnostics
 }
 

@@ -66,6 +66,141 @@ func TestIssueStackSupervisorHappyPathTargetsFeatureBranchAndStartsDependentAfte
 	}
 }
 
+// TestIssueStackSupervisorDependentStartsOnlyAfterDependencyMerged asserts the
+// start-runnable gate (issueStackDependencyBlockReason) keys off the dependency
+// being merged into the feature branch, not merely its pipeline being terminal.
+// This is the AC 2 transition: a dependency whose pipeline has completed but
+// whose PR is still open must keep the dependent Pending; only once the PR
+// merges into stack.FeatureBranch may the dependent branch and start.
+func TestIssueStackSupervisorDependentStartsOnlyAfterDependencyMerged(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	starter := &fakePipelineStarter{ids: []string{"pipe-88", "pipe-89"}}
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{}}
+	// Passing PR whose merge gate is not yet satisfied (no pipeline approval and
+	// PR not approved), so the dependency stays open across the tick — modelling
+	// "pipeline complete, PR unmerged".
+	pr := issueStackPassingPR(10, stack.FeatureBranch)
+	pr.Approved = false
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{10: pr}}
+	supervisor := issueStackSupervisorForTest(store, states, starter, gh, now)
+
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+
+	// Phase A: dependency pipeline is terminal-success but its PR is unmerged.
+	state := completedPipelineState("pipe-88", 88, 10, now.Add(time.Minute))
+	state.Approval = nil
+	states.states["pipe-88"] = state
+	blocked, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("phase A Reconcile: %v", err)
+	}
+	depNode := issueStackNodeByID(blocked.State, "teslashibe/agent-pipeline-go#88")
+	dependent := issueStackNodeByID(blocked.State, "teslashibe/agent-pipeline-go#89")
+	if depNode == nil || depNode.Status != IssueStackNodeRunning || depNode.Merged {
+		t.Fatalf("phase A dependency node = %#v, want Running and unmerged", depNode)
+	}
+	if dependent == nil || dependent.Status != IssueStackNodePending {
+		t.Fatalf("phase A dependent node = %#v, want Pending", dependent)
+	}
+	if got := len(starter.configs); got != 1 {
+		t.Fatalf("phase A started configs = %d, want only the dependency", got)
+	}
+
+	// Phase B: the PR merges into the feature branch. The dependency now flips to
+	// Completed+Merged and the dependent becomes runnable and starts.
+	pr.Approved = true
+	pr.Merged = true
+	pr.MergeSHA = "merge-10"
+	states.states["pipe-88"] = completedPipelineState("pipe-88", 88, 10, now.Add(2*time.Minute))
+	started, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("phase B Reconcile: %v", err)
+	}
+	depNode = issueStackNodeByID(started.State, "teslashibe/agent-pipeline-go#88")
+	dependent = issueStackNodeByID(started.State, "teslashibe/agent-pipeline-go#89")
+	if depNode == nil || depNode.Status != IssueStackNodeCompleted || !depNode.Merged || depNode.MergedBranch != stack.FeatureBranch {
+		t.Fatalf("phase B dependency node = %#v, want Completed+Merged into feature branch", depNode)
+	}
+	if dependent == nil || dependent.Status != IssueStackNodeRunning || dependent.PipelineID != "pipe-89" {
+		t.Fatalf("phase B dependent node = %#v, want Running", dependent)
+	}
+	if got := len(starter.configs); got != 2 {
+		t.Fatalf("phase B started configs = %d, want dependent started", got)
+	}
+	if starter.configs[1].BaseBranch != stack.FeatureBranch {
+		t.Fatalf("dependent base branch = %q, want feature branch", starter.configs[1].BaseBranch)
+	}
+}
+
+// TestIssueStackSupervisorDependentDoesNotBranchBeforeDependencyMerged is the
+// AC 3 regression for the sprint-2 #144/#143 ordering: node #143's pipeline had
+// completed but its PR had not yet merged when #144 was started, so #144
+// branched from a feature branch missing #143's changes. The dependent must not
+// start (no second pipeline config, no start audit) until the merge evidence
+// lands, and the tick must record a dependency-blocked audit for the dependent.
+func TestIssueStackSupervisorDependentDoesNotBranchBeforeDependencyMerged(t *testing.T) {
+	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	starter := &fakePipelineStarter{ids: []string{"pipe-88", "pipe-89"}}
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{}}
+	// PR present and passing review, but its merge gate is not yet satisfied so
+	// it stays open this tick — the exact "pipeline complete, PR unmerged" window
+	// that let #144 branch prematurely.
+	pr := issueStackPassingPR(10, stack.FeatureBranch)
+	pr.Approved = false
+	gh := &fakeIssueStackGitHub{prs: map[int]*IssueStackPREvidence{10: pr}}
+	supervisor := issueStackSupervisorForTest(store, states, starter, gh, now)
+
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+
+	// Dependency pipeline reports terminal success in the same tick the dependent
+	// would otherwise become runnable, but the PR is not yet merged.
+	state := completedPipelineState("pipe-88", 88, 10, now.Add(time.Minute))
+	state.Approval = nil
+	states.states["pipe-88"] = state
+	blocked, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	dependent := issueStackNodeByID(blocked.State, "teslashibe/agent-pipeline-go#89")
+	if dependent == nil || dependent.Status != IssueStackNodePending {
+		t.Fatalf("dependent branched before dependency merged = %#v", dependent)
+	}
+	if got := len(starter.configs); got != 1 {
+		t.Fatalf("started configs = %d, want dependent not started before merge", got)
+	}
+	if !issueStackHasAudit(blocked.State, IssueStackAuditDependencyBlocked) {
+		t.Fatalf("missing dependency-blocked audit for dependent: %#v", blocked.State.AuditEvents)
+	}
+
+	// The merge lands on a later tick; only now may the dependent branch.
+	pr.Approved = true
+	pr.Merged = true
+	pr.MergeSHA = "merge-10"
+	states.states["pipe-88"] = completedPipelineState("pipe-88", 88, 10, now.Add(2*time.Minute))
+	started, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("third Reconcile: %v", err)
+	}
+	dependent = issueStackNodeByID(started.State, "teslashibe/agent-pipeline-go#89")
+	if dependent == nil || dependent.Status != IssueStackNodeRunning {
+		t.Fatalf("dependent did not start after dependency merged = %#v", dependent)
+	}
+	if got := len(starter.configs); got != 2 {
+		t.Fatalf("started configs after merge = %d, want dependent started", got)
+	}
+	if starter.configs[1].BaseBranch != stack.FeatureBranch {
+		t.Fatalf("dependent base branch = %q, want feature branch carrying dependency changes", starter.configs[1].BaseBranch)
+	}
+}
+
 func TestIssueStackSupervisorCompletedPipelineIgnoresStaleProviderOutputFailure(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
@@ -562,6 +697,11 @@ func TestIssueStackSupervisorRevivesBlockedStackAfterDependencyBlockClears(t *te
 }
 
 func TestPipelineConfigForNodeUsesPersistedReviewPolicy(t *testing.T) {
+	// applyIssueStackPipelineEnv layers AGENT_STACK_* env overrides on top of the
+	// persisted policy; clear the ones this test asserts on so an operator's
+	// ambient environment can't mask the persisted-policy behavior under test.
+	t.Setenv("AGENT_STACK_MAX_REVIEW_ITERATIONS", "")
+	t.Setenv("AGENT_STACK_DEFERRED_ACS", "")
 	now := time.Date(2026, 7, 6, 9, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
 	stack.Supervisor.Policy.Review.MaxIterations = 7

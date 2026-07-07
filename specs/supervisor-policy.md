@@ -44,6 +44,11 @@ cleanup:
   on_stack_complete: prune              # prune | none
   include_remote: false                 # include remote in cleanup
   final_pr_closes_issues: true          # final PR closes the linked issues
+final_review:
+  provider: codex           # final-validation reviewer provider (default codex)
+  model: ""                 # reviewer model override (optional)
+  timeout: ""               # reviewer stage timeout, e.g. 20m (optional)
+  failover: []              # ordered providers tried on a rate-limit failure
 ```
 
 ## Defaults
@@ -64,9 +69,39 @@ cleanup:
 | `cleanup.on_stack_complete` | `prune` | |
 | `cleanup.include_remote` | `false` | |
 | `cleanup.final_pr_closes_issues` | `true` | |
+| `final_review.provider` | `codex` | final-validation reviewer provider |
+| `final_review.model` / `final_review.timeout` | empty | optional reviewer overrides |
+| `final_review.failover` | empty | ordered failover providers (issue #173) |
 
 The `cleanup` block is **schema + defaults only** in this ticket; execution
 lands with the supervise-daemon ticket.
+
+## Final-review plane (issue #173)
+
+The `final_review` block declares the final-validation reviewer so a
+quota-limited provider never stalls a run (the sprint-3 run stalled ~6h on
+OpenAI Codex quota until an operator env override switched the reviewer to
+Claude).
+
+- **Resolution precedence.** The reviewer resolves its provider and model with
+  precedence **explicit reviewer field → `AGENT_STACK_FINAL_REVIEW_PROVIDER` /
+  `_MODEL` env → policy `final_review` → `codex`**. Env still wins over policy so
+  an operator override keeps working. The stage timeout uses the reviewer's own
+  `StageTimeout` when set, otherwise the policy `final_review.timeout`.
+- **Failover.** `final_review.failover` is an ordered list of providers tried,
+  in order, after the resolved primary. When a provider fails with a
+  **rate-limit-classified** error (the issue #141 retry taxonomy, `ClassRateLimit`)
+  and another candidate remains, the reviewer fails over to the next provider
+  **within the same validation attempt** and records an audit event naming the
+  provider it fell over to. The provider that produced the verdict is recorded in
+  `final_review.provider_used` on the review and in a `final_validation` audit
+  event.
+- **Deterministic failures do not fail over.** An auth, config, or otherwise
+  deterministic error (or a rate-limit on the last candidate) surfaces unchanged
+  instead of masking the failure.
+- **Env overrides.** `AGENT_STACK_FINAL_REVIEW_PROVIDER`,
+  `AGENT_STACK_FINAL_REVIEW_MODEL`, `AGENT_STACK_FINAL_REVIEW_TIMEOUT`, and
+  `AGENT_STACK_FINAL_REVIEW_FAILOVER` (comma-separated) overlay the policy block.
 
 ## Authority semantics
 

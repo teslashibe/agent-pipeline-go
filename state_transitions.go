@@ -335,12 +335,14 @@ func applyFinalValidationPhase(stack *IssueStack, now time.Time) {
 		return
 	}
 	if stack.FinalValidation == nil {
-		stack.Status = IssueStackStatusCompleted
+		// All child nodes merged but final validation has not been initialized yet.
+		// The stack must stay in a non-terminal validating phase (never completed)
+		// so reconcile loops keyed on status keep ticking until validation runs and
+		// reaches production_ready. This is the core defect fix (#172): both stacks
+		// previously went straight to completed the moment nodes merged.
+		stack.Status = IssueStackStatusValidating
 		stack.BlockingReason = ""
-		if stack.CompletedAt == nil {
-			completed := now
-			stack.CompletedAt = &completed
-		}
+		stack.CompletedAt = nil
 		return
 	}
 	switch stack.FinalValidation.Phase {
@@ -355,7 +357,10 @@ func applyFinalValidationPhase(stack *IssueStack, now time.Time) {
 		stack.Status = IssueStackStatusBlocked
 		stack.BlockingReason = firstNonEmptyIntake(stack.BlockingReason, "final validation requires human input")
 	default:
-		stack.Status = IssueStackStatusRunning
+		// Non-terminal validation phases (child_nodes / final_validation /
+		// follow_up / final_pr): the stack is validating, not completed. Distinct
+		// from running (active child-node work) so the phase is observable.
+		stack.Status = IssueStackStatusValidating
 		stack.BlockingReason = ""
 		stack.CompletedAt = nil
 	}

@@ -117,6 +117,9 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 		return err
 	}
 	fv.Codex = review
+	if review != nil && strings.TrimSpace(review.ProviderUsed) != "" {
+		stack.AppendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, fmt.Sprintf("final review verdict produced by provider %s", review.ProviderUsed), now)
+	}
 	fv.Findings = mergeFinalFindings(fv.Findings, findings)
 	applyAcceptedIssueStackResidualRisks(fv, now)
 	fv.UpdatedAt = now
@@ -390,13 +393,17 @@ type ProviderIssueStackFinalReviewer struct {
 	Provider Provider
 }
 
-// finalReviewProvider resolves the reviewer provider: explicit field, then the
-// AGENT_STACK_FINAL_REVIEW_PROVIDER env override, then codex.
-func (r ProviderIssueStackFinalReviewer) finalReviewProvider() Provider {
+// finalReviewProvider resolves the reviewer provider with precedence
+// explicit field -> AGENT_STACK_FINAL_REVIEW_PROVIDER env -> policy -> codex.
+// Env still wins over policy so an operator override keeps working (AC3).
+func (r ProviderIssueStackFinalReviewer) finalReviewProvider(policy SupervisorFinalReviewPolicy) Provider {
 	if strings.TrimSpace(string(r.Provider)) != "" {
 		return r.Provider
 	}
 	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_FINAL_REVIEW_PROVIDER")); v != "" {
+		return Provider(v)
+	}
+	if v := strings.TrimSpace(policy.Provider); v != "" {
 		return Provider(v)
 	}
 	return ProviderCodex
@@ -407,22 +414,69 @@ func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, 
 	if err := preparer.PrepareFinalBranch(ctx, stack, firstNonEmptyIntake(r.RepoDir, ".")); err != nil {
 		return nil, nil, err
 	}
-	model := firstNonEmptyIntake(r.Model, strings.TrimSpace(os.Getenv("AGENT_STACK_FINAL_REVIEW_MODEL")))
-	cfg := PipelineConfig{Provider: r.finalReviewProvider(), Repo: stack.Repo, BaseBranch: stack.FeatureBranch, RepoDir: firstNonEmptyIntake(r.RepoDir, "."), PlanModel: model, StageTimeout: r.StageTimeout}
-	res, err := RunProviderStageFunc(ctx, cfg, "plan", cfg.RepoDir, buildIssueStackFinalReviewPrompt(stack, qa))
-	if err != nil {
-		return nil, nil, err
+	policy := stack.Supervisor.Policy.FinalReview
+	// Model precedence mirrors the provider: explicit field -> env -> policy.
+	model := firstNonEmptyIntake(r.Model, strings.TrimSpace(os.Getenv("AGENT_STACK_FINAL_REVIEW_MODEL")), policy.Model)
+	// Timeout: the reviewer's own StageTimeout wins when set; otherwise a
+	// policy-declared timeout takes effect.
+	timeout := r.StageTimeout
+	if timeout == 0 {
+		if d, err := time.ParseDuration(strings.TrimSpace(policy.Timeout)); err == nil && d > 0 {
+			timeout = d
+		}
 	}
-	raw := ""
-	if res != nil {
-		raw = firstNonEmptyIntake(res.Result, res.Output)
+
+	// Ordered candidate list: resolved primary then policy failover entries,
+	// deduped and skipping empties.
+	primary := r.finalReviewProvider(policy)
+	candidates := make([]Provider, 0, len(policy.Failover)+1)
+	seen := map[string]bool{}
+	appendCandidate := func(p Provider) {
+		key := strings.TrimSpace(string(p))
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		candidates = append(candidates, Provider(key))
 	}
-	parsed, findings, err := parseIssueStackFinalReview(raw, now)
-	if err != nil {
-		return nil, nil, err
+	appendCandidate(primary)
+	for _, fo := range policy.Failover {
+		appendCandidate(Provider(fo))
 	}
-	parsed.RawOutput = raw
-	return parsed, findings, nil
+
+	prompt := buildIssueStackFinalReviewPrompt(stack, qa)
+	var lastErr error
+	for i, candidate := range candidates {
+		cfg := PipelineConfig{Provider: candidate, Repo: stack.Repo, BaseBranch: stack.FeatureBranch, RepoDir: firstNonEmptyIntake(r.RepoDir, "."), PlanModel: model, StageTimeout: timeout}
+		res, err := RunProviderStageFunc(ctx, cfg, "plan", cfg.RepoDir, prompt)
+		if err != nil {
+			lastErr = err
+			// Only a rate-limit-classified failure fails over, and only when
+			// another candidate remains. Deterministic/auth errors surface.
+			if ClassifyError(err) == ClassRateLimit && i < len(candidates)-1 {
+				if stack != nil {
+					stack.AppendAudit(IssueStackAuditFinalValidation, "", "", "", fmt.Sprintf("final review provider %s rate-limited; failing over to %s", candidate, candidates[i+1]), now)
+				}
+				continue
+			}
+			return nil, nil, err
+		}
+		raw := ""
+		if res != nil {
+			raw = firstNonEmptyIntake(res.Result, res.Output)
+		}
+		parsed, findings, err := parseIssueStackFinalReview(raw, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		parsed.RawOutput = raw
+		parsed.ProviderUsed = string(candidate)
+		return parsed, findings, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("final review: no provider candidates")
+	}
+	return nil, nil, lastErr
 }
 
 func runFinalGit(ctx context.Context, dir string, args ...string) error {

@@ -18,6 +18,7 @@ import (
 
 type stackService interface {
 	Submit(context.Context, stack.IssueStackSubmitRequest) (stack.IssueStackSubmitResult, error)
+	Extend(context.Context, stack.IssueStackExtendRequest) (stack.IssueStackExtendResult, error)
 	Status(context.Context, string) (stack.IssueStackStatusResult, error)
 	Cancel(context.Context, string, string) (stack.IssueStackCancelResult, error)
 	AcceptResidualRisk(context.Context, stack.IssueStackAcceptResidualRequest) (stack.IssueStackAcceptResidualResult, error)
@@ -85,6 +86,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newServic
 		// "start" is an alias of "submit" to match the issue's "start or submit"
 		// vocabulary while keeping the existing command working.
 		return runSubmit(ctx, args[1:], stdout, stderr, newService)
+	case "extend":
+		return runExtend(ctx, args[1:], stdout, stderr, newService)
 	case "status":
 		return runStatus(ctx, args[1:], stdout, stderr, newService)
 	case "recover":
@@ -142,6 +145,7 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer, new
 	stateDir := fs.String("state-dir", "", "stack state directory")
 	stackID := fs.String("stack-id", "", "stack ID")
 	policyFile := fs.String("policy", "", "supervisor policy YAML file")
+	force := fs.Bool("force", false, "overwrite an existing non-terminal stack (discards node progress)")
 	fs.Var(&issues, "issue", "issue ref; repeatable")
 	fs.Var(&depends, "depends", "dependency edge dependent:dependency; repeatable")
 	if handled, code := parseSubcommandFlags(fs, args, submitUsage, stdout, stderr); handled {
@@ -161,6 +165,27 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer, new
 		Depends:       []string(depends),
 		Provider:      pipeline.Provider(*provider),
 		Policy:        policy,
+		Force:         *force,
+	})
+	return writeResult(stdout, stderr, result, err)
+}
+
+func runExtend(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
+	fs := flag.NewFlagSet("extend", flag.ContinueOnError)
+	var issues stringList
+	var depends stringList
+	stateDir := fs.String("state-dir", "", "stack state directory")
+	stackID := fs.String("stack-id", "", "stack ID")
+	fs.Var(&issues, "issue", "issue ref; repeatable")
+	fs.Var(&depends, "depends", "dependency edge dependent:dependency; repeatable")
+	if handled, code := parseSubcommandFlags(fs, args, extendUsage, stdout, stderr); handled {
+		return code
+	}
+	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
+	result, err := newService(*stateDir).Extend(ctx, stack.IssueStackExtendRequest{
+		StackID: id,
+		Issues:  []string(issues),
+		Depends: []string(depends),
 	})
 	return writeResult(stdout, stderr, result, err)
 }
@@ -289,6 +314,21 @@ func defaultServiceFactory(stateDir string) stackService {
 	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_TIMEOUT_SECONDS")); v != "" {
 		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
 			svc.Timeout = time.Duration(secs) * time.Second
+		}
+	}
+	// AGENT_STACK_STAGE_TIMEOUT_SECONDS bounds provider stages; unset falls back
+	// to DefaultIssueStackStageTimeout.
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_STAGE_TIMEOUT_SECONDS")); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+			svc.StageTimeout = time.Duration(secs) * time.Second
+		}
+	}
+	// AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS bounds the final-validation review
+	// as its own class (default >= 30m). It must never be sized to a reconcile
+	// tick or the review is SIGKILLed mid-run (#172).
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS")); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+			svc.FinalReviewTimeout = time.Duration(secs) * time.Second
 		}
 	}
 	return svc
