@@ -215,6 +215,9 @@ func TestIssueStackServiceAcceptResidualRiskPersists(t *testing.T) {
 	if got := roundTrip.FinalValidation.Findings[0].Status; got != IssueStackFinalFindingAccepted {
 		t.Fatalf("finding status = %s, want accepted", got)
 	}
+	if roundTrip.FinalValidation.AcceptedResidualRisks[0].Signature == "" || roundTrip.FinalValidation.Findings[0].Signature == "" {
+		t.Fatalf("accepted residual signature missing: residual=%#v finding=%#v", roundTrip.FinalValidation.AcceptedResidualRisks[0], roundTrip.FinalValidation.Findings[0])
+	}
 }
 
 func TestIssueStackServiceJSONShape(t *testing.T) {
