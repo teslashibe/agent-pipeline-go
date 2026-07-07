@@ -660,11 +660,55 @@ func stringsContainsAll(s string, parts ...string) bool {
 
 // TestPipelineStoreGetReturnsLockedSnapshot asserts that Get returns a distinct
 // copy of the stored state (taken under the store lock) rather than the live
-// pointer, so callers can read scalar fields without racing a concurrent writer.
-// Run under `go test -race` to catch a regression to pointer-return.
+// pointer, so callers can read nested fields without racing a concurrent writer.
+// Run under `go test -race` to catch a regression to pointer-return or shallow
+// nested snapshots.
 func TestPipelineStoreGetReturnsLockedSnapshot(t *testing.T) {
 	store := NewPipelineStore()
-	state := &PipelineState{ID: "pipe-snap-1", Status: "running"}
+	state := &PipelineState{
+		ID:     "pipe-snap-1",
+		Status: "running",
+		Review: &ReviewVerdict{
+			AllMet:         true,
+			Summary:        "initial",
+			Acceptance:     []ACAssessment{{Criterion: "AC 1", Met: true, Reason: "covered"}},
+			BlockingIssues: []string{"old blocker"},
+			Suggestions:    []string{"old suggestion"},
+		},
+		ReviewHistory: []ReviewHistoryEntry{{
+			Iteration:      1,
+			Acceptance:     []ACAssessment{{Criterion: "AC 1", Met: true, Reason: "covered"}},
+			BlockingIssues: []string{"old blocker"},
+			Delta:          ReviewDelta{Fixed: []string{"fixed"}},
+		}},
+		ReviewOutput: &ReviewOutputDiagnostics{
+			Attempts:  []ReviewOutputAttempt{{Name: "strict", Recovery: &ReviewRecovery{Strategy: "repair"}}},
+			Recovery:  &ReviewRecovery{Strategy: "fallback"},
+			Freshness: &DiagnosisFreshness{BranchHead: "abc"},
+		},
+		Handoff:          &HandoffDiagnostics{Stage: "code", AheadBy: 1},
+		Checks:           &PipelineCheckSummary{Status: "passed", Passed: true},
+		Approval:         &PipelineApprovalState{Status: PipelineApprovalPending},
+		MergeEligibility: &PipelineMergeEligibility{Eligible: true},
+		QARuntime: &QARuntimeState{
+			Policy: QARuntimeGatePolicy{RequiredLanes: []string{QARuntimeLaneBackendTest}},
+			Reports: []QARuntimeReport{{
+				ID:       "qa-1",
+				Findings: []QARuntimeFinding{{Title: "finding"}},
+				Metadata: map[string]string{"mode": "fixture"},
+			}},
+			Summary: &QARuntimeGateSummary{
+				Status:          QARuntimeGatePassed,
+				Required:        []QARuntimeLaneSummary{{Lane: QARuntimeLaneBackendTest}},
+				BlockingReasons: []string{"none"},
+			},
+		},
+		Events:           []PipelineEvent{{ID: "event_1", Status: "running"}},
+		AuditEvents:      []AuditEvent{{ID: "audit_1", ResultingState: "running"}},
+		DeferredACs:      []DeferredACRecord{{Criterion: "deferred"}},
+		ProcessedActions: map[string]PipelineCommandResult{"act-1": {ActionID: "act-1", Status: "handled"}},
+		SlackTransitions: map[string]string{"running": "done"},
+	}
 	store.Add(state.ID, state, func() {})
 
 	snapshot, ok := store.Get(state.ID)
@@ -674,6 +718,27 @@ func TestPipelineStoreGetReturnsLockedSnapshot(t *testing.T) {
 	if snapshot == state {
 		t.Fatalf("Get returned the live pointer; expected a distinct copy")
 	}
+	if snapshot.Review == state.Review || &snapshot.Review.Acceptance[0] == &state.Review.Acceptance[0] {
+		t.Fatalf("Get returned shared Review data")
+	}
+	if &snapshot.ReviewHistory[0].Acceptance[0] == &state.ReviewHistory[0].Acceptance[0] || &snapshot.ReviewHistory[0].Delta.Fixed[0] == &state.ReviewHistory[0].Delta.Fixed[0] {
+		t.Fatalf("Get returned shared ReviewHistory data")
+	}
+	if snapshot.ReviewOutput == state.ReviewOutput || snapshot.ReviewOutput.Attempts[0].Recovery == state.ReviewOutput.Attempts[0].Recovery || snapshot.ReviewOutput.Freshness == state.ReviewOutput.Freshness {
+		t.Fatalf("Get returned shared ReviewOutput data")
+	}
+	if snapshot.Handoff == state.Handoff || snapshot.Checks == state.Checks || snapshot.Approval == state.Approval || snapshot.MergeEligibility == state.MergeEligibility {
+		t.Fatalf("Get returned shared pointer fields")
+	}
+	if snapshot.QARuntime == state.QARuntime || &snapshot.QARuntime.Reports[0].Findings[0] == &state.QARuntime.Reports[0].Findings[0] || snapshot.QARuntime.Reports[0].Metadata["mode"] != "fixture" {
+		t.Fatalf("Get returned shared QA runtime data")
+	}
+	if &snapshot.Events[0] == &state.Events[0] || &snapshot.AuditEvents[0] == &state.AuditEvents[0] || &snapshot.DeferredACs[0] == &state.DeferredACs[0] {
+		t.Fatalf("Get returned shared slice data")
+	}
+	if snapshot.ProcessedActions["act-1"].Status != "handled" || snapshot.SlackTransitions["running"] != "done" {
+		t.Fatalf("snapshot maps missing expected data")
+	}
 
 	// A concurrent guarded write to the stored state must not be observable
 	// through the previously returned snapshot, and reading the snapshot must
@@ -682,11 +747,29 @@ func TestPipelineStoreGetReturnsLockedSnapshot(t *testing.T) {
 	go func() {
 		defer close(done)
 		store.mu.Lock()
-		*state = PipelineState{ID: state.ID, Status: "completed"}
+		state.Status = "completed"
+		state.Review.Summary = "mutated"
+		state.Review.Acceptance[0].Reason = "mutated"
+		state.ReviewHistory[0].Delta.Fixed[0] = "mutated"
+		state.ReviewOutput.Attempts[0].Recovery.Strategy = "mutated"
+		state.Handoff.Stage = "mutated"
+		state.Checks.Status = "failed"
+		state.QARuntime.Reports[0].Metadata["mode"] = "mutated"
+		state.Events[0].Status = "completed"
+		state.ProcessedActions["act-1"] = PipelineCommandResult{ActionID: "act-1", Status: "mutated"}
 		store.mu.Unlock()
 	}()
 	if snapshot.Status != "running" {
 		t.Fatalf("snapshot Status = %q, want %q", snapshot.Status, "running")
+	}
+	if snapshot.Review.Summary != "initial" || snapshot.Review.Acceptance[0].Reason != "covered" || snapshot.ReviewHistory[0].Delta.Fixed[0] != "fixed" || snapshot.ReviewOutput.Attempts[0].Recovery.Strategy != "repair" {
+		t.Fatalf("snapshot nested review data changed after live state mutation: %#v", snapshot)
+	}
+	if snapshot.Handoff.Stage != "code" || snapshot.Checks.Status != "passed" || snapshot.QARuntime.Reports[0].Metadata["mode"] != "fixture" || snapshot.Events[0].Status != "running" {
+		t.Fatalf("snapshot nested status data changed after live state mutation: %#v", snapshot)
+	}
+	if snapshot.ProcessedActions["act-1"].Status != "handled" {
+		t.Fatalf("snapshot processed action changed after live state mutation: %#v", snapshot.ProcessedActions)
 	}
 	<-done
 

@@ -21,8 +21,4 @@ jobs:
       - name: test
         run: go test ./...
       - name: test-race
-        # Non-blocking: introduced by #180 to surface data races loudly in CI.
-        # Pre-existing races in the slack test harness are tracked separately;
-        # flip continue-on-error off once they are fixed (see follow-up ticket).
-        continue-on-error: true
         run: go test -race ./...
