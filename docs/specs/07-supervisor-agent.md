@@ -185,7 +185,14 @@ Supervisor events use provider-neutral names:
 - `dry_run` (defaults to true; false is rejected);
 - `stale_after_minutes`;
 - `hardening_threshold`;
-- `expected_base_branch`.
+- `expected_base_branch`;
+- `feature_branch_key` + `workspace_id` (+ optional `workspace_registry`).
+
+When `feature_branch_key` is set, `expected_base_branch` is resolved from the
+workspace registry (`feature_branches[key]`) so the PR merge gate expects the
+integration branch instead of the hard-coded `main` default. An explicit
+`expected_base_branch` still wins; with no key supplied the default stays `main`
+(#84).
 
 The command returns `SupervisorReport` JSON and performs no mutation.
 

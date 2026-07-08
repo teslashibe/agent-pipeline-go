@@ -209,6 +209,89 @@ func TestHandoffServiceDuplicateActionReturnsExistingPipelineIDs(t *testing.T) {
 	}
 }
 
+func TestHandoffServiceResolvesFeatureBranch(t *testing.T) {
+	t.Parallel()
+
+	newService := func(t *testing.T, starter *fakePipelineStarter, labels []string) (HandoffService, *IntakeState) {
+		t.Helper()
+		store := NewIntakeDiskStoreAt(t.TempDir())
+		state := handoffStateFixture(t, IntakeStatusApprovedForDev)
+		gh := &fakeHandoffGitHub{issues: map[string]*Issue{
+			"teslashibe/verum#123": {Number: 123, Labels: labels},
+		}}
+		return HandoffService{
+			GitHub:  gh,
+			Store:   store,
+			Starter: starter,
+			Now:     func() time.Time { return time.Date(2026, 6, 22, 13, 0, 0, 0, time.UTC) },
+		}, state
+	}
+
+	featureInput := func(dryRun bool, key string) HandoffInput {
+		in := handoffInputFixture(dryRun)
+		ws := workspaceFixture(WorkspaceTicketModeUpdateSource)
+		ws.Pipeline.FeatureBranches = map[string]string{"agent-harness-v1": "feature/agent-harness-v1"}
+		in.Workspace = ptrWorkspace(ws)
+		in.FeatureBranchKey = key
+		return in
+	}
+
+	t.Run("dry run resolves feature branch", func(t *testing.T) {
+		t.Parallel()
+		service, state := newService(t, &fakePipelineStarter{}, []string{ReadyForDevLabel})
+		result, err := service.Start(context.Background(), state, featureInput(true, "agent-harness-v1"))
+		if err != nil {
+			t.Fatalf("Start dry run: %v", err)
+		}
+		if len(result.Configs) == 0 {
+			t.Fatal("no configs produced")
+		}
+		for _, cfg := range result.Configs {
+			if cfg.BaseBranch != "feature/agent-harness-v1" {
+				t.Fatalf("BaseBranch = %q, want feature/agent-harness-v1", cfg.BaseBranch)
+			}
+		}
+	})
+
+	t.Run("live path resolves feature branch", func(t *testing.T) {
+		t.Parallel()
+		starter := &fakePipelineStarter{}
+		service, state := newService(t, starter, []string{ScopedTicketLabel, ReadyForDevLabel})
+		if _, err := service.Start(context.Background(), state, featureInput(false, "agent-harness-v1")); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if len(starter.configs) == 0 {
+			t.Fatal("starter not called")
+		}
+		if starter.configs[0].BaseBranch != "feature/agent-harness-v1" {
+			t.Fatalf("BaseBranch = %q, want feature/agent-harness-v1", starter.configs[0].BaseBranch)
+		}
+	})
+
+	t.Run("unknown key errors", func(t *testing.T) {
+		t.Parallel()
+		service, state := newService(t, &fakePipelineStarter{}, []string{ReadyForDevLabel})
+		_, err := service.Start(context.Background(), state, featureInput(true, "nope"))
+		if err == nil || !strings.Contains(err.Error(), "unknown feature_branch key") {
+			t.Fatalf("error = %v, want unknown feature_branch key", err)
+		}
+	})
+
+	t.Run("no key falls back to base branch", func(t *testing.T) {
+		t.Parallel()
+		service, state := newService(t, &fakePipelineStarter{}, []string{ReadyForDevLabel})
+		result, err := service.Start(context.Background(), state, featureInput(true, ""))
+		if err != nil {
+			t.Fatalf("Start dry run: %v", err)
+		}
+		for _, cfg := range result.Configs {
+			if cfg.BaseBranch != "main" {
+				t.Fatalf("BaseBranch = %q, want main", cfg.BaseBranch)
+			}
+		}
+	})
+}
+
 func handoffStateFixture(t *testing.T, status string) *IntakeState {
 	t.Helper()
 	state := scopedTicketStateFixture(status)

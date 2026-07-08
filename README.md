@@ -228,6 +228,41 @@ final_review:
 bin/agent-stack submit ... -policy policy.yaml
 ```
 
+### Workspace registry
+
+`agent-workspaces.yaml` is the checked-in routing registry: it maps each product
+workspace to its repos, collaboration roles, and pipeline/release defaults so
+handoff, `agent_pipeline_run`, and the supervisor can select the right defaults
+without repeating them on every call. See
+[`docs/examples/agent-workspaces.example.yaml`](./docs/examples/agent-workspaces.example.yaml)
+for a full annotated example.
+
+Long-lived integration work can land on a non-mainline branch via optional
+named **feature branches**:
+
+```yaml
+pipeline:
+  provider: codex
+  base_branch: main
+  feature_branches:
+    agent-harness-v1: feature/agent-harness-v1   # key -> integration branch
+  max_review_iterations: 3
+```
+
+Base-branch resolution precedence (`#84`):
+
+1. An explicit `base_branch` / `expected_base_branch` on the run, handoff, or
+   supervisor input always wins.
+2. Otherwise, a supplied `feature_branch_key` resolves to
+   `feature_branches[key]` (an unknown key is an error).
+3. Otherwise, the workspace `base_branch` default applies — `main` stays the
+   mainline default; feature branches are strictly opt-in.
+
+Branch values must be unique across keys and valid git ref names. Pass the key
+via `feature_branch_key` on `agent_handoff_run`, `agent_pipeline_run` (with
+`workspace_id`), or `agent_supervisor_run` so `expected_base_branch` matches the
+integration PRs.
+
 ---
 
 ## Command reference

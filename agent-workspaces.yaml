@@ -50,6 +50,11 @@ workspaces:
     pipeline:
       provider: codex
       base_branch: main
+      # Long-lived integration branches selectable by key without overriding
+      # base_branch on every run. main stays the mainline default; feature
+      # branches are opt-in via feature_branch_key (#84).
+      feature_branches:
+        agent-harness-v1: feature/agent-harness-v1
       max_review_iterations: 5
     release:
       auto_release: false

@@ -126,6 +126,56 @@ func TestEvaluatePRMergeGateBlocksUnsafePRs(t *testing.T) {
 	}
 }
 
+func TestEvaluatePRMergeGateFeatureBranchExpectedBase(t *testing.T) {
+	t.Parallel()
+
+	// A workspace with a feature branch resolves the integration base branch so
+	// the merge gate accepts PRs targeting it and blocks main-targeted PRs (#84).
+	ws := WorkspacePipelineDefaults{
+		Provider:            ProviderCodex,
+		BaseBranch:          "main",
+		FeatureBranches:     map[string]string{"agent-harness-v1": "feature/agent-harness-v1"},
+		MaxReviewIterations: 3,
+	}
+	expected, err := ws.ResolveBaseBranch("agent-harness-v1", "")
+	if err != nil {
+		t.Fatalf("ResolveBaseBranch: %v", err)
+	}
+	cfg := SupervisorConfig{ExpectedBaseBranch: expected}
+
+	pass := EvaluatePRMergeGate(PRGateInput{
+		Repo: "o/r", Number: 8, BaseBranch: "feature/agent-harness-v1", CIStatus: "passed",
+		LocalVerificationStatus: "passed", LinkedIssue: 42,
+		ReviewPresent: true, ReviewAllMet: true, BranchFresh: true, Approved: true,
+		ChangedFiles: []string{"internal/app.go"},
+	}, cfg)
+	if !pass.Eligible || pass.Gates["target_branch"] != "passed" {
+		t.Fatalf("feature-branch PR gate = %#v, want eligible", pass)
+	}
+
+	blocked := EvaluatePRMergeGate(PRGateInput{
+		Repo: "o/r", Number: 9, BaseBranch: "main", CIStatus: "passed",
+		LocalVerificationStatus: "passed", LinkedIssue: 42,
+		ReviewPresent: true, ReviewAllMet: true, BranchFresh: true, Approved: true,
+		ChangedFiles: []string{"internal/app.go"},
+	}, cfg)
+	if blocked.Eligible {
+		t.Fatalf("main-targeted PR gate = %#v, want blocked against feature branch", blocked)
+	}
+	if !strings.Contains(strings.Join(blocked.BlockingReasons, "; "), "base branch") {
+		t.Fatalf("blocking reasons %q missing base branch", blocked.BlockingReasons)
+	}
+
+	// The mainline default is unchanged when no feature key is active.
+	defaultExpected, err := ws.ResolveBaseBranch("", "")
+	if err != nil {
+		t.Fatalf("ResolveBaseBranch default: %v", err)
+	}
+	if defaultExpected != "main" {
+		t.Fatalf("default expected base = %q, want main", defaultExpected)
+	}
+}
+
 func TestPlanHardeningTicketsRequiresRepeatedSignature(t *testing.T) {
 	t.Parallel()
 	failures := []FailureClassification{
