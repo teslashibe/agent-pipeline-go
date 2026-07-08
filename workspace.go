@@ -14,6 +14,10 @@ const DefaultWorkspaceRegistryPath = "agent-workspaces.yaml"
 
 var validRepoName = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
+// invalidGitRefChars matches characters git check-ref-format rejects in a ref
+// name: ASCII control chars, space, and the special set ~^:?*[\.
+var invalidGitRefChars = regexp.MustCompile(`[\x00-\x20~^:?*\[\\\x7f]`)
+
 var requiredWorkspaceRoles = []string{
 	"scoping_agent",
 	"approver",
@@ -53,18 +57,27 @@ type WorkspaceTicketRouting struct {
 // WorkspacePipelineDefaults contains the subset of PipelineConfig that can be
 // safely selected from declarative workspace routing.
 type WorkspacePipelineDefaults struct {
-	Provider            Provider `yaml:"provider"`
-	BaseBranch          string   `yaml:"base_branch"`
-	PlanModel           string   `yaml:"plan_model,omitempty"`
-	CodeModel           string   `yaml:"code_model,omitempty"`
-	ReviewModel         string   `yaml:"review_model,omitempty"`
-	FixModel            string   `yaml:"fix_model,omitempty"`
-	Effort              string   `yaml:"effort,omitempty"`
-	PlanEffort          string   `yaml:"plan_effort,omitempty"`
-	CodeEffort          string   `yaml:"code_effort,omitempty"`
-	ReviewEffort        string   `yaml:"review_effort,omitempty"`
-	FixEffort           string   `yaml:"fix_effort,omitempty"`
-	MaxReviewIterations int      `yaml:"max_review_iterations"`
+	Provider   Provider `yaml:"provider"`
+	BaseBranch string   `yaml:"base_branch"`
+
+	// FeatureBranches maps a short, stable feature key (e.g. "agent-harness-v1")
+	// to the git branch integration work should target (e.g.
+	// "feature/agent-harness-v1"). It lets long-lived integration work select a
+	// non-mainline base branch by key without overriding base_branch on every
+	// run. BaseBranch remains the default; feature branches are opt-in via key.
+	// See ResolveBaseBranch for the resolution precedence (#84).
+	FeatureBranches map[string]string `yaml:"feature_branches,omitempty"`
+
+	PlanModel           string `yaml:"plan_model,omitempty"`
+	CodeModel           string `yaml:"code_model,omitempty"`
+	ReviewModel         string `yaml:"review_model,omitempty"`
+	FixModel            string `yaml:"fix_model,omitempty"`
+	Effort              string `yaml:"effort,omitempty"`
+	PlanEffort          string `yaml:"plan_effort,omitempty"`
+	CodeEffort          string `yaml:"code_effort,omitempty"`
+	ReviewEffort        string `yaml:"review_effort,omitempty"`
+	FixEffort           string `yaml:"fix_effort,omitempty"`
+	MaxReviewIterations int    `yaml:"max_review_iterations"`
 
 	// DeferredACs selects the review policy for acceptance criteria the review
 	// agent classifies as `deferred` (provably post-merge). "allow" files a
@@ -251,6 +264,9 @@ func (p WorkspacePipelineDefaults) Validate() error {
 	if strings.TrimSpace(p.BaseBranch) == "" {
 		return fmt.Errorf("base_branch is required")
 	}
+	if err := validateFeatureBranches(p.FeatureBranches); err != nil {
+		return err
+	}
 	if p.MaxReviewIterations <= 0 {
 		return fmt.Errorf("max_review_iterations must be greater than 0")
 	}
@@ -356,6 +372,82 @@ func validateReleaseTagStrategy(strategy, bump, staticTag string) error {
 	default:
 		return fmt.Errorf("tag_strategy %q must be %q or %q", strategy, ReleaseTagStrategySemver, ReleaseTagStrategyStatic)
 	}
+}
+
+// ResolveBaseBranch selects the git branch a pipeline, handoff, or supervisor
+// run should target given an optional feature key and an optional explicit base
+// branch. Precedence (#84):
+//
+//  1. A non-empty explicit base branch always wins (caller override).
+//  2. Otherwise, a non-empty feature key resolves via FeatureBranches; an
+//     unknown key is an error so misconfiguration fails fast.
+//  3. Otherwise, the workspace BaseBranch default applies.
+func (p WorkspacePipelineDefaults) ResolveBaseBranch(featureKey, explicitBaseBranch string) (string, error) {
+	if branch := strings.TrimSpace(explicitBaseBranch); branch != "" {
+		return branch, nil
+	}
+	if key := strings.TrimSpace(featureKey); key != "" {
+		branch, ok := p.FeatureBranches[key]
+		if !ok {
+			return "", fmt.Errorf("unknown feature_branch key %q", key)
+		}
+		return strings.TrimSpace(branch), nil
+	}
+	return strings.TrimSpace(p.BaseBranch), nil
+}
+
+// validateFeatureBranches checks the optional feature_branches map: keys and
+// values must be non-empty, branch values must be valid git ref names, and no
+// two keys may map to the same branch value (case-sensitive).
+func validateFeatureBranches(branches map[string]string) error {
+	if len(branches) == 0 {
+		return nil
+	}
+	seenBranch := make(map[string]string, len(branches))
+	for key, branch := range branches {
+		if strings.TrimSpace(key) == "" {
+			return fmt.Errorf("feature_branches: key is required")
+		}
+		trimmed := strings.TrimSpace(branch)
+		if trimmed == "" {
+			return fmt.Errorf("feature_branches[%q]: branch is required", key)
+		}
+		if !isValidGitRefName(trimmed) {
+			return fmt.Errorf("feature_branches[%q]: %q is not a valid git ref name", key, branch)
+		}
+		if other, ok := seenBranch[trimmed]; ok {
+			return fmt.Errorf("feature_branches[%q]: branch %q is already mapped by key %q", key, trimmed, other)
+		}
+		seenBranch[trimmed] = key
+	}
+	return nil
+}
+
+// isValidGitRefName approximates the rules enforced by `git check-ref-format`
+// without shelling out to git (CI must stay green without network per
+// AGENTS.md). It is intentionally conservative.
+func isValidGitRefName(ref string) bool {
+	if ref == "" {
+		return false
+	}
+	if invalidGitRefChars.MatchString(ref) {
+		return false
+	}
+	if strings.Contains(ref, "..") || strings.Contains(ref, "@{") {
+		return false
+	}
+	if strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") || strings.Contains(ref, "//") {
+		return false
+	}
+	if strings.HasSuffix(ref, ".") || ref == "@" {
+		return false
+	}
+	for _, component := range strings.Split(ref, "/") {
+		if component == "" || strings.HasPrefix(component, ".") || strings.HasSuffix(component, ".lock") {
+			return false
+		}
+	}
+	return true
 }
 
 func validateRepoName(field, repo string) error {

@@ -135,6 +135,132 @@ func TestWorkspaceRegistryValidation(t *testing.T) {
 	}
 }
 
+func TestParseWorkspaceRegistryFeatureBranches(t *testing.T) {
+	t.Parallel()
+
+	yaml := strings.Replace(validWorkspaceRegistryYAML,
+		"      base_branch: main\n",
+		"      base_branch: main\n      feature_branches:\n        agent-harness-v1: feature/agent-harness-v1\n",
+		1)
+	reg, err := ParseWorkspaceRegistry([]byte(yaml))
+	if err != nil {
+		t.Fatalf("ParseWorkspaceRegistry: %v", err)
+	}
+	got, err := reg.Workspace("verum")
+	if err != nil {
+		t.Fatalf("Workspace: %v", err)
+	}
+	if got.Pipeline.FeatureBranches["agent-harness-v1"] != "feature/agent-harness-v1" {
+		t.Fatalf("feature_branches = %#v", got.Pipeline.FeatureBranches)
+	}
+}
+
+func TestWorkspaceFeatureBranchesValidation(t *testing.T) {
+	t.Parallel()
+
+	withBranches := func(block string) string {
+		return strings.Replace(validWorkspaceRegistryYAML,
+			"      base_branch: main\n",
+			"      base_branch: main\n"+block,
+			1)
+	}
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name:    "empty branch value",
+			yaml:    withBranches("      feature_branches:\n        agent-harness-v1: \"\"\n"),
+			wantErr: "branch is required",
+		},
+		{
+			name:    "invalid git ref",
+			yaml:    withBranches("      feature_branches:\n        agent-harness-v1: \"feature/bad branch\"\n"),
+			wantErr: "not a valid git ref name",
+		},
+		{
+			name:    "duplicate branch value",
+			yaml:    withBranches("      feature_branches:\n        one: feature/x\n        two: feature/x\n"),
+			wantErr: "already mapped",
+		},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := ParseWorkspaceRegistry([]byte(tc.yaml))
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestWorkspacePipelineResolveBaseBranch(t *testing.T) {
+	t.Parallel()
+
+	p := WorkspacePipelineDefaults{
+		Provider:            ProviderCodex,
+		BaseBranch:          "main",
+		FeatureBranches:     map[string]string{"agent-harness-v1": "feature/agent-harness-v1"},
+		MaxReviewIterations: 3,
+	}
+
+	tests := []struct {
+		name       string
+		featureKey string
+		explicit   string
+		want       string
+		wantErr    string
+	}{
+		{name: "explicit wins over key", featureKey: "agent-harness-v1", explicit: "release/x", want: "release/x"},
+		{name: "explicit wins with no key", explicit: "release/x", want: "release/x"},
+		{name: "known key resolves", featureKey: "agent-harness-v1", want: "feature/agent-harness-v1"},
+		{name: "empty falls back to base", want: "main"},
+		{name: "unknown key errors", featureKey: "nope", wantErr: "unknown feature_branch key"},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := p.ResolveBaseBranch(tc.featureKey, tc.explicit)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolveBaseBranch: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("ResolveBaseBranch = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsValidGitRefName(t *testing.T) {
+	t.Parallel()
+
+	valid := []string{"feature/agent-harness-v1", "main", "release/1.2.x", "a/b/c"}
+	for _, ref := range valid {
+		if !isValidGitRefName(ref) {
+			t.Errorf("isValidGitRefName(%q) = false, want true", ref)
+		}
+	}
+	invalid := []string{"", "/leading", "trailing/", "a//b", "has space", "has..dots", "ends.lock", ".hidden/x", "a\\b", "ends.", "a~b", "a^b", "a:b", "a?b", "a*b", "a[b", "a@{b"}
+	for _, ref := range invalid {
+		if isValidGitRefName(ref) {
+			t.Errorf("isValidGitRefName(%q) = true, want false", ref)
+		}
+	}
+}
+
 func TestWorkspaceRegistryUnknownWorkspaceID(t *testing.T) {
 	t.Parallel()
 

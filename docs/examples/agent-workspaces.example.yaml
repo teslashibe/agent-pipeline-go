@@ -50,6 +50,14 @@ workspaces:
     pipeline:
       provider: codex
       base_branch: main
+      # Optional named feature branches for long-lived integration work. A run,
+      # handoff, or supervisor input can select one by key (feature_branch_key)
+      # so it targets the integration branch without overriding base_branch on
+      # every call. base_branch stays the mainline default; an explicit
+      # base_branch/expected_base_branch always wins. Branch values must be
+      # unique and valid git ref names.
+      feature_branches:
+        agent-harness-v1: feature/agent-harness-v1
       max_review_iterations: 3
     release:
       auto_release: false

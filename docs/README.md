@@ -56,6 +56,24 @@ Current design and observability surfaces that the operator path builds on:
   secrets, volume mounts, and release tag policy.
 - [`runtime-monitor.md`](./runtime-monitor.md) — the runtime monitor QA/runtime
   lane, RBAC contract, and safe `kubectl` allowlist.
+- [`platform-engineering-agent.md`](./platform-engineering-agent.md) — the
+  Platform Engineering agent: permission boundary (Git/SOPS/Cloudflare/
+  Kubernetes/Hetzner), the `k8s-control` bootstrap runbook, the secret-handling
+  contract, and the dry-run readiness checklist.
+
+## Planning workflows — outside the build pipeline
+
+These describe deliberately-invoked planning surfaces that sit **outside** the
+automatic build pipeline. They are separated from the operator/pipeline buckets
+on purpose: they are not lanes, not QA gates, and cannot start implementation.
+
+- [`roadmap-agent.md`](./roadmap-agent.md) — the **roadmap agent**: a manually
+  invoked long-horizon planning workflow that turns product direction into
+  roadmap options and candidate ticket drafts. It is explicitly outside the
+  pipeline, cannot apply `agent:ready-for-dev`, and cannot start work; approved
+  output flows into the normal scoping funnel. See
+  [`examples/roadmap-invocation.example.md`](./examples/roadmap-invocation.example.md)
+  for a worked manual-invocation example.
 
 ## Historical specs — traceability, not source of truth
 
@@ -80,7 +98,12 @@ and removable; Slack is deferred until the core is stable.
   audit, the CLI/skill replacement mapping, the explicit non-goals, and the
   CI-enforced isolation boundary that lets the core build and run without MCP.
 - [`slack-production-install.md`](./slack-production-install.md) — **Deferred
-  (Slack).** The (deferred) Slack app setup and install runbook.
+  (Slack).** The (deferred) Slack app setup and install runbook (v1 single app).
+- [`slack-persona-bots-v2.md`](./slack-persona-bots-v2.md) — **Deferred (Slack).**
+  v2.0.0 evaluation of individual mentionable persona bots (`@Scope Cat`, …) vs.
+  the v1 single-app path; architecture comparison, migration/rollback plans, and
+  the build contract, gated by a decision. Checked-in persona app manifest
+  templates live in [`examples/slack-manifests/`](./examples/slack-manifests/).
 - [`deploy-readiness.md`](./deploy-readiness.md) — **Deferred (Slack).**
   Pre-deploy / pre-Slack-install readiness checklist.
 - [`intake-github-action.md`](./intake-github-action.md) — **Deferred (Slack).**

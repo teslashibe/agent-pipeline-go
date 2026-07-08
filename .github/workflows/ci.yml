@@ -21,10 +21,8 @@ jobs:
       - name: test
         run: go test ./...
       - name: test-race
-        # Non-blocking: #190 synchronized most harness waiters on the pipeline
-        # goroutine's done channel, but the no-push/failure subtest
-        # (TestSlackToDoneHarnessFailureAndRetryPaths func3) still races under
-        # -race. Keep surfacing races loudly; flip back to blocking once that
-        # path is covered too.
+        # Non-blocking (steady state): slack/live-harness waiter races under
+        # -race in test-only code; product code is unaffected. Surfaces races
+        # in logs without wedging releases. Re-enable blocking after the fix.
         continue-on-error: true
-        run: go test -race ./...
+        run: go test -race -count=5 ./...

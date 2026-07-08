@@ -14,7 +14,13 @@ const (
 	IntakeRoleReviewAgent    = "review_agent"
 	IntakeRoleReleaseAgent   = "release_agent"
 	IntakeRolePlatformAgent  = "platform_agent"
-	IntakeRoleSupervisor     = "supervisor"
+	// IntakeRolePlatformEngineeringAgent owns infrastructure setup and runtime
+	// operations: k8s-control bootstrap, SOPS-encrypted secrets, Cloudflare DNS,
+	// Kubernetes health, and (when explicitly authorized) Hetzner resource work.
+	// It is distinct from IntakeRolePlatformAgent, which only surfaces
+	// deploy/runtime status inside the release flow.
+	IntakeRolePlatformEngineeringAgent = "platform_engineering_agent"
+	IntakeRoleSupervisor               = "supervisor"
 )
 
 type SlackActor struct {

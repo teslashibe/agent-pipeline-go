@@ -18,13 +18,15 @@ GitHub issue/PR IDs, pipeline IDs, action IDs, and actor mappings.
 
 > Future Slack persona exploration (Scope Cat / Pipeline Cat / Review Cat and the
 > rest of the display-identity model below) is tracked as future work in
-> [issue #78](https://github.com/teslashibe/agent-pipeline-go/issues/78). It is not
+> [issue #78](https://github.com/teslashibe/agent-pipeline-go/issues/78) and
+> scoped in [`slack-persona-bots-v2.md`](./slack-persona-bots-v2.md) (v2
+> individual mentionable persona bots vs. this v1 single-app path). It is not
 > immediate core work and does not block CLI/Git/Cursor hardening.
 
 Agent Pipeline keeps conversations trackable by creating or reusing one Slack
 thread per GitHub issue. Scope Cat creates or resumes that issue thread at the
-top of funnel; Pipeline Cat, Review Cat, Release Cat, Platform Cat, and
-Supervisor Cat post later updates into that same thread.
+top of funnel; Pipeline Cat, Review Cat, Release Cat, Platform Cat, Platform
+Engineering Cat, and Supervisor Cat post later updates into that same thread.
 
 Persisted state records:
 
@@ -58,6 +60,7 @@ Recommended initial personas:
 | `review_agent` | Review Cat | Review verdicts and fix-loop summaries. |
 | `release_agent` | Release Cat | Tag/release handoff and deployment status. |
 | `platform_agent` | Platform Cat | Runtime, deploy, and infrastructure status. |
+| `platform_engineering_agent` | Platform Engineering Cat | Infra setup and runtime operations: k8s-control bootstrap, SOPS secrets, Cloudflare DNS, Kubernetes health, and Hetzner resource work. See [`platform-engineering-agent.md`](./platform-engineering-agent.md). |
 | `ui_review_agent` | UI Cat | Dashboard and Slack-facing UI review. |
 | `live_harness_agent` | Harness Cat | Slack-to-done E2E harness validation. |
 | `backend_test_agent` | Backend Cat | Service/state-machine/backend validation. |
@@ -319,3 +322,10 @@ agent/persona attribution in messages and audit state.
 It is not the same as having nine independent Slack users. If separate member
 identities become necessary, add separate Slack apps/bots per agent persona and
 extend the Slack client config to select bot tokens per internal role.
+
+The v2 evaluation of individual mentionable persona bots — including why literal
+`@Scope Cat` mentions require a real bot user/app rather than only
+`chat:write.customize`, the multi-token config shape, per-app request routing,
+and the migration/rollback plans — is scoped in
+[`slack-persona-bots-v2.md`](./slack-persona-bots-v2.md), with checked-in per-persona
+app manifest templates in [`examples/slack-manifests/`](./examples/slack-manifests/).
