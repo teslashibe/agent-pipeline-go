@@ -38,6 +38,10 @@ boundary.
   `PASS`/`PASS WITH RISKS`/`FAIL` report before merge/tag/release.
 - For live pipeline operation, read the project Cursor skill at
   [`.cursor/skills/agent-pipeline-supervisor/SKILL.md`](./.cursor/skills/agent-pipeline-supervisor/SKILL.md).
+- The roadmap planning workflow
+  ([`docs/roadmap-agent.md`](./docs/roadmap-agent.md)) is a deliberate,
+  manually-invoked planning surface that is explicitly **outside** the automatic
+  pipeline — it cannot apply `agent:ready-for-dev` or start implementation.
 - For full operator commands and recovery details, read
   [`docs/issue-stack-supervisor-runbook.md`](./docs/issue-stack-supervisor-runbook.md).
 
