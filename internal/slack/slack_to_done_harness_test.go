@@ -21,6 +21,7 @@ import (
 // waitHarnessPipeline, letting the harness avoid naming the unexported core type.
 type harnessPipelineStore interface {
 	Get(id string) (*PipelineState, bool)
+	Done(id string) (<-chan struct{}, bool)
 }
 
 func TestSlackToDoneHarnessSingleRepoVerumFlow(t *testing.T) {
@@ -813,24 +814,29 @@ func runHarnessCmd(t *testing.T, dir, name string, args ...string) {
 
 func waitHarnessPipeline(t *testing.T, store harnessPipelineStore, id string) *PipelineState {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	var terminal *PipelineState
-	for time.Now().Before(deadline) {
-		state, ok := store.Get(id)
-		if ok && state.Status != PipelineStatusRunning {
-			terminal = state
-			if harnessWorktreeRemoved(state) {
-				return state
-			}
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Block on the pipeline goroutine's actual exit (done channel) rather than
+	// polling observable terminal state. This establishes a happens-before edge
+	// so every write the goroutine made — including the fake I/O doubles and the
+	// deferred worktree removal — is published before the test reads them or its
+	// deferred stub-restores swap the shared globals (#190).
+	done, ok := store.Done(id)
+	if !ok {
+		t.Fatalf("pipeline %s not found in store", id)
 	}
-	state, _ := store.Get(id)
-	if terminal != nil {
-		t.Fatalf("pipeline %s finished but worktree cleanup did not complete: %#v", id, terminal)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		state, _ := store.Get(id)
+		t.Fatalf("pipeline %s did not finish: %#v", id, state)
 	}
-	t.Fatalf("pipeline %s did not finish: %#v", id, state)
-	return nil
+	state, ok := store.Get(id)
+	if !ok {
+		t.Fatalf("pipeline %s not found after completion", id)
+	}
+	if !harnessWorktreeRemoved(state) {
+		t.Fatalf("pipeline %s finished but worktree cleanup did not complete: %#v", id, state)
+	}
+	return state
 }
 
 func harnessWorktreeParent(t *testing.T) string {

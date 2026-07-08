@@ -173,6 +173,33 @@ func TestRunReviewStageRecoversProseBeforeJSONWithoutRetry(t *testing.T) {
 	}
 }
 
+func TestRunReviewStageRecoversCodexPromptEchoWithoutRetry(t *testing.T) {
+	t.Parallel()
+
+	// End-to-end: a verbose Codex output that echoes the whole review prompt plus a
+	// session header and closes with the real verdict parses on the first attempt,
+	// so a clean PR is never routed to the strict retry or manual_review (#187).
+	issue := &Issue{Number: 187, Title: "verbose echo", Body: "body"}
+	promptEcho := buildReviewPrompt("owner/repo", issue, "the plan", "the diff", nil, 1)
+	trailing := validReviewVerdictJSON("clean and CI green", true)
+	out := "OpenAI Codex v0.141.0\n--------\nmodel: gpt-5.5\n--------\n" + promptEcho + "\n\ncodex\n" + trailing
+	agent := &fakeReviewAgent{outputs: []string{out}}
+	res, err := runReviewStage(context.Background(), PipelineConfig{Provider: ProviderCodex}, agent, "review prompt", t.TempDir())
+	if err != nil {
+		t.Fatalf("runReviewStage: %v", err)
+	}
+	if len(agent.prompts) != 1 {
+		t.Fatalf("calls = %d, want 1 (no strict retry)", len(agent.prompts))
+	}
+	v, err := parseReviewVerdictResult(res)
+	if err != nil {
+		t.Fatalf("parse result: %v", err)
+	}
+	if !v.AllMet || v.Summary != "clean and CI green" {
+		t.Fatalf("verdict = %#v", v)
+	}
+}
+
 func TestRunReviewStageOversizedProseOnlyFails(t *testing.T) {
 	t.Parallel()
 
