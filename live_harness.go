@@ -713,23 +713,29 @@ func gitLiveHarness(dir string, args ...string) error {
 }
 
 func waitLiveHarnessPipeline(store *pipelineStore, id string, timeout time.Duration) (*PipelineState, error) {
-	deadline := time.Now().Add(timeout)
-	var terminal *PipelineState
-	for time.Now().Before(deadline) {
-		state, ok := store.Get(id)
-		if ok && state.Status != PipelineStatusRunning {
-			terminal = state
-			if liveHarnessWorktreeRemoved(state) {
-				return state, nil
-			}
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Block on the pipeline goroutine's actual exit (done channel) rather than
+	// polling observable terminal state, so every write the goroutine made —
+	// including the fake I/O doubles and the deferred worktree removal — is
+	// published before we read the final state or the deferred stub-restores
+	// swap the shared globals (#190).
+	done, ok := store.Done(id)
+	if !ok {
+		return nil, fmt.Errorf("pipeline %s not found in store", id)
 	}
-	state, _ := store.Get(id)
-	if terminal != nil {
-		return nil, fmt.Errorf("pipeline %s finished but worktree cleanup did not complete: %#v", id, terminal)
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		state, _ := store.Get(id)
+		return nil, fmt.Errorf("pipeline %s did not finish: %#v", id, state)
 	}
-	return nil, fmt.Errorf("pipeline %s did not finish: %#v", id, state)
+	state, ok := store.Get(id)
+	if !ok {
+		return nil, fmt.Errorf("pipeline %s not found after completion", id)
+	}
+	if !liveHarnessWorktreeRemoved(state) {
+		return nil, fmt.Errorf("pipeline %s finished but worktree cleanup did not complete: %#v", id, state)
+	}
+	return state, nil
 }
 
 func liveHarnessWorktreeRemoved(state *PipelineState) bool {
