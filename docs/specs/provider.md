@@ -84,12 +84,32 @@ feed `modelForStage`/`effortForStage` at runtime.
 | `AGENT_STACK_REVIEW_EFFORT` | `ReviewEffort` |
 | `AGENT_STACK_FIX_EFFORT` | `FixEffort` |
 | `AGENT_STACK_MAX_REVIEW_ITERATIONS` | `MaxReviewIterations` (via `parsePositiveInt`) |
+| `AGENT_STACK_PROVIDERS_FAILOVER` | `ProviderFailover` (comma-split chain) |
+| `AGENT_STACK_ON_SESSION_LIMIT` | `OnSessionLimit` (`sleep` \| `failover`) |
 
 This propagation landed in commits `dfa7746` / `c083b9f` (tests at
 `issue_stack_supervisor_test.go:1054+`). Other `AGENT_STACK_*` vars are unrelated
 to model/effort: `AGENT_STACK_TIMEOUT_SECONDS` (per-call bound, default 5s,
 `cmd/agent-stack/main.go:279`) and `AGENT_STACK_STATE_DIR`
 (`cmd/agent-stack/cleanup.go:60`).
+
+## Rate-limit vs session-limit classification
+
+`runAgentStageOnce` (`provider.go`) inspects each stage's output/error and maps a
+provider limit onto one of two sentinels, checked in this order:
+
+1. `ErrSessionLimited` — a longer session / usage / weekly quota, detected by
+   `IsSessionLimitError` (e.g. "usage limit resets available …", "session limit",
+   "weekly limit"). Classified `session-limit`.
+2. `ErrRateLimited` — a short rate limit / overload, detected by
+   `IsRateLimitError` (429, "too many requests", "overloaded"). Classified
+   `rate-limit`.
+
+Session detection runs first because the rate-limit heuristic already matches
+"usage limit"/"resets"; the session detector is strictly more specific. Both are
+retryable; they differ in the wait strategy and in whether a stage fails over to
+another provider — see
+[`retry-strategy.md`](./retry-strategy.md#stage-level-provider-failover) (#200).
 
 ## CI invariant
 

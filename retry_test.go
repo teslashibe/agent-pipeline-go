@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -18,6 +19,10 @@ func TestClassifyErrorBoundaries(t *testing.T) {
 		{"rate-limit sentinel", fmt.Errorf("wrap: %w", ErrRateLimited), ClassRateLimit},
 		{"rate-limit string", errors.New("HTTP 429 too many requests"), ClassRateLimit},
 		{"overloaded string", errors.New("provider overloaded, slow down"), ClassRateLimit},
+		{"session-limit sentinel", fmt.Errorf("wrap: %w", ErrSessionLimited), ClassSessionLimit},
+		{"session-limit usage resets", errors.New("You've hit your usage limit. usage limit resets available at 9am"), ClassSessionLimit},
+		{"session-limit weekly", errors.New("claude: weekly limit reached, try later"), ClassSessionLimit},
+		{"plain 429 stays rate-limit", errors.New("429 slow down"), ClassRateLimit},
 		{"verdict sentinel deterministic", fmt.Errorf("x: %w", ErrReviewVerdictInvalid), ClassDeterministic},
 		{"auth not logged in", errors.New("claude: not logged in"), ClassAuth},
 		{"auth 401", errors.New("request failed: 401 unauthorized"), ClassAuth},
@@ -36,6 +41,7 @@ func TestClassifyErrorBoundaries(t *testing.T) {
 func TestErrorClassRetryable(t *testing.T) {
 	retryable := map[ErrorClass]bool{
 		ClassRateLimit:     true,
+		ClassSessionLimit:  true,
 		ClassTransient:     true,
 		ClassUnknown:       true,
 		ClassDeterministic: false,
@@ -45,6 +51,58 @@ func TestErrorClassRetryable(t *testing.T) {
 		if got := class.Retryable(); got != want {
 			t.Errorf("%s.Retryable() = %v, want %v", class, got, want)
 		}
+	}
+}
+
+func TestClassSessionLimitString(t *testing.T) {
+	if got := ClassSessionLimit.String(); got != "session-limit" {
+		t.Fatalf("ClassSessionLimit.String() = %q, want session-limit", got)
+	}
+}
+
+func TestParseSessionLimitReset(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want time.Duration
+		ok   bool
+	}{
+		{"usage limit resets in 3h 12m", 3*time.Hour + 12*time.Minute, true},
+		{"resets in 2 hours 30 minutes", 2*time.Hour + 30*time.Minute, true},
+		{"weekly limit; resets in 45 minutes", 45 * time.Minute, true},
+		{"resets in 5h", 5 * time.Hour, true},
+		{"usage limit reached, contact support", 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.msg, func(t *testing.T) {
+			got, ok := parseSessionLimitReset(tc.msg)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("parseSessionLimitReset(%q) = (%s, %v), want (%s, %v)", tc.msg, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+// TestClassifyErrorInjectedSessionLimit proves the classification seam can flow
+// a distinct session-limit class through the retry loop (AC1): an injected
+// classifier that returns ClassSessionLimit keeps the error retryable while a
+// deterministic verdict stops immediately.
+func TestClassifyErrorInjectedSessionLimit(t *testing.T) {
+	orig := ClassifyError
+	defer func() { ClassifyError = orig }()
+	ClassifyError = func(err error) ErrorClass {
+		if strings.Contains(err.Error(), "session") {
+			return ClassSessionLimit
+		}
+		return ClassDeterministic
+	}
+	p := RetryPolicy{MaxRetries: 2, BaseDelay: time.Nanosecond, MaxDelay: time.Nanosecond, Rand: func() float64 { return 0 }}
+	calls := 0
+	_ = p.RunWithRetry(context.Background(), "t", func() error {
+		calls++
+		return errors.New("session limit hit")
+	}, nil)
+	if calls != 3 {
+		t.Fatalf("session-limit retried %d times, want 3 (initial + 2)", calls)
 	}
 }
 

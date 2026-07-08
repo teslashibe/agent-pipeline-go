@@ -292,8 +292,8 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			if cancelled() {
 				return
 			}
-			if errors.Is(err, ErrRateLimited) {
-				pause("plan", fmt.Sprintf("plan run rate-limited: %v", err))
+			if reason, ok := limitPauseReason("plan run", err); ok {
+				pause("plan", reason)
 				return
 			}
 			fail("plan", classifiedReason("plan run", err))
@@ -326,8 +326,8 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			if cancelled() {
 				return
 			}
-			if errors.Is(err, ErrRateLimited) {
-				pause("code", fmt.Sprintf("code run rate-limited: %v", err))
+			if reason, ok := limitPauseReason("code run", err); ok {
+				pause("code", reason)
 				return
 			}
 			fail("code", classifiedReason("code run", err))
@@ -418,8 +418,8 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			if cancelled() {
 				return
 			}
-			if errors.Is(err, ErrRateLimited) {
-				pause("review", fmt.Sprintf("review run (iter %d) rate-limited: %v", iter, err))
+			if reason, ok := limitPauseReason(fmt.Sprintf("review run (iter %d)", iter), err); ok {
+				pause("review", reason)
 				return
 			}
 			if errors.Is(err, ErrReviewVerdictInvalid) {
@@ -518,8 +518,8 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			if cancelled() {
 				return
 			}
-			if errors.Is(err, ErrRateLimited) {
-				pause("fix", fmt.Sprintf("fix run (iter %d) rate-limited: %v", iter, err))
+			if reason, ok := limitPauseReason(fmt.Sprintf("fix run (iter %d)", iter), err); ok {
+				pause("fix", reason)
 				return
 			}
 			fail("fix", classifiedReason(fmt.Sprintf("fix run (iter %d)", iter), err))
@@ -535,9 +535,49 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	fail("review", "review loop exited unexpectedly")
 }
 
-// runStage runs one provider invocation with the stage timeout and registers
-// a kill func on the store so Cancel() can terminate it.
+// runStage runs a stage across the provider failover chain. The primary
+// provider (cfg.Provider) plus cfg.ProviderFailover form an ordered candidate
+// list. Each candidate runs the full retry loop (runStageOnProvider); on a
+// rate/session-limit-classified failure — and only when cfg.OnSessionLimit is
+// "failover" and another candidate remains — the stage switches to the next
+// provider (the fresh worktree stays; only the agent CLI changes), recording an
+// audit event naming both providers. Deterministic/auth failures never fail
+// over, and in sleep mode a limit surfaces so the caller pauses reset-aware (#200).
 func runStage(ctx context.Context, cfg PipelineConfig, store *pipelineStore, pid, stage, workDir, prompt string) (*StageResult, error) {
+	candidates := stageProviderCandidates(cfg)
+	failover := strings.EqualFold(strings.TrimSpace(cfg.OnSessionLimit), SupervisorOnSessionLimitFailover)
+
+	var res *StageResult
+	var err error
+	for i, candidate := range candidates {
+		attemptCfg := cfg
+		attemptCfg.Provider = candidate
+		res, err = runStageOnProvider(ctx, attemptCfg, store, pid, stage, workDir, prompt)
+		if err == nil {
+			return res, nil
+		}
+		class := ClassifyError(err)
+		// Deterministic/auth (and any non-limit) failures never fail over.
+		if class != ClassRateLimit && class != ClassSessionLimit {
+			return res, err
+		}
+		// Rate/session-limited: fail over only when enabled and a next candidate
+		// remains; otherwise surface so the caller pauses (sleep mode).
+		if failover && i < len(candidates)-1 {
+			recordProviderFailoverEvent(store, pid, stage, candidate, candidates[i+1], err)
+			log.Printf("pipeline %s: stage %s provider %s hit %s; failing over to %s",
+				pid, stage, candidate, class, candidates[i+1])
+			continue
+		}
+		return res, err
+	}
+	return res, err
+}
+
+// runStageOnProvider runs one provider's stage invocation with the stage
+// timeout and the capped-backoff retry loop, registering a kill func on the
+// store so Cancel() can terminate the in-flight subprocess.
+func runStageOnProvider(ctx context.Context, cfg PipelineConfig, store *pipelineStore, pid, stage, workDir, prompt string) (*StageResult, error) {
 	stageCtx, cancel := context.WithTimeout(ctx, cfg.StageTimeout)
 	defer cancel()
 
@@ -560,9 +600,10 @@ func runStage(ctx context.Context, cfg PipelineConfig, store *pipelineStore, pid
 	}
 
 	// Retry loop: classify provider failures and retry only retryable classes
-	// (rate-limit / transient) with capped exponential backoff plus full jitter
-	// so parallel stack nodes do not retry in lockstep. Deterministic and auth
-	// failures surface immediately. See retry.go for the taxonomy.
+	// (rate-limit / session-limit / transient) with capped exponential backoff
+	// plus full jitter so parallel stack nodes do not retry in lockstep.
+	// Deterministic and auth failures surface immediately. See retry.go for the
+	// taxonomy.
 	policy := retryPolicyFromConfig(cfg)
 	var res *StageResult
 	err := policy.RunWithRetry(ctx, fmt.Sprintf("pipeline %s: stage %s", pid, stage), func() error {
@@ -571,6 +612,64 @@ func runStage(ctx context.Context, cfg PipelineConfig, store *pipelineStore, pid
 		return e
 	}, log.Printf)
 	return res, err
+}
+
+// stageProviderCandidates builds the ordered, deduped provider candidate list
+// for a stage: the primary provider first, then each ProviderFailover entry.
+// Empty entries are skipped and names are canonicalized.
+func stageProviderCandidates(cfg PipelineConfig) []Provider {
+	candidates := make([]Provider, 0, len(cfg.ProviderFailover)+1)
+	seen := map[string]bool{}
+	add := func(p Provider) {
+		key := strings.TrimSpace(string(normalizeProvider(p)))
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		candidates = append(candidates, Provider(key))
+	}
+	add(cfg.Provider)
+	for _, p := range cfg.ProviderFailover {
+		add(p)
+	}
+	return candidates
+}
+
+// recordProviderFailoverEvent appends a pipeline.provider_failover audit event
+// naming the exhausted provider and the next one, so the failover is auditable
+// (#200). It is best-effort: with no store entry/state it is a no-op.
+func recordProviderFailoverEvent(store *pipelineStore, pid, stage string, from, to Provider, cause error) {
+	if store == nil {
+		return
+	}
+	store.mu.RLock()
+	entry := store.pipes[pid]
+	store.mu.RUnlock()
+	if entry == nil || entry.state == nil {
+		return
+	}
+	msg := fmt.Sprintf("stage %s provider %s hit %s; failing over to %s", stage, from, ClassifyError(cause), to)
+	store.mu.Lock()
+	recordPipelineEvent(entry.state, PipelineEventProviderFailover, msg, time.Now())
+	store.mu.Unlock()
+}
+
+// limitPauseReason builds the pause reason for a rate/session-limited stage
+// failure that is not being failed over. A session/usage limit is reset-aware:
+// when the CLI text carries a reset hint the message names the reset window so
+// an operator (or the resume tick) waits the right amount instead of the short
+// rate-limit backoff. It returns ok=false for non-limit errors (#200).
+func limitPauseReason(label string, err error) (string, bool) {
+	switch {
+	case errors.Is(err, ErrSessionLimited):
+		if d, ok := parseSessionLimitReset(err.Error()); ok {
+			return fmt.Sprintf("%s session-limited; resets in ~%s (wait for reset or enable provider failover): %v", label, d.Round(time.Minute), err), true
+		}
+		return fmt.Sprintf("%s session-limited; reset window unknown (wait for reset or enable provider failover): %v", label, err), true
+	case errors.Is(err, ErrRateLimited):
+		return fmt.Sprintf("%s rate-limited: %v", label, err), true
+	}
+	return "", false
 }
 
 // retryPolicyFromConfig maps the existing RateLimit* config knobs onto the

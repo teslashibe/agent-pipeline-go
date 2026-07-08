@@ -23,6 +23,7 @@ func clearPolicyEnv(t *testing.T) {
 		"AGENT_STACK_FINAL_PR_CLOSES_ISSUES",
 		"AGENT_STACK_FINAL_REVIEW_PROVIDER", "AGENT_STACK_FINAL_REVIEW_MODEL",
 		"AGENT_STACK_FINAL_REVIEW_TIMEOUT", "AGENT_STACK_FINAL_REVIEW_FAILOVER",
+		"AGENT_STACK_PROVIDERS_FAILOVER", "AGENT_STACK_ON_SESSION_LIMIT",
 	} {
 		t.Setenv(k, "")
 	}
@@ -61,6 +62,51 @@ func TestDefaultSupervisorPolicy(t *testing.T) {
 	}
 	if p.FinalReview.Model != "" || p.FinalReview.Timeout != "" || len(p.FinalReview.Failover) != 0 {
 		t.Errorf("final_review model/timeout/failover should default empty, got %+v", p.FinalReview)
+	}
+	// providers.failover defaults empty; on_session_limit defaults to sleep (#200).
+	if len(p.Providers.Failover) != 0 {
+		t.Errorf("providers.failover should default empty, got %#v", p.Providers.Failover)
+	}
+	if p.Providers.OnSessionLimit != DefaultOnSessionLimit {
+		t.Errorf("providers.on_session_limit default = %q, want %q", p.Providers.OnSessionLimit, DefaultOnSessionLimit)
+	}
+}
+
+func TestSupervisorPolicyProvidersFailoverFileAndEnv(t *testing.T) {
+	clearPolicyEnv(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.yaml")
+	yaml := `
+providers:
+  failover: [claude, codex, gemini]
+  on_session_limit: failover
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ResolveSupervisorPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Providers.Failover) != 3 || p.Providers.Failover[0] != "claude" || p.Providers.Failover[2] != "gemini" {
+		t.Fatalf("providers.failover from file = %#v, want [claude codex gemini]", p.Providers.Failover)
+	}
+	if p.Providers.OnSessionLimit != SupervisorOnSessionLimitFailover {
+		t.Fatalf("providers.on_session_limit from file = %q, want failover", p.Providers.OnSessionLimit)
+	}
+
+	// Env overlay wins over the file.
+	t.Setenv("AGENT_STACK_PROVIDERS_FAILOVER", "codex, gemini")
+	t.Setenv("AGENT_STACK_ON_SESSION_LIMIT", "sleep")
+	p, err = ResolveSupervisorPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Providers.Failover) != 2 || p.Providers.Failover[0] != "codex" || p.Providers.Failover[1] != "gemini" {
+		t.Fatalf("env providers.failover = %#v, want [codex gemini]", p.Providers.Failover)
+	}
+	if p.Providers.OnSessionLimit != SupervisorOnSessionLimitSleep {
+		t.Fatalf("env on_session_limit = %q, want sleep", p.Providers.OnSessionLimit)
 	}
 }
 

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -20,8 +22,14 @@ const (
 	// chance to recover, matching the historical "retry on rate limit only"
 	// behaviour's bias toward eventual progress.
 	ClassUnknown ErrorClass = iota
-	// ClassRateLimit is a provider rate-limit / overload / quota signal.
+	// ClassRateLimit is a short-lived provider rate-limit / overload signal that
+	// clears after a brief capped backoff.
 	ClassRateLimit
+	// ClassSessionLimit is a longer-lived session / usage / weekly quota signal
+	// (the CLIs emit "usage limit resets available …"). It is retryable, but the
+	// reset window is measured in hours, so it warrants a reset-aware wait or a
+	// failover to another provider rather than the short rate-limit backoff.
+	ClassSessionLimit
 	// ClassTransient is a recoverable non-rate-limit failure (network blip,
 	// timeout, temporary provider error).
 	ClassTransient
@@ -38,6 +46,8 @@ func (c ErrorClass) String() string {
 	switch c {
 	case ClassRateLimit:
 		return "rate-limit"
+	case ClassSessionLimit:
+		return "session-limit"
 	case ClassTransient:
 		return "transient"
 	case ClassDeterministic:
@@ -54,7 +64,7 @@ func (c ErrorClass) String() string {
 // deterministic and auth classes are terminal.
 func (c ErrorClass) Retryable() bool {
 	switch c {
-	case ClassRateLimit, ClassTransient, ClassUnknown:
+	case ClassRateLimit, ClassSessionLimit, ClassTransient, ClassUnknown:
 		return true
 	default:
 		return false
@@ -80,11 +90,21 @@ func classifyError(err error) ErrorClass {
 	if errors.Is(err, ErrReviewVerdictInvalid) {
 		return ClassDeterministic
 	}
+	// Session/usage-limit sentinel and heuristics are checked before the short
+	// rate-limit branch: the rate-limit heuristic already matches "usage limit"
+	// / "limit … resets", so session detection must win to classify a long
+	// reset-aware quota distinctly from a short overload (#200).
+	if errors.Is(err, ErrSessionLimited) {
+		return ClassSessionLimit
+	}
 	if errors.Is(err, ErrRateLimited) {
 		return ClassRateLimit
 	}
 
 	msg := err.Error()
+	if IsSessionLimitError(msg) {
+		return ClassSessionLimit
+	}
 	// Rate-limit heuristics (also covers wrapped provider output).
 	if IsRateLimitError("", msg) {
 		return ClassRateLimit
@@ -245,4 +265,40 @@ func (p RetryPolicy) RunWithRetry(ctx context.Context, label string, fn func() e
 // terminal failures surface their classification immediately.
 func classifiedReason(prefix string, err error) string {
 	return fmt.Sprintf("%s [%s]: %v", prefix, ClassifyError(err), err)
+}
+
+// sessionLimitResetHoursRe / sessionLimitResetMinutesRe extract the hour and
+// minute components of a "resets in 3h 12m" / "resets in 2 hours 30 minutes"
+// hint. They are matched independently so a partial hint (hours only, minutes
+// only) still yields a usable wait.
+var (
+	sessionLimitResetHoursRe   = regexp.MustCompile(`(\d+)\s*(?:h\b|hr|hrs|hour|hours)`)
+	sessionLimitResetMinutesRe = regexp.MustCompile(`(\d+)\s*(?:m\b|min|mins|minute|minutes)`)
+)
+
+// parseSessionLimitReset extracts a reset-hint duration from a session/usage
+// limit message so the sleep path can wait reset-aware instead of using the
+// short rate-limit backoff. It only parses messages that mention a reset, and
+// returns ok=false when no hour/minute hint is present, letting the caller fall
+// back to the capped backoff (#200).
+func parseSessionLimitReset(msg string) (time.Duration, bool) {
+	lower := strings.ToLower(msg)
+	if !strings.Contains(lower, "reset") {
+		return 0, false
+	}
+	var d time.Duration
+	if m := sessionLimitResetHoursRe.FindStringSubmatch(lower); m != nil {
+		if h, err := strconv.Atoi(m[1]); err == nil {
+			d += time.Duration(h) * time.Hour
+		}
+	}
+	if m := sessionLimitResetMinutesRe.FindStringSubmatch(lower); m != nil {
+		if min, err := strconv.Atoi(m[1]); err == nil {
+			d += time.Duration(min) * time.Minute
+		}
+	}
+	if d <= 0 {
+		return 0, false
+	}
+	return d, true
 }

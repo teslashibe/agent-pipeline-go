@@ -419,6 +419,11 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 		MaxReviewIterations: stack.Supervisor.Policy.Review.MaxIterations,
 		DeferredACs: firstNonEmptyIntake(strings.TrimSpace(s.DeferredACs),
 			strings.TrimSpace(stack.Supervisor.Policy.Review.DeferredACs)),
+		// Stage-level provider failover chain and session-limit behaviour so a
+		// Claude weekly/session cap fails the coding stages over instead of
+		// stalling the node (#200).
+		ProviderFailover: stackProvidersFailover(stack.Supervisor.Policy.Providers.Failover),
+		OnSessionLimit:   strings.TrimSpace(stack.Supervisor.Policy.Providers.OnSessionLimit),
 	}
 	return applyIssueStackPipelineEnv(cfg)
 }
@@ -586,7 +591,25 @@ func applyIssueStackPipelineEnv(cfg PipelineConfig) PipelineConfig {
 	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_DEFERRED_ACS")); v != "" {
 		cfg.DeferredACs = v
 	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_PROVIDERS_FAILOVER")); v != "" {
+		cfg.ProviderFailover = stackProvidersFailover(strings.Split(v, ","))
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_ON_SESSION_LIMIT")); v != "" {
+		cfg.OnSessionLimit = v
+	}
 	return cfg
+}
+
+// stackProvidersFailover converts policy/env provider names into the typed
+// failover chain, dropping empty entries (#200).
+func stackProvidersFailover(names []string) []Provider {
+	out := make([]Provider, 0, len(names))
+	for _, n := range names {
+		if trimmed := strings.TrimSpace(n); trimmed != "" {
+			out = append(out, Provider(trimmed))
+		}
+	}
+	return out
 }
 
 func parsePositiveInt(raw string) (int, error) {

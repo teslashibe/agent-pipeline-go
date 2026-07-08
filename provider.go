@@ -37,6 +37,13 @@ type StageResult struct {
 }
 
 var ErrRateLimited = errors.New("agent: rate limited")
+
+// ErrSessionLimited marks a longer-lived session / usage / weekly quota limit
+// (distinct from the short-lived ErrRateLimited). The CLIs emit wording like
+// "usage limit resets available …"; such a limit warrants a reset-aware wait or
+// a failover to another provider rather than the short rate-limit backoff (#200).
+var ErrSessionLimited = errors.New("agent: session/usage limit")
+
 var ErrReviewVerdictInvalid = errors.New("agent: invalid review verdict")
 
 func BuildAgent(p Provider, model string, mode StageMode) (codegen.Agent, []codegen.RunOption, error) {
@@ -280,12 +287,20 @@ func runAgentStageOnce(ctx context.Context, cfg PipelineConfig, agent codegen.Ag
 	out := strings.TrimSpace(res.Output)
 	sr := &StageResult{Result: out, Output: res.Output, ExitCode: res.ExitCode}
 	if err != nil {
+		// Session/usage-limit is checked before the short rate-limit signal so a
+		// long reset-aware quota classifies distinctly (#200).
+		if IsSessionLimitError(res.Output, err.Error()) {
+			return sr, fmt.Errorf("%w: %s", ErrSessionLimited, truncate(res.Output+" "+err.Error(), 300))
+		}
 		if IsRateLimitError(cfg.Provider, res.Output, err.Error()) {
 			return sr, fmt.Errorf("%w: %s", ErrRateLimited, truncate(res.Output+" "+err.Error(), 300))
 		}
 		return sr, err
 	}
 	if res.ExitCode != 0 {
+		if IsSessionLimitError(res.Output) {
+			return sr, fmt.Errorf("%w: %s", ErrSessionLimited, truncate(res.Output, 300))
+		}
 		if IsRateLimitError(cfg.Provider, res.Output) {
 			return sr, fmt.Errorf("%w: %s", ErrRateLimited, truncate(res.Output, 300))
 		}
@@ -313,6 +328,31 @@ func IsRateLimitError(_ Provider, outputs ...string) bool {
 			strings.Contains(lower, "limit. resets") ||
 			(strings.Contains(lower, "limit") && strings.Contains(lower, "resets")) {
 			return true
+		}
+	}
+	return false
+}
+
+// IsSessionLimitError reports whether any output looks like a longer-lived
+// session / usage / weekly quota limit (as opposed to a short-lived rate
+// limit). The CLIs emit wording such as "usage limit resets available …",
+// "session limit reached", or "weekly limit". Callers classify these as
+// ClassSessionLimit so they get a reset-aware wait or a provider failover (#200).
+func IsSessionLimitError(outputs ...string) bool {
+	for _, s := range outputs {
+		lower := strings.ToLower(s)
+		for _, needle := range []string{
+			"usage limit reset",
+			"usage limit reached",
+			"usage limit resets available",
+			"session limit",
+			"weekly limit",
+			"limit resets available",
+			"resets available",
+		} {
+			if strings.Contains(lower, needle) {
+				return true
+			}
 		}
 	}
 	return false
