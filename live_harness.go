@@ -171,6 +171,10 @@ func runLiveHarnessFixture(ctx context.Context, cfg LiveHarnessConfig, report QA
 	if err := pipelineDisk.EnsureDir(); err != nil {
 		return liveHarnessFailed(report, "Create pipeline disk store", err)
 	}
+	worktreeParent := filepath.Join(targetStateDir, "worktrees")
+	if err := os.MkdirAll(worktreeParent, 0o755); err != nil {
+		return liveHarnessFailed(report, "Create fixture worktree parent", err)
+	}
 	intakeStore := NewIntakeDiskStoreAt(filepath.Join(targetStateDir, "intake"))
 	slack := &liveHarnessSlack{thread: SlackThreadRef{
 		TeamID:    "T123",
@@ -218,7 +222,7 @@ func runLiveHarnessFixture(ctx context.Context, cfg LiveHarnessConfig, report QA
 
 	starter := PipelineStarterFunc(func(ctx context.Context, pcfg PipelineConfig) (string, error) {
 		pcfg.RepoDir = repoDir
-		pcfg.WorktreeParent = filepath.Join(targetStateDir, "worktrees")
+		pcfg.WorktreeParent = worktreeParent
 		pcfg.RemoveWorktree = true
 		store := NewPipelineStore()
 		started, err := RunPipeline(ctx, NewGH("fake-gh"), pcfg, store)
@@ -246,7 +250,7 @@ func runLiveHarnessFixture(ctx context.Context, cfg LiveHarnessConfig, report QA
 		Actor:          liveHarnessRunner(),
 		Workspace:      &workspace,
 		RepoDir:        repoDir,
-		WorktreeParent: filepath.Join(targetStateDir, "worktrees"),
+		WorktreeParent: worktreeParent,
 	})
 	if err != nil {
 		return liveHarnessFailed(report, "Start pipeline handoff", err)
@@ -710,15 +714,32 @@ func gitLiveHarness(dir string, args ...string) error {
 
 func waitLiveHarnessPipeline(store *pipelineStore, id string, timeout time.Duration) (*PipelineState, error) {
 	deadline := time.Now().Add(timeout)
+	var terminal *PipelineState
 	for time.Now().Before(deadline) {
 		state, ok := store.Get(id)
 		if ok && state.Status != PipelineStatusRunning {
-			return state, nil
+			terminal = state
+			if liveHarnessWorktreeRemoved(state) {
+				return state, nil
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	state, _ := store.Get(id)
+	if terminal != nil {
+		return nil, fmt.Errorf("pipeline %s finished but worktree cleanup did not complete: %#v", id, terminal)
+	}
 	return nil, fmt.Errorf("pipeline %s did not finish: %#v", id, state)
+}
+
+func liveHarnessWorktreeRemoved(state *PipelineState) bool {
+	if state == nil || state.WorktreePath == "" {
+		return true
+	}
+	if _, err := os.Stat(state.WorktreePath); os.IsNotExist(err) {
+		return true
+	}
+	return false
 }
 
 func liveHarnessWorkspace(app, primary string, deps []string) Workspace {

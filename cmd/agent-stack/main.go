@@ -23,6 +23,7 @@ type stackService interface {
 	Cancel(context.Context, string, string) (stack.IssueStackCancelResult, error)
 	AcceptResidualRisk(context.Context, stack.IssueStackAcceptResidualRequest) (stack.IssueStackAcceptResidualResult, error)
 	Reconcile(context.Context, string) (stack.IssueStackReconcileResult, error)
+	FixHandoff(context.Context, stack.IssueStackFixHandoffRequest) (stack.IssueStackFixHandoffResult, error)
 }
 
 type serviceFactory func(stateDir string) stackService

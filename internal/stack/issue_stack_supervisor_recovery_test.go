@@ -352,7 +352,7 @@ func issueStackSupervisorFixture(t *testing.T, now time.Time) *IssueStack {
 		t.Fatalf("NewIssueStack: %v", err)
 	}
 	stack.Provider = ProviderCodex
-	attachIssueStackPipelineConfigs(stack, ProviderCodex)
+	attachIssueStackPipelineConfigs(stack, ProviderCodex, false)
 	return stack
 }
 
@@ -431,6 +431,14 @@ func (r *mutablePipelineStateReader) ReadState(id string) (*PipelineState, bool)
 	return state, ok
 }
 
+func (r *mutablePipelineStateReader) WriteState(state *PipelineState, _ int) error {
+	if r.states == nil {
+		r.states = make(map[string]*PipelineState)
+	}
+	r.states[state.ID] = state
+	return nil
+}
+
 type fakeIssueStackBranchManager struct {
 	calls []string
 }
@@ -463,6 +471,8 @@ type fakeIssueStackGitHub struct {
 	deleteBranchErr   error
 	updateBranchCalls []int
 	updateBranchErr   error
+	compares          map[string]*BranchCompare
+	compareErr        error
 }
 
 func (f *fakeIssueStackGitHub) UpdatePullRequestBranch(_ context.Context, _ string, number int) error {
@@ -541,6 +551,16 @@ func (f *fakeIssueStackGitHub) MergePullRequest(_ context.Context, _ string, num
 		return &IssueStackMergeEvidence{Merged: true, PRNumber: number}, nil
 	}
 	return f.merges[number], nil
+}
+
+func (f *fakeIssueStackGitHub) CompareBranch(_ context.Context, _ string, branch, base string) (*BranchCompare, error) {
+	if f.compareErr != nil {
+		return nil, f.compareErr
+	}
+	if f.compares == nil {
+		return &BranchCompare{}, nil
+	}
+	return f.compares[branch+":"+base], nil
 }
 
 type workerCall struct {

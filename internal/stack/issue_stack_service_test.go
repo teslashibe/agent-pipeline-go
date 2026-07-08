@@ -52,6 +52,27 @@ func TestIssueStackServiceSubmitPersistsSupervisorPolicy(t *testing.T) {
 	}
 }
 
+func TestIssueStackServiceSubmitPersistsAutoCommitProviderChanges(t *testing.T) {
+	t.Setenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES", "true")
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	store := NewIssueStackDiskStoreAt(t.TempDir())
+	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
+
+	submitted, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		Repo:          "teslashibe/agent-pipeline-go",
+		BaseBranch:    "main",
+		FeatureBranch: "feature/auto-commit",
+		Issues:        []string{"teslashibe/agent-pipeline-go#1"},
+		Provider:      ProviderCodex,
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if got := submitted.State.Nodes[0].PipelineConfig; got == nil || !got.AutoCommitProviderChanges {
+		t.Fatalf("pipeline config auto-commit = %#v, want enabled", got)
+	}
+}
+
 func TestIssueStackServiceSubmitStatusCancel(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	store := NewIssueStackDiskStoreAt(t.TempDir())
@@ -214,6 +235,9 @@ func TestIssueStackServiceAcceptResidualRiskPersists(t *testing.T) {
 	}
 	if got := roundTrip.FinalValidation.Findings[0].Status; got != IssueStackFinalFindingAccepted {
 		t.Fatalf("finding status = %s, want accepted", got)
+	}
+	if roundTrip.FinalValidation.AcceptedResidualRisks[0].Signature == "" || roundTrip.FinalValidation.Findings[0].Signature == "" {
+		t.Fatalf("accepted residual signature missing: residual=%#v finding=%#v", roundTrip.FinalValidation.AcceptedResidualRisks[0], roundTrip.FinalValidation.Findings[0])
 	}
 }
 

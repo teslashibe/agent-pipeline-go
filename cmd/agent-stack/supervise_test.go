@@ -34,6 +34,9 @@ func (f *sequenceStackService) Cancel(context.Context, string, string) (stack.Is
 func (f *sequenceStackService) AcceptResidualRisk(context.Context, stack.IssueStackAcceptResidualRequest) (stack.IssueStackAcceptResidualResult, error) {
 	return stack.IssueStackAcceptResidualResult{}, nil
 }
+func (f *sequenceStackService) FixHandoff(context.Context, stack.IssueStackFixHandoffRequest) (stack.IssueStackFixHandoffResult, error) {
+	return stack.IssueStackFixHandoffResult{}, nil
+}
 
 func (f *sequenceStackService) Reconcile(_ context.Context, id string) (stack.IssueStackReconcileResult, error) {
 	status := pipeline.IssueStackStatusRunning

@@ -114,7 +114,7 @@ func TestIssueStackOperatorReplaysIssue83WithZeroHumanActions(t *testing.T) {
 		t.Fatalf("NewIssueStack: %v", err)
 	}
 	stack.Provider = ProviderCodex
-	attachIssueStackPipelineConfigs(stack, ProviderCodex)
+	attachIssueStackPipelineConfigs(stack, ProviderCodex, false)
 	// The #83 shape: the node is blocked because reconcile could not encode the
 	// judgment that a maintainer had already admin-merged the validated PR.
 	operatorBlockedNode(t, stack, "supervisor left node blocked after out-of-band admin merge", 10, now)

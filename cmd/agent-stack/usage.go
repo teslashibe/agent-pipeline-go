@@ -192,19 +192,26 @@ EXAMPLE:
   agent-stack final-validate -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 `
 
-const recoverUsage = `agent-stack recover — read-only recovery guidance.
+const recoverUsage = `agent-stack recover — recovery guidance or verified handoff recovery.
 
-Recover never mutates state. It reads the stack and highlights blocked,
-manual_review, and stale nodes, then prints the manual-review recovery
-checklist and the exact agent-mcp-worker resume command. manual_review is a
-stop sign requiring evidence-based human recovery, not success.
+Without -fix-handoff, recover never mutates state. It reads the stack and
+highlights blocked, manual_review, and stale nodes, then prints the
+manual-review recovery checklist and the exact agent-mcp-worker resume command.
+
+With -fix-handoff, recover mutates state only after verifying the node's
+worktree is clean, local HEAD matches origin/<branch>, and the branch is ahead
+of the stack feature branch. It then clears the stale handoff block and resumes
+the worker. manual_review is still a stop sign requiring evidence-based human
+recovery, not success.
 
 FLAGS:
-  -state-dir  stack state directory
-  -stack-id   stack ID (may also be given positionally)
+  -state-dir    stack state directory
+  -stack-id     stack ID (may also be given positionally)
+  -fix-handoff  node ID to verify and recover
 
 EXAMPLE:
   agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+  agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> -fix-handoff owner/name#123
 `
 
 const cancelUsage = `agent-stack cancel — cancel a stack.
@@ -272,6 +279,7 @@ FLAGS:
   -repo-dir         local checkout (default: AGENT_REPO_DIR)
   -state-dir        stack/pipeline state directory (default: AGENT_STATE_DIR)
   -worktree-parent  worktree parent dir (default: AGENT_WORKTREE_PARENT)
+  -policy           supervisor policy YAML file
   -allow-dirty      allow a dirty repo checkout
   -check-provider   run provider binary/auth smoke check
 

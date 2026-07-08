@@ -38,6 +38,9 @@ type IssueStackGitHubClient interface {
 	// DeleteRemoteBranch deletes a merged child PR's remote branch per the
 	// cleanup.on_node_merge policy.
 	DeleteRemoteBranch(ctx context.Context, repo, branch string) error
+	// CompareBranch reports whether a recovered handoff branch is pushed and
+	// ahead of the node base branch.
+	CompareBranch(ctx context.Context, repo, branch, base string) (*BranchCompare, error)
 }
 
 type IssueStackWorkerStarter interface {
@@ -113,6 +116,10 @@ type IssueStackSupervisor struct {
 	// CleanupRunner runs the cleanup engine. Overridable so tests inject a fake;
 	// defaults to Cleanup.
 	CleanupRunner func(context.Context, CleanupOptions) (CleanupResult, error)
+}
+
+type pipelineStateWriter interface {
+	WriteState(state *PipelineState, pid int) error
 }
 
 func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (IssueStackReconcileResult, error) {
@@ -218,6 +225,44 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	return s.result(stack, report, "active reconcile completed"), nil
 }
 
+func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID string) (IssueStackReconcileResult, error) {
+	ctx, cancel := s.boundedContext(ctx)
+	defer cancel()
+	if s.Store == nil {
+		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: store is required", nil)
+	}
+	stack, ok := s.Store.ReadState(strings.TrimSpace(stackID))
+	if !ok {
+		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorNotFound, fmt.Sprintf("issue stack %q not found", stackID), nil)
+	}
+	if stack.Status == IssueStackStatusCancelled {
+		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
+	}
+	sortIssueStackState(stack)
+	now := s.now()
+	report := SupervisorReport{GeneratedAt: now, Repo: stack.Repo, DryRun: false, CurrentOwner: "stack_supervisor"}
+	node := issueStackNodeByIDMutable(stack, strings.TrimSpace(nodeID))
+	if node == nil {
+		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorValidationFailed, fmt.Sprintf("node %q not found", nodeID), nil)
+	}
+	st, ok := s.pipelineStateForNode(node)
+	if !ok {
+		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorNotFound, fmt.Sprintf("pipeline state for node %s not found", node.ID), nil)
+	}
+	if ok, reason, err := s.recoverVerifiedHandoff(ctx, stack, node, st, &report, now, true); err != nil {
+		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "handoff recovery verification failed", err)
+	} else if !ok {
+		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorValidationFailed, reason, nil)
+	}
+	updateIssueStackStatus(stack, now)
+	stack.LastReconcileAt = &now
+	sortIssueStackState(stack)
+	if err := s.Store.WriteState(stack); err != nil {
+		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: write state failed", err)
+	}
+	return s.result(stack, report, "handoff recovery completed"), nil
+}
+
 func (s IssueStackSupervisor) reconcileFinalValidation(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	ready, reason := IssueStackReadyForFinalValidation(stack)
 	if !ready {
@@ -321,6 +366,12 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 		}
 		st, ok := s.PipelineStore.ReadState(node.PipelineID)
 		if !ok || st == nil {
+			continue
+		}
+		if recovered, _, err := s.recoverVerifiedHandoff(ctx, stack, node, st, report, now, false); err != nil {
+			s.blockNode(stack, node.ID, err.Error(), report, now)
+			continue
+		} else if recovered {
 			continue
 		}
 		if st.PRNumber > 0 {

@@ -339,6 +339,84 @@ func TestFinalValidationAcceptedResidualRiskAllowsFinalPR(t *testing.T) {
 	}
 }
 
+func TestFinalValidationAcceptedResidualRiskSurvivesFindingIDChurn(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	gh := &fakeFinalValidationGitHub{}
+	service := IssueStackFinalValidationService{
+		QARunner: &fakeFinalQARunner{},
+		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{
+			{review: &IssueStackFinalCodexReview{Summary: "residual", CompletedAt: now}, findings: []IssueStackFinalFinding{{
+				ID: "ci-race-gate-non-blocking", Kind: IssueStackFinalFindingResidual, Title: "Non-blocking -race CI gate remains accepted",
+			}}},
+			{review: &IssueStackFinalCodexReview{Summary: "accepted residual only", CompletedAt: now.Add(time.Minute)}, findings: []IssueStackFinalFinding{{
+				ID: "ci-race-non-blocking-183", Kind: IssueStackFinalFindingResidual, Title: "Non-blocking -race CI gate remains accepted",
+			}}},
+		}},
+		GitHub: gh,
+	}
+
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
+		t.Fatalf("first ReconcileFinalValidation: %v", err)
+	}
+	if stack.Status != IssueStackStatusBlocked {
+		t.Fatalf("status = %s, want blocked", stack.Status)
+	}
+	if err := AcceptIssueStackResidualRisk(stack, "ci-race-gate-non-blocking", "maintainer", "tracked by #183", now.Add(time.Second)); err != nil {
+		t.Fatalf("AcceptIssueStackResidualRisk: %v", err)
+	}
+	accepted := stack.FinalValidation.AcceptedResidualRisks[0]
+	if accepted.Signature == "" {
+		t.Fatalf("accepted residual missing signature: %#v", accepted)
+	}
+
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("second ReconcileFinalValidation: %v", err)
+	}
+	if stack.FinalValidation.Phase != IssueStackFinalPhaseProductionReady || stack.FinalValidation.FinalPR == nil {
+		t.Fatalf("final validation = %#v", stack.FinalValidation)
+	}
+	if len(stack.FinalValidation.Findings) != 1 {
+		t.Fatalf("findings = %#v, want one merged residual", stack.FinalValidation.Findings)
+	}
+	finding := stack.FinalValidation.Findings[0]
+	if finding.ID != "ci-race-gate-non-blocking" || finding.Status != IssueStackFinalFindingAccepted || finding.Signature != accepted.Signature {
+		t.Fatalf("finding = %#v accepted=%#v", finding, accepted)
+	}
+	if !strings.Contains(stack.FinalValidation.FinalPR.Body, accepted.Signature) {
+		t.Fatalf("final PR body missing residual signature %q:\n%s", accepted.Signature, stack.FinalValidation.FinalPR.Body)
+	}
+}
+
+func TestFinalFindingSignatureNormalizesTitleAndSeparatesCategory(t *testing.T) {
+	a := finalFindingSignature("teslashibe/agent-pipeline-go", IssueStackFinalFindingResidual, " Non-blocking -race CI gate remains accepted. ")
+	b := finalFindingSignature("teslashibe/agent-pipeline-go", IssueStackFinalFindingResidual, "non-blocking -race   ci gate remains accepted")
+	c := finalFindingSignature("teslashibe/agent-pipeline-go", IssueStackFinalFindingConcrete, "non-blocking -race ci gate remains accepted")
+	d := finalFindingSignature("teslashibe/other", IssueStackFinalFindingResidual, "non-blocking -race ci gate remains accepted")
+	if a == "" || a != b {
+		t.Fatalf("normalized signatures differ: %q vs %q", a, b)
+	}
+	if a == c || a == d {
+		t.Fatalf("signature should differ by category/repo: residual=%q concrete=%q other=%q", a, c, d)
+	}
+}
+
+func TestFinalValidationLegacyIDOnlyResidualAcceptanceStillApplies(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	fv := &IssueStackFinalValidation{
+		AcceptedResidualRisks: []IssueStackAcceptedResidual{{FindingID: "legacy-risk"}},
+		Findings: []IssueStackFinalFinding{{
+			ID: "legacy-risk", Kind: IssueStackFinalFindingResidual, Title: "Legacy residual", Status: IssueStackFinalFindingOpen,
+		}},
+	}
+
+	applyAcceptedIssueStackResidualRisks(fv, now)
+
+	if got := fv.Findings[0].Status; got != IssueStackFinalFindingAccepted {
+		t.Fatalf("status = %s, want accepted", got)
+	}
+}
+
 func finalValidationReadyStack(t *testing.T, now time.Time) *IssueStack {
 	t.Helper()
 	stack := issueStackSupervisorFixture(t, now)
