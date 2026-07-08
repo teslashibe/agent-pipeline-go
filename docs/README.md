@@ -57,6 +57,20 @@ Current design and observability surfaces that the operator path builds on:
 - [`runtime-monitor.md`](./runtime-monitor.md) — the runtime monitor QA/runtime
   lane, RBAC contract, and safe `kubectl` allowlist.
 
+## Planning workflows — outside the build pipeline
+
+These describe deliberately-invoked planning surfaces that sit **outside** the
+automatic build pipeline. They are separated from the operator/pipeline buckets
+on purpose: they are not lanes, not QA gates, and cannot start implementation.
+
+- [`roadmap-agent.md`](./roadmap-agent.md) — the **roadmap agent**: a manually
+  invoked long-horizon planning workflow that turns product direction into
+  roadmap options and candidate ticket drafts. It is explicitly outside the
+  pipeline, cannot apply `agent:ready-for-dev`, and cannot start work; approved
+  output flows into the normal scoping funnel. See
+  [`examples/roadmap-invocation.example.md`](./examples/roadmap-invocation.example.md)
+  for a worked manual-invocation example.
+
 ## Historical specs — traceability, not source of truth
 
 These describe how the system reached its present shape. **Do not treat them as
