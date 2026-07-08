@@ -206,5 +206,3 @@ changes for it.
   lane and `kubectl` allowlist.
 - [`deploy-readiness.md`](./deploy-readiness.md) — pre-rollout deploy readiness
   checklist for the Slack app and `k8s-control`.
-</content>
-</invoke>
