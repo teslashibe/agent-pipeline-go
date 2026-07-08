@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"log"
+	"strings"
 	"time"
 )
 
@@ -55,6 +56,16 @@ type PipelineConfig struct {
 	RateLimitRetries int           `json:"rate_limit_retries,omitempty"`
 	RateLimitBackoff time.Duration `json:"rate_limit_backoff,omitempty"`
 
+	// ProviderFailover is an ordered chain of providers the coding stages try,
+	// in order, when the primary hits a rate/session limit and OnSessionLimit is
+	// "failover". The fresh worktree is preserved; only the agent CLI changes.
+	// Deterministic/auth failures never fail over (#200).
+	ProviderFailover []Provider `json:"provider_failover,omitempty"`
+	// OnSessionLimit selects the behaviour on a session/usage-limit failure:
+	// "sleep" (default; reset-aware wait) or "failover" (switch to the next
+	// provider in ProviderFailover).
+	OnSessionLimit string `json:"on_session_limit,omitempty"`
+
 	// Rules injection.
 	RulesDir  string `json:"rules_dir,omitempty"`
 	InjectAll bool   `json:"inject_all,omitempty"`
@@ -97,6 +108,22 @@ func defaultConfig(cfg *PipelineConfig) {
 	}
 	if cfg.RateLimitBackoff <= 0 {
 		cfg.RateLimitBackoff = 3 * time.Minute
+	}
+	// Normalize the failover chain: canonical provider names, drop empties.
+	if len(cfg.ProviderFailover) > 0 {
+		normalized := make([]Provider, 0, len(cfg.ProviderFailover))
+		for _, p := range cfg.ProviderFailover {
+			if strings.TrimSpace(string(p)) == "" {
+				continue
+			}
+			normalized = append(normalized, normalizeProvider(p))
+		}
+		cfg.ProviderFailover = normalized
+	}
+	if strings.TrimSpace(cfg.OnSessionLimit) == "" {
+		cfg.OnSessionLimit = SupervisorOnSessionLimitSleep
+	} else {
+		cfg.OnSessionLimit = strings.ToLower(strings.TrimSpace(cfg.OnSessionLimit))
 	}
 }
 

@@ -57,6 +57,30 @@ func TestIsRateLimitError(t *testing.T) {
 	}
 }
 
+func TestIsSessionLimitError(t *testing.T) {
+	t.Parallel()
+	for _, text := range []string{
+		"You've hit your usage limit. usage limit resets available at 9am",
+		"session limit reached, try again later",
+		"weekly limit reached",
+		"usage limit reset in 3h",
+	} {
+		if !IsSessionLimitError(text) {
+			t.Fatalf("expected session limit match for %q", text)
+		}
+	}
+	// A short rate limit / overload is not a session limit.
+	for _, text := range []string{
+		"HTTP 429 too many requests",
+		"provider overloaded, slow down",
+		"syntax error",
+	} {
+		if IsSessionLimitError(text) {
+			t.Fatalf("unexpected session limit match for %q", text)
+		}
+	}
+}
+
 func TestRunReviewStageRetriesWithStrictJSONInstructions(t *testing.T) {
 	t.Parallel()
 

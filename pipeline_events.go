@@ -19,6 +19,7 @@ const (
 	PipelineEventApproved          PipelineEventType = "pipeline.approved"
 	PipelineEventChangesRequested  PipelineEventType = "pipeline.changes_requested"
 	PipelineEventPaused            PipelineEventType = "pipeline.paused"
+	PipelineEventProviderFailover  PipelineEventType = "pipeline.provider_failover"
 	PipelineEventManualReview      PipelineEventType = "pipeline.manual_review"
 	PipelineEventRecovered         PipelineEventType = "pipeline.recovered"
 	PipelineEventCancelled         PipelineEventType = "pipeline.cancelled"
