@@ -80,7 +80,12 @@ and removable; Slack is deferred until the core is stable.
   audit, the CLI/skill replacement mapping, the explicit non-goals, and the
   CI-enforced isolation boundary that lets the core build and run without MCP.
 - [`slack-production-install.md`](./slack-production-install.md) — **Deferred
-  (Slack).** The (deferred) Slack app setup and install runbook.
+  (Slack).** The (deferred) Slack app setup and install runbook (v1 single app).
+- [`slack-persona-bots-v2.md`](./slack-persona-bots-v2.md) — **Deferred (Slack).**
+  v2.0.0 evaluation of individual mentionable persona bots (`@Scope Cat`, …) vs.
+  the v1 single-app path; architecture comparison, migration/rollback plans, and
+  the build contract, gated by a decision. Checked-in persona app manifest
+  templates live in [`examples/slack-manifests/`](./examples/slack-manifests/).
 - [`deploy-readiness.md`](./deploy-readiness.md) — **Deferred (Slack).**
   Pre-deploy / pre-Slack-install readiness checklist.
 - [`intake-github-action.md`](./intake-github-action.md) — **Deferred (Slack).**
