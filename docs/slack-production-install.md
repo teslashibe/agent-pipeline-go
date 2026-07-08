@@ -25,8 +25,8 @@ GitHub issue/PR IDs, pipeline IDs, action IDs, and actor mappings.
 
 Agent Pipeline keeps conversations trackable by creating or reusing one Slack
 thread per GitHub issue. Scope Cat creates or resumes that issue thread at the
-top of funnel; Pipeline Cat, Review Cat, Release Cat, Platform Cat, and
-Supervisor Cat post later updates into that same thread.
+top of funnel; Pipeline Cat, Review Cat, Release Cat, Platform Cat, Platform
+Engineering Cat, and Supervisor Cat post later updates into that same thread.
 
 Persisted state records:
 
@@ -60,6 +60,7 @@ Recommended initial personas:
 | `review_agent` | Review Cat | Review verdicts and fix-loop summaries. |
 | `release_agent` | Release Cat | Tag/release handoff and deployment status. |
 | `platform_agent` | Platform Cat | Runtime, deploy, and infrastructure status. |
+| `platform_engineering_agent` | Platform Engineering Cat | Infra setup and runtime operations: k8s-control bootstrap, SOPS secrets, Cloudflare DNS, Kubernetes health, and Hetzner resource work. See [`platform-engineering-agent.md`](./platform-engineering-agent.md). |
 | `ui_review_agent` | UI Cat | Dashboard and Slack-facing UI review. |
 | `live_harness_agent` | Harness Cat | Slack-to-done E2E harness validation. |
 | `backend_test_agent` | Backend Cat | Service/state-machine/backend validation. |

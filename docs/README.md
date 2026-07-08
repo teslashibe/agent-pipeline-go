@@ -56,6 +56,10 @@ Current design and observability surfaces that the operator path builds on:
   secrets, volume mounts, and release tag policy.
 - [`runtime-monitor.md`](./runtime-monitor.md) — the runtime monitor QA/runtime
   lane, RBAC contract, and safe `kubectl` allowlist.
+- [`platform-engineering-agent.md`](./platform-engineering-agent.md) — the
+  Platform Engineering agent: permission boundary (Git/SOPS/Cloudflare/
+  Kubernetes/Hetzner), the `k8s-control` bootstrap runbook, the secret-handling
+  contract, and the dry-run readiness checklist.
 
 ## Planning workflows — outside the build pipeline
 

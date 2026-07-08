@@ -264,6 +264,13 @@ func pipelinePersonaRole(event PipelineEvent, state *PipelineState) string {
 	case PipelineEventPaused, PipelineEventManualReview, PipelineEventRecovered, PipelineEventCancelled, PipelineEventFailed:
 		return IntakeRoleSupervisor
 	}
+	// Infra-setup stages are matched before the review/"pr" fallback because
+	// keywords like "provision" would otherwise be captured by the "pr" substring.
+	if strings.Contains(stage, "infra") || strings.Contains(stage, "bootstrap") ||
+		strings.Contains(stage, "provision") || strings.Contains(stage, "dns") ||
+		strings.Contains(stage, "sops") || strings.Contains(stage, "secret") {
+		return IntakeRolePlatformEngineeringAgent
+	}
 	if strings.Contains(stage, "review") || strings.Contains(stage, "fix") || strings.Contains(stage, "pr") {
 		return IntakeRoleReviewAgent
 	}
@@ -287,6 +294,8 @@ func pipelinePersonaName(event PipelineEvent, state *PipelineState) string {
 		return "Release Cat"
 	case IntakeRolePlatformAgent:
 		return "Platform Cat"
+	case IntakeRolePlatformEngineeringAgent:
+		return "Platform Engineering Cat"
 	case IntakeRoleSupervisor:
 		return "Supervisor Cat"
 	default:
