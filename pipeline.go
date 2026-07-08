@@ -189,6 +189,11 @@ type pipelineEntry struct {
 	state   *PipelineState
 	cancel  context.CancelFunc
 	current *stageCancel // pointer so the goroutine can update it
+	// done is closed when runPipelineAsync actually returns, giving waiters a
+	// happens-before edge on the goroutine's exit rather than a proxy on the
+	// observable terminal state transition. All goroutine writes (including the
+	// deferred worktree removal) are published before done closes (#190).
+	done chan struct{}
 }
 
 // stageCancel holds the means to cancel the in-flight provider stage.
@@ -207,7 +212,20 @@ func NewPipelineStore() *pipelineStore {
 func (s *pipelineStore) Add(id string, state *PipelineState, cancel context.CancelFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pipes[id] = &pipelineEntry{state: state, cancel: cancel, current: &stageCancel{}}
+	s.pipes[id] = &pipelineEntry{state: state, cancel: cancel, current: &stageCancel{}, done: make(chan struct{})}
+}
+
+// Done returns a channel closed when the pipeline's goroutine has actually
+// returned (see pipelineEntry.done). Callers can block on it to synchronize
+// with the goroutine's exit before reading state the goroutine mutated.
+func (s *pipelineStore) Done(id string) (<-chan struct{}, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	e, ok := s.pipes[id]
+	if !ok {
+		return nil, false
+	}
+	return e.done, true
 }
 
 // Get returns a copy of a pipeline state by ID.

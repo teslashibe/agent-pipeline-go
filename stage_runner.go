@@ -143,6 +143,25 @@ func ResumePipeline(parentCtx context.Context, gh *GHClient, disk *DiskStore, pi
 }
 
 func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, state *PipelineState, store *pipelineStore, disk *DiskStore) {
+	// Close the entry's done channel and cancel the pipeline context when this
+	// goroutine actually returns. Closing via defer guarantees the signal fires
+	// even on panic/early return, and publishes every write this goroutine made
+	// (including the deferred worktree removal) to waiters before they read the
+	// final state. Cancelling here stops leaking the WithTimeout timer goroutine
+	// created in RunPipeline whose cancel is otherwise never called on the happy
+	// path (#190).
+	store.mu.RLock()
+	entry := store.pipes[state.ID]
+	store.mu.RUnlock()
+	if entry != nil {
+		if entry.done != nil {
+			defer close(entry.done)
+		}
+		if entry.cancel != nil {
+			defer entry.cancel()
+		}
+	}
+
 	persist := func() {
 		if disk != nil {
 			if err := disk.WriteState(state, 0); err != nil {

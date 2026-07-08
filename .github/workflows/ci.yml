@@ -21,8 +21,7 @@ jobs:
       - name: test
         run: go test ./...
       - name: test-race
-        # Non-blocking: the slack-harness race (#190) is not yet fully fixed and
-        # flakes under -race. Runs to surface races loudly; flip back to blocking
-        # once #190 lands.
-        continue-on-error: true
+        # Blocking again: #190 fixed the remaining slack-harness goroutine race
+        # by synchronizing the harness waiters on the pipeline goroutine's actual
+        # exit (done channel) instead of an observable terminal-state proxy.
         run: go test -race ./...
