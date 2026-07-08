@@ -28,6 +28,12 @@ type SupervisorPolicy struct {
 	// run. See specs/supervisor-policy.md.
 	FinalReview SupervisorFinalReviewPolicy `json:"final_review" yaml:"final_review"`
 
+	// Providers declares a stage-level provider failover chain and the
+	// session-limit behaviour so a Claude weekly/session cap (or Codex quota)
+	// fails the coding stages over to another provider mid-run instead of
+	// stalling the node until the window resets (#200).
+	Providers SupervisorProvidersPolicy `json:"providers" yaml:"providers"`
+
 	// cleanupFinalPRClosesIssuesSet records that FinalPRClosesIssues was set
 	// explicitly by a file/env layer, so Normalize does not clobber an
 	// explicit false back to the default true. It carries no json/yaml tag,
@@ -95,6 +101,17 @@ type SupervisorFinalReviewPolicy struct {
 	Failover []string `json:"failover,omitempty" yaml:"failover,omitempty"`
 }
 
+// SupervisorProvidersPolicy governs stage-level provider failover. Failover is
+// an ordered chain of providers the coding stages (plan/code/review/fix) try in
+// order when the primary hits a rate/session limit; OnSessionLimit selects
+// whether a session/usage-limit failure sleeps reset-aware (default) or fails
+// over to the next provider in the chain. Deterministic/auth failures never
+// fail over. See specs/supervisor-policy.md.
+type SupervisorProvidersPolicy struct {
+	Failover       []string `json:"failover,omitempty" yaml:"failover,omitempty"`
+	OnSessionLimit string   `json:"on_session_limit,omitempty" yaml:"on_session_limit,omitempty"`
+}
+
 // SupervisorTimeoutPolicy declares the three per-operation timeout classes so an
 // operator can size long-running work independently of the reconcile tick.
 // TickSeconds bounds a single reconcile tick; StageSeconds bounds a provider
@@ -146,6 +163,15 @@ const (
 // DefaultFinalReviewProvider is the reviewer used when neither the policy nor
 // an env override names one.
 const DefaultFinalReviewProvider = "codex"
+
+// Stage-level session-limit behaviour values (#200). Sleep is the default and
+// preserves the existing reset-aware wait; failover switches to the next
+// provider in providers.failover.
+const (
+	SupervisorOnSessionLimitSleep    = "sleep"
+	SupervisorOnSessionLimitFailover = "failover"
+	DefaultOnSessionLimit            = SupervisorOnSessionLimitSleep
+)
 
 // Cleanup values.
 const (
@@ -234,6 +260,13 @@ func (p *SupervisorPolicy) Normalize() {
 	}
 	if strings.TrimSpace(p.FinalReview.Provider) == "" {
 		p.FinalReview.Provider = DefaultFinalReviewProvider
+	}
+	// Providers.Failover stays empty by default (no failover); OnSessionLimit
+	// defaults to sleep so behaviour is unchanged unless an operator opts in.
+	if strings.TrimSpace(p.Providers.OnSessionLimit) == "" {
+		p.Providers.OnSessionLimit = DefaultOnSessionLimit
+	} else {
+		p.Providers.OnSessionLimit = strings.ToLower(strings.TrimSpace(p.Providers.OnSessionLimit))
 	}
 }
 
@@ -396,6 +429,19 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 			}
 		}
 		p.FinalReview.Failover = out
+	}
+	if v := envTrim("AGENT_STACK_PROVIDERS_FAILOVER"); v != "" {
+		parts := strings.Split(v, ",")
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		p.Providers.Failover = out
+	}
+	if v := envTrim("AGENT_STACK_ON_SESSION_LIMIT"); v != "" {
+		p.Providers.OnSessionLimit = v
 	}
 }
 

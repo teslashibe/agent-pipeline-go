@@ -60,6 +60,7 @@ type (
 	SupervisorPolicy            = pipeline.SupervisorPolicy
 	SupervisorTimeoutPolicy     = pipeline.SupervisorTimeoutPolicy
 	SupervisorFinalReviewPolicy = pipeline.SupervisorFinalReviewPolicy
+	SupervisorProvidersPolicy   = pipeline.SupervisorProvidersPolicy
 	ErrorClass                  = pipeline.ErrorClass
 	StageResult                 = pipeline.StageResult
 	SupervisorDecision          = pipeline.SupervisorDecision
@@ -152,6 +153,9 @@ const (
 	PipelineStatusRecovered             = pipeline.PipelineStatusRecovered
 	PipelineStatusRunning               = pipeline.PipelineStatusRunning
 	ClassRateLimit                      = pipeline.ClassRateLimit
+	ClassSessionLimit                   = pipeline.ClassSessionLimit
+	SupervisorOnSessionLimitSleep       = pipeline.SupervisorOnSessionLimitSleep
+	SupervisorOnSessionLimitFailover    = pipeline.SupervisorOnSessionLimitFailover
 	ProviderClaude                      = pipeline.ProviderClaude
 	ProviderCodex                       = pipeline.ProviderCodex
 	ProviderGemini                      = pipeline.ProviderGemini
@@ -191,6 +195,7 @@ var (
 	ClassifySupervisorFailure         = pipeline.ClassifySupervisorFailure
 	ClassifyError                     = pipeline.ClassifyError
 	ErrRateLimited                    = pipeline.ErrRateLimited
+	ErrSessionLimited                 = pipeline.ErrSessionLimited
 	EvaluatePRMergeGate               = pipeline.EvaluatePRMergeGate
 	EvaluateQARuntimeGate             = pipeline.EvaluateQARuntimeGate
 	ReviewMergeGatePasses             = pipeline.ReviewMergeGatePasses
