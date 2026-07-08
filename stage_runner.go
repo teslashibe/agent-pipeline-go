@@ -429,7 +429,9 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		reviewedAt := time.Now()
 		appendReviewHistory(state, verdict, iter, reviewedAt)
 		if reviewResult != nil {
-			state.ReviewRawOutput, _ = truncateReviewOutput(reviewResult.Output, reviewRawCombinedLimit)
+			// Tail-preserving so the trailing verdict survives for operators even
+			// when a verbose provider's output exceeds the budget (#187).
+			state.ReviewRawOutput, _ = truncateReviewOutputTail(reviewResult.Output, reviewRawCombinedLimit)
 			if reviewResult.ReviewOutput != nil {
 				state.ReviewOutput = reviewResult.ReviewOutput
 			}

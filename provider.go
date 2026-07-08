@@ -176,8 +176,8 @@ func reviewStageSuccess(res *StageResult, verdict *ReviewVerdict, recovery *Revi
 }
 
 func combineReviewRawOutputs(first, second string) (string, bool) {
-	first, firstTruncated := truncateReviewOutput(first, reviewRawAttemptLimit)
-	second, secondTruncated := truncateReviewOutput(second, reviewRawAttemptLimit)
+	first, firstTruncated := truncateReviewOutputTail(first, reviewRawAttemptLimit)
+	second, secondTruncated := truncateReviewOutputTail(second, reviewRawAttemptLimit)
 	first = strings.TrimSpace(first)
 	second = strings.TrimSpace(second)
 	truncated := firstTruncated || secondTruncated
@@ -189,13 +189,13 @@ func combineReviewRawOutputs(first, second string) (string, bool) {
 	} else {
 		raw = first + "\n\n--- strict review retry raw output ---\n\n" + second
 	}
-	raw, combinedTruncated := truncateReviewOutput(raw, reviewRawCombinedLimit)
+	raw, combinedTruncated := truncateReviewOutputTail(raw, reviewRawCombinedLimit)
 	return raw, truncated || combinedTruncated
 }
 
 func reviewOutputDiagnostics(first string, firstErr error, firstRecovery *ReviewRecovery, second string, secondErr error, secondRecovery *ReviewRecovery, combined string, combinedTruncated bool) *ReviewOutputDiagnostics {
-	firstRaw, firstTruncated := truncateReviewOutput(first, reviewRawAttemptLimit)
-	secondRaw, secondTruncated := truncateReviewOutput(second, reviewRawAttemptLimit)
+	firstRaw, firstTruncated := truncateReviewOutputTail(first, reviewRawAttemptLimit)
+	secondRaw, secondTruncated := truncateReviewOutputTail(second, reviewRawAttemptLimit)
 	return &ReviewOutputDiagnostics{
 		FailureKind:       PipelineFailureProviderOutput,
 		Status:            PipelineStatusManualReview,
@@ -211,6 +211,9 @@ func reviewOutputDiagnostics(first string, firstErr error, firstRecovery *Review
 	}
 }
 
+// truncateReviewOutput keeps the HEAD of the output. Used only where the leading
+// text is what matters — e.g. the strict-retry prompt prefix that tells the model
+// what its previous (failed) response "started with".
 func truncateReviewOutput(s string, max int) (string, bool) {
 	s = strings.TrimSpace(s)
 	if max <= 0 {
@@ -227,6 +230,31 @@ func truncateReviewOutput(s string, max int) (string, bool) {
 		marker = nil
 	}
 	return string(runes[:keep]) + string(marker), true
+}
+
+// truncateReviewOutputTail preserves both a head slice (for context) and, more
+// importantly, the TAIL of the output, eliding the middle. Verbose providers emit
+// the verdict JSON at the very end after echoing the prompt, so a head-only cap
+// would drop exactly the part an operator (or the parser's persisted sample) needs
+// (#187). The budget is biased toward the tail for that reason.
+func truncateReviewOutputTail(s string, max int) (string, bool) {
+	s = strings.TrimSpace(s)
+	if max <= 0 {
+		return s, false
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s, false
+	}
+	marker := []rune(reviewRawTruncateMarker)
+	budget := max - len(marker)
+	if budget <= 0 {
+		// No room for a marker; keep the tail so the verdict still survives.
+		return string(runes[len(runes)-max:]), true
+	}
+	tail := budget * 2 / 3
+	head := budget - tail
+	return string(runes[:head]) + string(marker) + string(runes[len(runes)-tail:]), true
 }
 
 func buildStrictReviewRetryPrompt(raw string, parseErr error) string {

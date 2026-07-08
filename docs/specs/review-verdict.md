@@ -107,10 +107,23 @@ traceable to actor, reason, and a follow-up issue. See
 - `decodeReviewVerdictObject` (`pipeline.go:2229`) enforces required fields
   (`all_met`, non-empty `summary`, `acceptance_criteria`, `blocking_issues`,
   `suggestions`), e.g. `"missing required field all_met"`.
+- **Trailing verdict wins (#187):** a verbose provider CLI (Codex/gpt-5.5) echoes
+  the whole review prompt — and any JSON embedded in the diff — before its answer,
+  so the real verdict is the LAST valid object, never the first. `prose_wrapped_json_object`
+  therefore scans candidates from the END (`proseReviewVerdictCandidates`), mirroring
+  #163's end-of-output extraction for final validation.
+- **Prompt-echo rejection (#187):** `selectReviewVerdictCandidate` drops any decoded
+  candidate that `isReviewVerdictPromptEcho` flags — an object carrying the
+  `buildReviewPrompt` placeholder markers (`"<one or two sentence summary of the
+  review>"`, `"<AC text>"`, an unresolved `"met|unmet|deferred"` enum, …) is the
+  prompt parroted back, not a verdict. Echoes are stripped **before** the conflict
+  check, counted in `ReviewRecovery.EchoesRejected`, so an echo+verdict pair no
+  longer looks like a genuine conflict (analogous to #163's `isFinalReviewTemplateEcho`).
 - **No guessing on ambiguity:** `selectReviewVerdictCandidate` (`pipeline.go:2175`)
-  rejects two candidates that decode to different verdicts with `"found multiple
-  conflicting valid ReviewVerdict JSON objects"`; `extractReviewVerdict`
-  short-circuits to failure rather than picking one.
+  rejects two candidates that decode to different **real** verdicts with `"found
+  multiple conflicting valid ReviewVerdict JSON objects"`; `extractReviewVerdict`
+  short-circuits to failure rather than picking one. This fail-closed invariant is
+  preserved: only prompt-echo candidates are stripped, never a second genuine verdict.
 
 Repair has two layers:
 
@@ -119,6 +132,17 @@ Repair has two layers:
    parse failure it re-runs the agent once with `buildStrictReviewRetryPrompt`; if
    the second parse also fails it returns `ErrReviewVerdictInvalid`
    (`provider.go:40,157`). Exactly one strict retry — not unbounded.
+
+**Parsing always runs on the untruncated provider output.** Extraction operates on
+`StageResult.Result`/`.Output` (the full agent output); the `reviewRawAttemptLimit`
+(20000) / `reviewRawCombinedLimit` (40000) budgets only bound the raw output
+**persisted for diagnostics** (`state.ReviewRawOutput`, the failure sample, the
+sidecar attempt/combined fields). Those budgets were raised for verbose providers,
+and — because the verdict lives at the END of the output — the persisted copies use
+a **tail-preserving** truncation (`truncateReviewOutputTail`, head + elision marker +
+tail) so the trailing verdict survives for a human recovering the run. Only the
+strict-retry prompt prefix keeps the HEAD (`truncateReviewOutput`), since it reports
+what the failed response "started with" (#187).
 
 ## Fail-closed: `manual_review`, never silent success
 

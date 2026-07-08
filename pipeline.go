@@ -79,8 +79,14 @@ const (
 )
 
 const (
-	reviewRawAttemptLimit   = 12000
-	reviewRawCombinedLimit  = 24000
+	// reviewRawAttemptLimit / reviewRawCombinedLimit bound the raw provider output
+	// persisted for diagnostics. Raised for verbose providers (Codex/gpt-5.5) that
+	// echo the whole review prompt plus a session header before the verdict, so the
+	// trailing verdict is not truncated away for a human recovering the run (#187).
+	// The verdict lives at the END of the output, so this budget is spent via a
+	// tail-preserving truncation (truncateReviewOutputTail), never head-only.
+	reviewRawAttemptLimit   = 20000
+	reviewRawCombinedLimit  = 40000
 	reviewRawTruncateMarker = "\n[truncated: review output exceeded state budget]"
 	// reviewRawSampleLimit bounds the compact prefix of raw provider output
 	// embedded in the persisted state file. The full raw output is written to
@@ -151,6 +157,10 @@ type ReviewRecovery struct {
 	RepairUsed     bool   `json:"repair_used,omitempty"`
 	RejectedReason string `json:"rejected_reason,omitempty"`
 	Confidence     string `json:"confidence,omitempty"`
+	// EchoesRejected counts prompt-template echo candidates dropped before
+	// verdict selection so a verbose-provider run's diagnostics show why an
+	// earlier-but-fake object was ignored in favor of the trailing verdict (#187).
+	EchoesRejected int `json:"echoes_rejected,omitempty"`
 }
 
 type PipelineRecovery struct {

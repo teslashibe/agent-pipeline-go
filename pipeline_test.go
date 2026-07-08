@@ -368,6 +368,84 @@ func TestExtractReviewVerdictRejectsConflictingCandidates(t *testing.T) {
 	}
 }
 
+func TestExtractReviewVerdictFromCodexPromptEcho(t *testing.T) {
+	t.Parallel()
+
+	// Codex/gpt-5.5 echoes the entire review prompt (including its placeholder
+	// template JSON) plus a session header before its answer; the real verdict is
+	// the trailing object, never the echoed template (#187).
+	issue := &Issue{Number: 187, Title: "verbose review echo", Body: "body"}
+	promptEcho := buildReviewPrompt("owner/repo", issue, "the plan", "the diff", nil, 1)
+	trailing := validReviewVerdictJSON("PR is clean and CI is green", true)
+	raw := "OpenAI Codex v0.141.0\n--------\nworkdir: /tmp/wt\nmodel: gpt-5.5\n--------\n" +
+		promptEcho + "\n\ncodex\nHere is my verdict:\n\n" + trailing
+
+	v, recovery, err := extractReviewVerdict(raw, nil)
+	if err != nil {
+		t.Fatalf("extract codex prompt echo: %v", err)
+	}
+	if !v.AllMet || v.Summary != "PR is clean and CI is green" {
+		t.Fatalf("verdict = %#v", v)
+	}
+	if recovery == nil || recovery.SelectedSource == "" {
+		t.Fatalf("recovery = %#v", recovery)
+	}
+}
+
+func TestExtractReviewVerdictStripsEchoedPlaceholderVerdict(t *testing.T) {
+	t.Parallel()
+
+	// A verbose provider can echo an object that decodes cleanly but only carries
+	// the prompt's placeholder summary. It must be stripped as an echo, not treated
+	// as a real verdict that "conflicts" with the trailing answer and forces
+	// manual_review (#187).
+	echoed := `{"all_met":true,"summary":"<one or two sentence summary of the review>","acceptance_criteria":[{"criterion":"AC 1","met":true,"reason":"covered"}],"blocking_issues":[],"suggestions":[]}`
+	trailing := validReviewVerdictJSON("all acceptance criteria are met", true)
+	raw := "codex transcript preamble\n" + echoed + "\n\nFinal answer:\n" + trailing
+
+	v, recovery, err := extractReviewVerdict(raw, nil)
+	if err != nil {
+		t.Fatalf("extract with echoed placeholder verdict: %v", err)
+	}
+	if !v.AllMet || v.Summary != "all acceptance criteria are met" {
+		t.Fatalf("verdict = %#v", v)
+	}
+	if recovery == nil || recovery.EchoesRejected == 0 {
+		t.Fatalf("expected an echo to be rejected, recovery = %#v", recovery)
+	}
+}
+
+func TestExtractReviewVerdictParsesVerdictPastOldBudget(t *testing.T) {
+	t.Parallel()
+
+	// The verdict sits far past the old 12k/24k truncation limits. Parsing runs on
+	// the untruncated output, so it still succeeds, and the persisted tail-preserving
+	// sample retains the trailing verdict for operators (#187).
+	filler := strings.Repeat("verbose codex review transcript line.\n", 1000) // > 24k runes
+	trailing := validReviewVerdictJSON("clean", true)
+	raw := filler + trailing
+
+	v, _, err := extractReviewVerdict(raw, nil)
+	if err != nil {
+		t.Fatalf("extract verdict past budget: %v", err)
+	}
+	if !v.AllMet || v.Summary != "clean" {
+		t.Fatalf("verdict = %#v", v)
+	}
+
+	sample, truncated := truncateReviewOutputTail(raw, reviewRawSampleLimit)
+	if !truncated {
+		t.Fatal("expected the sample to be truncated")
+	}
+	if !strings.Contains(sample, trailing) {
+		t.Fatalf("tail-preserving sample dropped the trailing verdict:\n%s", sample)
+	}
+	// A head-only truncation would have dropped the verdict — guard the regression.
+	if head, _ := truncateReviewOutput(raw, reviewRawSampleLimit); strings.Contains(head, trailing) {
+		t.Fatal("head-only truncation unexpectedly retained the verdict; test is not exercising the tail path")
+	}
+}
+
 func TestBuildPRBodyMentionsProvider(t *testing.T) {
 	t.Parallel()
 	body := buildPRBody(&Issue{Number: 1, Title: "Do it"}, "## User Stories\n- US 1\n\n## Acceptance Criteria\n- [ ] AC 1", "agent-codex-1-1", ProviderCodex)
