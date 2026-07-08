@@ -150,6 +150,8 @@ func normalizePresentationRole(role string) string {
 		return IntakeRoleReleaseAgent
 	case "platform_cat":
 		return IntakeRolePlatformAgent
+	case "platform_engineering_cat", "platform_eng_cat":
+		return IntakeRolePlatformEngineeringAgent
 	case "supervisor_cat":
 		return IntakeRoleSupervisor
 	default:

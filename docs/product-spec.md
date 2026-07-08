@@ -239,6 +239,13 @@ Expected components:
 
 `k8s-control` PR #66 stages the runtime envelope for dashboard and Slack hosting.
 
+Infra setup and runtime operations for `k8s-control` are handled through the
+Slack-first workflow by the **Platform Engineering agent**
+(`platform_engineering_agent`). Its permission boundary, `k8s-control` bootstrap
+runbook, secret-handling contract, dry-run readiness checklist, and Hetzner
+resource policy are documented in
+[`platform-engineering-agent.md`](./platform-engineering-agent.md).
+
 ## MVP Definition
 
 The first production MVP is a Codex-first autonomous dev pipeline with:

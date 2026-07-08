@@ -24,6 +24,11 @@
       "display_name": "Platform Cat",
       "icon_url": "https://example.com/agent-icons/platform.png"
     },
+    "platform_engineering_agent": {
+      "display_name": "Platform Engineering Cat",
+      "icon_url": "https://example.com/agent-icons/platform-engineering.png",
+      "avatar_url": "https://example.com/agent-icons/platform-engineering.png"
+    },
     "ui_review_agent": {
       "display_name": "UI Cat",
       "icon_url": "https://example.com/agent-icons/ui.png"
