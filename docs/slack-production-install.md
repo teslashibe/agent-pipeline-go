@@ -18,7 +18,9 @@ GitHub issue/PR IDs, pipeline IDs, action IDs, and actor mappings.
 
 > Future Slack persona exploration (Scope Cat / Pipeline Cat / Review Cat and the
 > rest of the display-identity model below) is tracked as future work in
-> [issue #78](https://github.com/teslashibe/agent-pipeline-go/issues/78). It is not
+> [issue #78](https://github.com/teslashibe/agent-pipeline-go/issues/78) and
+> scoped in [`slack-persona-bots-v2.md`](./slack-persona-bots-v2.md) (v2
+> individual mentionable persona bots vs. this v1 single-app path). It is not
 > immediate core work and does not block CLI/Git/Cursor hardening.
 
 Agent Pipeline keeps conversations trackable by creating or reusing one Slack
@@ -319,3 +321,10 @@ agent/persona attribution in messages and audit state.
 It is not the same as having nine independent Slack users. If separate member
 identities become necessary, add separate Slack apps/bots per agent persona and
 extend the Slack client config to select bot tokens per internal role.
+
+The v2 evaluation of individual mentionable persona bots — including why literal
+`@Scope Cat` mentions require a real bot user/app rather than only
+`chat:write.customize`, the multi-token config shape, per-app request routing,
+and the migration/rollback plans — is scoped in
+[`slack-persona-bots-v2.md`](./slack-persona-bots-v2.md), with checked-in per-persona
+app manifest templates in [`examples/slack-manifests/`](./examples/slack-manifests/).

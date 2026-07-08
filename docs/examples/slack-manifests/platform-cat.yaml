@@ -1,0 +1,41 @@
+# Slack app manifest template — Platform Cat (v2 persona bot)
+#
+# TEMPLATE ONLY. Manifests cover app config, not installation. After applying
+# this manifest you STILL must: install/reinstall the app (to mint the bot
+# token), get workspace admin approval, copy the bot token + signing secret into
+# SOPS-managed k8s Secrets, and invite the bot to intake channels.
+# See ./README.md for the manifest-vs-manual split and SOP.
+#
+# Persona slug: platform_cat  ->  internal role: platform_agent (intake_auth.go)
+# Replace agent-pipeline.example.com with the dev/prod ingress host.
+display_information:
+  name: Platform Cat
+  description: Runtime, deploy, and infrastructure status.
+  background_color: "#2c2d30"
+features:
+  bot_user:
+    display_name: Platform Cat
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read   # so @Platform Cat ... reaches /slack/events
+      - chat:write
+      - chat:write.customize
+      - commands
+      - channels:history    # thread replies in public intake channels
+      - channels:read
+      # - groups:history    # only if private channels are used
+      # - groups:read       # only if private channels are used
+settings:
+  event_subscriptions:
+    request_url: https://agent-pipeline.example.com/slack/events
+    bot_events:
+      - app_mention
+      - message.channels
+  interactivity:
+    is_enabled: true
+    request_url: https://agent-pipeline.example.com/slack/interactivity
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false
