@@ -41,6 +41,9 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("repo", mcp.Description("GitHub repo as owner/name")),
 		mcp.WithInteger("issue_number", mcp.Required()),
 		mcp.WithString("base_branch"),
+		mcp.WithString("feature_branch_key", mcp.Description("workspace feature-branch key resolved via the registry when base_branch is not set")),
+		mcp.WithString("workspace_id", mcp.Description("workspace id used to resolve feature_branch_key")),
+		mcp.WithString("workspace_registry"),
 		mcp.WithString("repo_dir"),
 		mcp.WithString("worktree_parent"),
 		mcp.WithString("plan_model"),
@@ -171,6 +174,7 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("github_login"),
 		mcp.WithString("role"),
 		mcp.WithString("workspace_registry"),
+		mcp.WithString("feature_branch_key", mcp.Description("workspace feature-branch key resolving the pipeline base branch via the registry")),
 		mcp.WithString("repo_dir"),
 		mcp.WithString("worktree_parent"),
 		mcp.WithString("rules_dir"),
@@ -192,6 +196,9 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithInteger("stale_after_minutes"),
 		mcp.WithInteger("hardening_threshold"),
 		mcp.WithString("expected_base_branch"),
+		mcp.WithString("feature_branch_key", mcp.Description("workspace feature-branch key resolving expected_base_branch via the registry")),
+		mcp.WithString("workspace_id", mcp.Description("workspace id used to resolve feature_branch_key")),
+		mcp.WithString("workspace_registry"),
 		mcp.WithString("qa_required_lanes"),
 		mcp.WithString("qa_optional_lanes"),
 	), handleSupervisorRun)
@@ -243,10 +250,18 @@ func handleSupervisorRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.Cal
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	expectedBaseBranch := req.GetString("expected_base_branch", "main")
+	if key := strings.TrimSpace(req.GetString("feature_branch_key", "")); key != "" {
+		base, err := resolveWorkspaceBaseBranch(req, key, req.GetString("expected_base_branch", ""))
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		expectedBaseBranch = base
+	}
 	cfg := pipeline.SupervisorConfig{
 		Repo:               repo,
 		EligibleLabels:     queueLabels,
-		ExpectedBaseBranch: req.GetString("expected_base_branch", "main"),
+		ExpectedBaseBranch: expectedBaseBranch,
 		QARuntimePolicy: pipeline.QARuntimeGatePolicy{
 			RequiredLanes: splitCSVArg(req.GetString("qa_required_lanes", "")),
 			OptionalLanes: splitCSVArg(req.GetString("qa_optional_lanes", "")),
@@ -299,6 +314,13 @@ func handleAgentRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTool
 
 func handlePipelineRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	cfg := pipelineConfigFromRequest(req)
+	if key := strings.TrimSpace(req.GetString("feature_branch_key", "")); key != "" {
+		base, err := resolveWorkspaceBaseBranch(req, key, req.GetString("base_branch", ""))
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+		cfg.BaseBranch = base
+	}
 	if cfg.Repo == "" {
 		return mcp.NewToolResultError("repo is required (argument or AGENT_DEFAULT_REPO)"), nil
 	}
@@ -621,6 +643,7 @@ func handleHandoffRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 	input := pipeline.HandoffInput{
 		ActionID:                  actionID,
 		Body:                      req.GetString("body", ""),
+		FeatureBranchKey:          req.GetString("feature_branch_key", ""),
 		DryRun:                    req.GetBool("dry_run", false),
 		RepoDir:                   firstNonEmpty(req.GetString("repo_dir", ""), os.Getenv("AGENT_REPO_DIR")),
 		WorktreeParent:            firstNonEmpty(req.GetString("worktree_parent", ""), os.Getenv("AGENT_WORKTREE_PARENT")),
@@ -767,6 +790,26 @@ func pipelineConfigFromRequest(req mcp.CallToolRequest) pipeline.PipelineConfig 
 		cfg.Timeout = time.Duration(mins) * time.Minute
 	}
 	return cfg
+}
+
+// resolveWorkspaceBaseBranch loads the workspace registry and resolves the base
+// branch for a feature branch key. An explicit base branch (when non-empty)
+// still wins over the registry default (#84).
+func resolveWorkspaceBaseBranch(req mcp.CallToolRequest, featureBranchKey, explicitBaseBranch string) (string, error) {
+	registryPath := firstNonEmpty(req.GetString("workspace_registry", ""), os.Getenv("AGENT_WORKSPACE_REGISTRY"), pipeline.DefaultWorkspaceRegistryPath)
+	workspaces, err := pipeline.LoadWorkspaceRegistry(registryPath)
+	if err != nil {
+		return "", err
+	}
+	workspaceID := firstNonEmpty(req.GetString("workspace_id", ""), os.Getenv("AGENT_WORKSPACE_ID"))
+	if workspaceID == "" {
+		return "", fmt.Errorf("workspace_id is required to resolve feature_branch_key %q", featureBranchKey)
+	}
+	workspace, err := workspaces.Workspace(workspaceID)
+	if err != nil {
+		return "", err
+	}
+	return workspace.Pipeline.ResolveBaseBranch(featureBranchKey, explicitBaseBranch)
 }
 
 func providerArg(req mcp.CallToolRequest) pipeline.Provider {

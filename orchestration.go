@@ -218,11 +218,18 @@ func buildChildIssueBody(state *IntakeState, scoped TicketRef, packet ScopePacke
 }
 
 func pipelineConfigForPacket(packet ScopePacket, issue TicketRef, workspace Workspace, in HandoffInput, slack SlackThreadRef) PipelineConfig {
+	// The feature branch key is validated in HandoffService.Start before this
+	// path runs, so an unknown key cannot reach here; fall back to BaseBranch on
+	// the impossible error to stay consistent with the dry-run builder (#84).
+	baseBranch, err := workspace.Pipeline.ResolveBaseBranch(in.FeatureBranchKey, "")
+	if err != nil {
+		baseBranch = workspace.Pipeline.BaseBranch
+	}
 	cfg := PipelineConfig{
 		Provider:                  workspace.Pipeline.Provider,
 		Repo:                      strings.TrimSpace(packet.Repo),
 		IssueNumber:               issue.IssueNumber,
-		BaseBranch:                workspace.Pipeline.BaseBranch,
+		BaseBranch:                baseBranch,
 		RepoDir:                   strings.TrimSpace(in.RepoDir),
 		WorktreeParent:            strings.TrimSpace(in.WorktreeParent),
 		PlanModel:                 workspace.Pipeline.PlanModel,

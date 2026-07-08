@@ -42,6 +42,7 @@ type HandoffInput struct {
 	Actor                     SlackActor
 	Body                      string
 	Workspace                 *Workspace
+	FeatureBranchKey          string
 	DryRun                    bool
 	RepoDir                   string
 	WorktreeParent            string
@@ -79,6 +80,11 @@ func (s HandoffService) Start(ctx context.Context, state *IntakeState, in Handof
 	workspace, err := s.resolveWorkspace(state, in.Workspace)
 	if err != nil {
 		return HandoffResult{}, err
+	}
+	// Validate the optional feature branch key once so both the dry-run and live
+	// paths agree and a bad key fails fast before any side effects (#84).
+	if _, err := workspace.Pipeline.ResolveBaseBranch(in.FeatureBranchKey, ""); err != nil {
+		return HandoffResult{}, fmt.Errorf("handoff: %w", err)
 	}
 	now := s.now()
 	configs, records, err := buildHandoffConfigs(state, *workspace, in, now)
@@ -210,6 +216,10 @@ func buildHandoffConfigs(state *IntakeState, workspace Workspace, in HandoffInpu
 	if len(packets) == 0 {
 		return nil, nil, errors.New("handoff: scope packet is required before pipeline start")
 	}
+	baseBranch, err := workspace.Pipeline.ResolveBaseBranch(in.FeatureBranchKey, "")
+	if err != nil {
+		return nil, nil, fmt.Errorf("handoff: %w", err)
+	}
 	configs := make([]PipelineConfig, 0, len(packets))
 	records := make([]HandoffRecord, 0, len(packets))
 	for _, packet := range packets {
@@ -224,7 +234,7 @@ func buildHandoffConfigs(state *IntakeState, workspace Workspace, in HandoffInpu
 			Provider:                  workspace.Pipeline.Provider,
 			Repo:                      strings.TrimSpace(packet.Repo),
 			IssueNumber:               ticket.IssueNumber,
-			BaseBranch:                workspace.Pipeline.BaseBranch,
+			BaseBranch:                baseBranch,
 			RepoDir:                   strings.TrimSpace(in.RepoDir),
 			WorktreeParent:            strings.TrimSpace(in.WorktreeParent),
 			PlanModel:                 workspace.Pipeline.PlanModel,
