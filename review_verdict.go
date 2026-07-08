@@ -387,8 +387,10 @@ func recordReviewOutputFailure(state *PipelineState, res *StageResult, err error
 		diag.LastError = err.Error()
 	}
 
-	// Compact sample replaces the bulky inline raw output.
-	sample, sampleTruncated := truncateReviewOutput(raw, reviewRawSampleLimit)
+	// Compact sample replaces the bulky inline raw output. Preserve the tail so
+	// the trailing verdict (where a verbose provider puts it) survives for a human
+	// recovering the run (#187).
+	sample, sampleTruncated := truncateReviewOutputTail(raw, reviewRawSampleLimit)
 	diag.Sample = sample
 	diag.SampleTruncated = sampleTruncated
 
@@ -565,10 +567,16 @@ func proseReviewVerdictCandidates(s string) []reviewVerdictCandidate {
 	}
 	objects := extractJSONObjects(s)
 	out := make([]reviewVerdictCandidate, 0, len(objects))
-	for i, object := range objects {
+	// Scan from the END. A verbose provider CLI (e.g. Codex/gpt-5.5) echoes the
+	// whole review prompt — and any JSON embedded in the diff — before emitting
+	// its answer, so the real verdict is the LAST valid object, never the first.
+	// Iterating in reverse makes the trailing verdict the preferred candidate
+	// while a genuine conflict between two distinct real verdicts is still caught
+	// by selectReviewVerdictCandidate (issues #163, #187).
+	for i := len(objects) - 1; i >= 0; i-- {
 		out = append(out, reviewVerdictCandidate{
 			source: fmt.Sprintf("json_object[%d]", i),
-			raw:    object,
+			raw:    objects[i],
 		})
 	}
 	return out
@@ -661,6 +669,7 @@ func selectReviewVerdictCandidate(strategy string, candidates []reviewVerdictCan
 	var selectedCanonical string
 	var selectedRepair bool
 	validCount := 0
+	echoesRejected := 0
 	var firstErr error
 	for _, candidate := range candidates {
 		v, err := decodeReviewVerdictObject([]byte(candidate.raw))
@@ -668,6 +677,16 @@ func selectReviewVerdictCandidate(strategy string, candidates []reviewVerdictCan
 			if firstErr == nil {
 				firstErr = err
 			}
+			continue
+		}
+		// Drop prompt-template echoes before counting the candidate. A verbose
+		// provider that parrots buildReviewPrompt back can emit an object that
+		// decodes cleanly but only carries the prompt's placeholder text; treating
+		// it as a real verdict would spuriously conflict with the true trailing
+		// verdict and route a clean PR to manual_review (issue #187, mirroring
+		// #163's isFinalReviewTemplateEcho).
+		if isReviewVerdictPromptEcho(v) {
+			echoesRejected++
 			continue
 		}
 		canonical := canonicalReviewVerdict(v)
@@ -686,9 +705,14 @@ func selectReviewVerdictCandidate(strategy string, candidates []reviewVerdictCan
 		}
 	}
 	recovery.CandidateCount = len(candidates)
+	recovery.EchoesRejected = echoesRejected
 	if validCount == 0 {
 		if firstErr == nil {
-			firstErr = fmt.Errorf("no valid ReviewVerdict JSON object candidates")
+			if echoesRejected > 0 {
+				firstErr = fmt.Errorf("only prompt-template echo ReviewVerdict candidates")
+			} else {
+				firstErr = fmt.Errorf("no valid ReviewVerdict JSON object candidates")
+			}
 		}
 		recovery.RejectedReason = firstErr.Error()
 		return nil, recovery, firstErr
@@ -697,6 +721,71 @@ func selectReviewVerdictCandidate(strategy string, candidates []reviewVerdictCan
 	recovery.RepairUsed = selectedRepair
 	recovery.Confidence = "high"
 	return selected, recovery, nil
+}
+
+// reviewVerdictPromptPlaceholders are the literal placeholder strings that only
+// appear in the buildReviewPrompt template (prompts.go). A decoded ReviewVerdict
+// carrying any of them is the prompt echoed back by a verbose provider CLI, not a
+// real answer. Kept structural (angle-bracket placeholders / unresolved enum
+// lists) so a genuine verdict is never misclassified as an echo — see the
+// fail-closed invariant in docs/specs/review-verdict.md and #163's
+// isFinalReviewTemplateEcho.
+var reviewVerdictPromptPlaceholders = []string{
+	"<one or two sentence summary of the review>",
+	"<AC text>",
+	"<why met, unmet, or deferred>",
+	"<required only when status is deferred",
+	"<issue 1>",
+	"<issue 2>",
+	"<same text as blocking_issues entry>",
+	"<why this classification applies>",
+	"<optional non-blocking suggestion>",
+}
+
+// isReviewVerdictPromptEcho reports whether a decoded verdict is the review
+// prompt template echoed back rather than a real verdict: only the template ever
+// carries the placeholder markers or the unresolved status enum "met|unmet|deferred".
+func isReviewVerdictPromptEcho(v *ReviewVerdict) bool {
+	if v == nil {
+		return false
+	}
+	if reviewVerdictHasPromptPlaceholder(v.Summary) {
+		return true
+	}
+	for _, ac := range v.Acceptance {
+		if reviewVerdictHasPromptPlaceholder(ac.Criterion) ||
+			reviewVerdictHasPromptPlaceholder(ac.Reason) ||
+			reviewVerdictHasPromptPlaceholder(ac.FollowUpTitle) {
+			return true
+		}
+	}
+	for _, issue := range v.BlockingIssues {
+		if reviewVerdictHasPromptPlaceholder(issue) {
+			return true
+		}
+	}
+	for _, cls := range v.BlockingClassifications {
+		if reviewVerdictHasPromptPlaceholder(cls.Issue) ||
+			reviewVerdictHasPromptPlaceholder(cls.Reason) ||
+			strings.Contains(cls.Classification, "|") {
+			return true
+		}
+	}
+	for _, s := range v.Suggestions {
+		if reviewVerdictHasPromptPlaceholder(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func reviewVerdictHasPromptPlaceholder(s string) bool {
+	for _, placeholder := range reviewVerdictPromptPlaceholders {
+		if strings.Contains(s, placeholder) {
+			return true
+		}
+	}
+	return false
 }
 
 func canonicalReviewVerdict(v *ReviewVerdict) string {
