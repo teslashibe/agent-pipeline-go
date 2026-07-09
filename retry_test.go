@@ -29,6 +29,8 @@ func TestClassifyErrorBoundaries(t *testing.T) {
 		{"provider-auth sentinel", fmt.Errorf("wrap: %w", ErrProviderAuthExhausted), ClassProviderAuth},
 		{"provider-auth sentinel with quota wording stays provider-auth", fmt.Errorf("%w: claude: out of quota, usage limit reached", ErrProviderAuthExhausted), ClassProviderAuth},
 		{"deterministic bad config", errors.New("invalid config: missing repo"), ClassDeterministic},
+		{"codex input length limit deterministic", errors.New("turn/start failed: Input exceeds the maximum length of 1048576 characters. (code -32602)"), ClassDeterministic},
+		{"codex -32602 code deterministic", errors.New("codex: exit code 1: error -32602"), ClassDeterministic},
 		{"unknown transient", errors.New("connection reset by peer"), ClassTransient},
 	}
 	for _, tc := range cases {
