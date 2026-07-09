@@ -154,6 +154,7 @@ const (
 	PipelineStatusRunning               = pipeline.PipelineStatusRunning
 	ClassRateLimit                      = pipeline.ClassRateLimit
 	ClassSessionLimit                   = pipeline.ClassSessionLimit
+	ClassProviderAuth                   = pipeline.ClassProviderAuth
 	SupervisorOnSessionLimitSleep       = pipeline.SupervisorOnSessionLimitSleep
 	SupervisorOnSessionLimitFailover    = pipeline.SupervisorOnSessionLimitFailover
 	ProviderClaude                      = pipeline.ProviderClaude
@@ -196,6 +197,7 @@ var (
 	ClassifyError                     = pipeline.ClassifyError
 	ErrRateLimited                    = pipeline.ErrRateLimited
 	ErrSessionLimited                 = pipeline.ErrSessionLimited
+	ErrProviderAuthExhausted          = pipeline.ErrProviderAuthExhausted
 	EvaluatePRMergeGate               = pipeline.EvaluatePRMergeGate
 	EvaluateQARuntimeGate             = pipeline.EvaluateQARuntimeGate
 	ReviewMergeGatePasses             = pipeline.ReviewMergeGatePasses

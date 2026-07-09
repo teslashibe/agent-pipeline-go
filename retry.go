@@ -38,6 +38,13 @@ const (
 	ClassDeterministic
 	// ClassAuth is an authentication / login failure.
 	ClassAuth
+	// ClassProviderAuth is a provider auth/quota exhaustion that a probe has
+	// confirmed (the provider CLI is logged out or out of quota). Unlike a
+	// generic transient exit-1, it will not self-heal on retry: it needs an
+	// operator to re-authenticate (or provider failover). It is terminal so the
+	// retry budget is preserved for an actionable escalation rather than spent on
+	// backoff-to-exhaustion (#212).
+	ClassProviderAuth
 )
 
 // String returns a short, stable label for the class, suitable for logs and
@@ -54,6 +61,8 @@ func (c ErrorClass) String() string {
 		return "deterministic"
 	case ClassAuth:
 		return "auth"
+	case ClassProviderAuth:
+		return "provider-auth"
 	default:
 		return "unknown"
 	}
@@ -87,6 +96,13 @@ func classifyError(err error) ErrorClass {
 		return ClassUnknown
 	}
 	// Sentinel-based classification is the most precise; check it first.
+	// Provider auth/quota exhaustion is checked before the session/rate-limit
+	// heuristics: the wrapped detail can carry "quota"/"limit" wording, but a
+	// probe has already confirmed the CLI is logged out / out of quota, so it is
+	// terminal (re-auth or failover) rather than a self-healing limit (#212).
+	if errors.Is(err, ErrProviderAuthExhausted) {
+		return ClassProviderAuth
+	}
 	if errors.Is(err, ErrReviewVerdictInvalid) {
 		return ClassDeterministic
 	}
