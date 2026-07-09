@@ -256,7 +256,13 @@ func (s IssueStackSupervisor) executeOperatorAction(ctx, parentCtx context.Conte
 		if strings.TrimSpace(node.PipelineID) == "" {
 			return errors.New("node has no pipeline to resume")
 		}
-		if err := s.startWorkerDetached(parentCtx, node.PipelineID, true); err != nil {
+		// Resume only when a run-state file exists; otherwise the worker
+		// failed before writing any (e.g. a tick-sized start timeout) and a
+		// -resume would fail with "pipeline not found". Cold-start fresh
+		// instead. The worker also cold-starts on -resume without run-state,
+		// but keeping the flag correct makes the behavior explicit. See #208.
+		resume := s.pipelineRunStateExists(node.PipelineID)
+		if err := s.startWorkerDetached(parentCtx, node.PipelineID, resume); err != nil {
 			return err
 		}
 		s.setNodeRunningAfterOperator(node, now)
