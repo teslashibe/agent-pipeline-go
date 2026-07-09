@@ -502,6 +502,15 @@ func TestFinalValidateRoutesToReconcile(t *testing.T) {
 }
 
 func TestRecoverHighlightsAttentionNodes(t *testing.T) {
+	// Scope the pipeline state dir to a temp dir and write a run-state file for
+	// agent-pipe-1 so recovery guidance emits the -resume command (run-state
+	// exists). See issue #208.
+	stateDir := t.TempDir()
+	t.Setenv("AGENT_STATE_DIR", stateDir)
+	store := pipeline.NewDiskStore()
+	if err := store.WriteState(&pipeline.PipelineState{ID: "agent-pipe-1", Status: "running"}, 0); err != nil {
+		t.Fatalf("write run-state: %v", err)
+	}
 	fake := &fakeStackService{statusState: &pipeline.IssueStack{
 		StackID:        "stack-r",
 		Status:         pipeline.IssueStackStatusBlocked,
@@ -524,6 +533,35 @@ func TestRecoverHighlightsAttentionNodes(t *testing.T) {
 	}
 	if strings.Contains(out, "owner/name#2") {
 		t.Fatalf("completed node should not be flagged:\n%s", out)
+	}
+}
+
+// TestRecoverFreshStartsWhenNoRunState covers the #208 fix: when a node's worker
+// failed before writing any run-state (only <id>.config.json, or nothing,
+// exists), recovery guidance must emit a fresh start (`-pipeline <id>` without
+// `-resume`) because `-resume` would fail with "pipeline not found".
+func TestRecoverFreshStartsWhenNoRunState(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("AGENT_STATE_DIR", stateDir)
+	fake := &fakeStackService{statusState: &pipeline.IssueStack{
+		StackID:        "stack-r",
+		Status:         pipeline.IssueStackStatusBlocked,
+		BlockingReason: "node blocked",
+		Nodes: []pipeline.IssueStackNode{
+			{ID: "owner/name#1", Status: pipeline.IssueStackNodeBlocked, BlockingReason: "start worker: context deadline exceeded", PipelineID: "agent-pipe-1"},
+		},
+	}}
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"recover", "--stack-id", "stack-r"}, &stdout, &stderr, func(string) stackService { return fake }, nilValidatorFactory)
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "agent-mcp-worker -pipeline agent-pipe-1\n") {
+		t.Fatalf("recover output missing fresh-start guidance:\n%s", out)
+	}
+	if strings.Contains(out, "agent-pipe-1 -resume") {
+		t.Fatalf("recover output should not suggest -resume without run-state:\n%s", out)
 	}
 }
 

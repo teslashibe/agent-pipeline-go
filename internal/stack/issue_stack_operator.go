@@ -26,10 +26,50 @@ type OperatorInvoker interface {
 
 // providerOperatorInvoker is the default OperatorInvoker: it runs the operator
 // through the provider seam and parses the decision, with one strict-retry
-// re-prompt on a parse failure (mirroring the review-verdict path).
+// re-prompt on a parse failure (mirroring the review-verdict path). The
+// operator is the auto-recovery plane, so it must itself be resilient: under
+// load the CLI gets SIGKilled (`exit code -1: signal ...`) and blocked nodes
+// never get operated on. Invoke therefore wraps the call in bounded
+// retry/backoff and, on a signal-death error that persists, fails over to the
+// alternate provider (claude<->codex) before giving up (#209 AC4).
 type providerOperatorInvoker struct{}
 
+// operatorInvokeRetry bounds the per-provider retry/backoff for the operator
+// call. Signal-death and other transient errors retry under capped backoff.
+var operatorInvokeRetry = RetryPolicy{MaxRetries: 2, BaseDelay: 2 * time.Second, MaxDelay: 30 * time.Second}
+
 func (providerOperatorInvoker) Invoke(ctx context.Context, req StackOperatorRequest) (*OperatorDecision, error) {
+	var lastErr error
+	for _, provider := range operatorFailoverProviders(req.Provider) {
+		attempt := req
+		attempt.Provider = provider
+		var decision *OperatorDecision
+		err := operatorInvokeRetry.RunWithRetry(ctx, "operator:"+string(provider), func() error {
+			d, e := runOperatorOnce(ctx, attempt)
+			if e != nil {
+				return e
+			}
+			decision = d
+			return nil
+		}, nil)
+		if err == nil {
+			return decision, nil
+		}
+		lastErr = err
+		// Fail over to the alternate provider only when the death looks like a
+		// signal/SIGKILL under load; a deterministic parse/auth error would recur on
+		// the other provider too, so surface it immediately for escalation.
+		if !isSignalDeathError(err) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+// runOperatorOnce runs the operator provider once and parses the decision, with
+// one strict-retry re-prompt on a parse failure (the original single-shot
+// behaviour). It is the unit the retry/failover wrapper drives.
+func runOperatorOnce(ctx context.Context, req StackOperatorRequest) (*OperatorDecision, error) {
 	res, err := RunStackOperatorFunc(ctx, req)
 	if err != nil {
 		return nil, err
@@ -45,6 +85,38 @@ func (providerOperatorInvoker) Invoke(ctx context.Context, req StackOperatorRequ
 		return nil, err
 	}
 	return ParseOperatorDecision(res2)
+}
+
+// operatorFailoverProviders returns the ordered provider candidates for an
+// operator invocation: the requested provider first, then the alternate of the
+// claude<->codex pair so a signal-death under load fails over to a fresh CLI.
+func operatorFailoverProviders(primary Provider) []Provider {
+	p := strings.TrimSpace(string(primary))
+	if p == "" {
+		p = string(ProviderClaude)
+	}
+	out := []Provider{Provider(p)}
+	alt := ProviderCodex
+	if strings.EqualFold(p, string(ProviderCodex)) {
+		alt = ProviderClaude
+	}
+	if !strings.EqualFold(p, string(alt)) {
+		out = append(out, alt)
+	}
+	return out
+}
+
+// isSignalDeathError reports whether an operator error is a signal-death /
+// SIGKILL under load (`claude: exit code -1: signal: killed`) rather than a
+// clean provider failure. Only these fail over to the alternate provider.
+func isSignalDeathError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "signal") ||
+		strings.Contains(lower, "exit code -1") ||
+		strings.Contains(lower, "killed")
 }
 
 func (s IssueStackSupervisor) operatorInvoker() OperatorInvoker {
@@ -256,7 +328,13 @@ func (s IssueStackSupervisor) executeOperatorAction(ctx, parentCtx context.Conte
 		if strings.TrimSpace(node.PipelineID) == "" {
 			return errors.New("node has no pipeline to resume")
 		}
-		if err := s.startWorkerDetached(parentCtx, node.PipelineID, true); err != nil {
+		// Resume only when a run-state file exists; otherwise the worker
+		// failed before writing any (e.g. a tick-sized start timeout) and a
+		// -resume would fail with "pipeline not found". Cold-start fresh
+		// instead. The worker also cold-starts on -resume without run-state,
+		// but keeping the flag correct makes the behavior explicit. See #208.
+		resume := s.pipelineRunStateExists(node.PipelineID)
+		if err := s.startWorkerDetached(parentCtx, node.PipelineID, resume); err != nil {
 			return err
 		}
 		s.setNodeRunningAfterOperator(node, now)

@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 const (
@@ -36,6 +38,10 @@ type IssueStackGitHubClient interface {
 	CommentIssue(ctx context.Context, repo string, number int, body string) error
 	// CommentPR posts a comment on a PR. Used to escalate on a blocked node's PR.
 	CommentPR(ctx context.Context, repo string, number int, body string) error
+	// CloseIssue closes a follow-up issue (optionally with a comment). Used by
+	// the end-of-run sweep to consolidate duplicates and auto-close follow-ups
+	// verified as already addressed in the merged code (#219).
+	CloseIssue(ctx context.Context, repo string, number int, comment string) error
 	// DeleteRemoteBranch deletes a merged child PR's remote branch per the
 	// cleanup.on_node_merge policy.
 	DeleteRemoteBranch(ctx context.Context, repo, branch string) error
@@ -134,6 +140,12 @@ type IssueStackSupervisor struct {
 	// defaults to Cleanup.
 	CleanupRunner func(context.Context, CleanupOptions) (CleanupResult, error)
 
+	// FollowUpReVerifier re-checks a deferred follow-up against the merged
+	// feature branch during the end-of-run sweep (#219). Nil disables re-verify
+	// (the sweep degrades to dedupe-only); the daemon wires a provider-backed
+	// re-verifier, tests inject a fake.
+	FollowUpReVerifier FollowUpReVerifier
+
 	// writeGuard threads the per-tick optimistic-concurrency expectation through
 	// every state write the tick makes (persistSideEffect, blocked persists, the
 	// final write, and the shared final validator). It is set at the top of
@@ -197,9 +209,26 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		}
 		return s.result(stack, report, "feature branch verification failed"), nil
 	}
-	if err := s.prepareFinalBranch(ctx, stack, now); err != nil {
+	// parentCtx (not the tick-bounded ctx): the preparer's fetch/checkout derive
+	// their own dedicated timeout class and must not inherit the short tick
+	// deadline that SIGKILLs git under load (#207, ties into #172).
+	if err := s.prepareFinalBranch(parentCtx, stack, now); err != nil {
 		if errors.Is(err, ErrIssueStackVersionConflict) {
 			return s.conflictSkip(stack, report), nil
+		}
+		// A transient preparer failure (signal: killed / deadline / stale
+		// index.lock that survived retries) is treated as soft while member nodes
+		// are still progressing: record it and let the next tick retry with a
+		// fresh lock-cleanup pass instead of flipping the whole stack blocked
+		// (#207, AC 5). A persistent transient failure still eventually blocks once
+		// no member is running to justify the reprieve.
+		if gitops.IsTransientGitError(err) && issueStackHasRunningNodes(stack) {
+			stack.AppendAudit(IssueStackAuditFinalValidation, "", "", "",
+				"final branch preparation hit a transient git error; retrying next tick while members run: "+err.Error(), now)
+			if werr := s.persistSideEffect(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
+				return s.conflictSkip(stack, report), nil
+			}
+			return s.result(stack, report, "final branch preparation deferred (transient)"), nil
 		}
 		s.persistBlocked(stack, "", err.Error(), now)
 		if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
@@ -218,6 +247,13 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	// parentCtx (not the tick-bounded ctx): worker-start launches derive their own
 	// worker-start timeout class and must not inherit the short tick deadline (#205).
 	if err := s.recoverRuns(ctx, parentCtx, stack, &report, now); err != nil {
+		return s.reconcileError(stack, report, err)
+	}
+	// Refresh stale/behind child PRs directly from the supervisor before handing
+	// off to the operator plane (which is a no-op unless operator mode is set), so
+	// a node stuck merge_state=behind/conflicting recovers even in operator=off
+	// runs (#209 AC3).
+	if err := s.refreshStuckChildPRs(ctx, parentCtx, stack, &report, now); err != nil {
 		return s.reconcileError(stack, report, err)
 	}
 	if err := s.runOperator(ctx, parentCtx, stack, &report, now); err != nil {
@@ -251,6 +287,12 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		}
 	}
 	updateIssueStackStatus(stack, now)
+	// End-of-run follow-up sweep (#219): once every core node has merged, dedupe
+	// and re-verify the deferred follow-ups against the merged code BEFORE final
+	// validation opens the final PR, so the PR body can cite the verified-
+	// remaining backlog. Fail-open, idempotent (audit-key guarded), never changes
+	// stack status. parentCtx: a provider re-review derives its own timeout class.
+	s.sweepOnStackComplete(parentCtx, stack, now)
 	// parentCtx (not the tick-bounded ctx): final validation derives its own
 	// final-review timeout class and must not inherit the tick deadline.
 	if err := s.reconcileFinalValidation(parentCtx, stack, &report, now); err != nil {
@@ -483,11 +525,31 @@ func (s IssueStackSupervisor) ensureFeatureBranch(ctx context.Context, stack *Is
 	return nil
 }
 
+// issueStackHasRunningNodes reports whether any member node is still running, so
+// a transient final-branch-preparer failure can be deferred rather than flipping
+// a stack whose members are healthy to blocked (#207, AC 5).
+func issueStackHasRunningNodes(stack *IssueStack) bool {
+	if stack == nil {
+		return false
+	}
+	for _, node := range stack.Nodes {
+		if node.Status == IssueStackNodeRunning {
+			return true
+		}
+	}
+	return false
+}
+
 func (s IssueStackSupervisor) prepareFinalBranch(ctx context.Context, stack *IssueStack, now time.Time) error {
 	if s.FinalBranchPreparer == nil {
 		return nil
 	}
-	if err := s.FinalBranchPreparer.PrepareFinalBranch(ctx, stack.FeatureBranch); err != nil {
+	// Detach from the tick deadline onto the final-review timeout class so the
+	// preparer's git has room to fetch/checkout under load without being
+	// SIGKILLed by a tick-sized bound (#207, AC 4).
+	prepareCtx, cancel := s.finalReviewContext(ctx)
+	defer cancel()
+	if err := s.FinalBranchPreparer.PrepareFinalBranch(prepareCtx, stack.FeatureBranch); err != nil {
 		return err
 	}
 	s.auditOnce(stack, IssueStackAuditBranchVerified, "", auditKey(IssueStackAuditBranchVerified, "", stack.FeatureBranch, "final"), "final validation branch prepared from origin/"+stack.FeatureBranch, now)
@@ -571,7 +633,15 @@ func (s IssueStackSupervisor) refreshNodes(ctx, parentCtx context.Context, stack
 			stack.AppendAudit(IssueStackAuditNodeStatusChange, node.ID, "", node.Status, "blocked node refreshed from running child pipeline", now)
 		case pipelineNeedsManualReview(st):
 			s.blockNode(stack, node.ID, "manual-review/provider-output failure requires human input", report, now)
-		case st.Status == PipelineStatusFailed || st.Status == PipelineStatusCancelled:
+		case st.Status == PipelineStatusFailed:
+			// A transiently-failed node auto-resumes under a bounded budget instead of
+			// blocking until a human runs -resume (#209 AC1). Only a deterministic /
+			// budget-exhausted failure falls through to a block.
+			if s.coldRestartNode(parentCtx, stack, node, st, report, now) {
+				continue
+			}
+			s.blockNode(stack, node.ID, firstNonEmptyIntake(st.Error, "pipeline failed"), report, now)
+		case st.Status == PipelineStatusCancelled:
 			s.blockNode(stack, node.ID, firstNonEmptyIntake(st.Error, st.Status, "pipeline failed"), report, now)
 		}
 	}

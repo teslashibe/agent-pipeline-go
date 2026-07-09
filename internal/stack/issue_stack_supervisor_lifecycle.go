@@ -78,11 +78,83 @@ func (s IssueStackSupervisor) recoverRuns(ctx, parentCtx context.Context, stack 
 			if err := s.persistSideEffect(stack); err != nil {
 				return err
 			}
+		case SupervisorRecoveryColdRestart:
+			// A transiently-failed node (intermittent codex exit 1, network blip)
+			// self-heals on a bounded cold-restart instead of dying until a human runs
+			// -resume (#209 AC1). Shared with refreshNodes; the audit-version dedup in
+			// coldRestartNode makes a second call this tick a no-op.
+			s.coldRestartNode(parentCtx, stack, node, st, report, now)
+			if err := s.persistSideEffect(stack); err != nil {
+				return err
+			}
 		case SupervisorRecoveryRequestHumanInput, SupervisorRecoveryOpenPRManually:
 			s.blockNode(stack, node.ID, firstNonEmptyIntake(fc.Reason, "human input required"), report, now)
 		}
 	}
 	return nil
+}
+
+// coldRestartNode auto-resumes a transiently-failed node under a bounded budget
+// (#209 AC1). It returns true when it handled the node — restarted it (keeping it
+// running), no-oped because this failure was already restarted, or blocked +
+// escalated after exhausting the budget — so the caller does not also block it.
+// It returns false only when the failure is not a cold-restart case (e.g. a
+// deterministic failure), leaving the caller to block/escalate as before. The
+// audit key includes the pipeline's failure version so repeated ticks on the same
+// failure never double-restart, while a genuinely new failure earns a fresh one.
+func (s IssueStackSupervisor) coldRestartNode(parentCtx context.Context, stack *IssueStack, node *IssueStackNode, st *PipelineState, report *SupervisorReport, now time.Time) bool {
+	if st == nil {
+		return false
+	}
+	// A node stuck on a merge-gate freshness/conflict state is the merge-gate /
+	// operator's domain (refresh_child_pr / rebase_and_refix); a blind cold-restart
+	// would resume the worker on an un-rebased branch. Leave those to their path.
+	if isBlockedMergeState(node.MergeState) {
+		return false
+	}
+	fc := ClassifySupervisorFailure(st, SupervisorConfig{Repo: stack.Repo, Now: now, StaleAfter: s.staleAfter(), ExpectedBaseBranch: stack.FeatureBranch})
+	if fc.RecoveryAction != SupervisorRecoveryColdRestart {
+		return false
+	}
+	budget := s.maxColdRestarts(stack)
+	if node.ColdRestarts >= budget {
+		reason := fmt.Sprintf("pipeline failed transiently and exhausted cold-restart budget (%d): %s", budget, firstNonEmptyIntake(st.Error, "transient failure"))
+		s.blockNode(stack, node.ID, reason, report, now)
+		s.escalate(stack, node, reason, report, now)
+		return true
+	}
+	key := auditKey(IssueStackAuditColdRestart, node.ID, node.PipelineID, fmt.Sprint(st.Version))
+	if s.hasAudit(stack, IssueStackAuditColdRestart, node.ID, key) {
+		return true
+	}
+	// Resume only when a run-state file exists; otherwise cold-start fresh so a
+	// worker that died before writing run-state does not fail with "pipeline not
+	// found" (mirrors the operator resume path, #208).
+	resume := s.pipelineRunStateExists(node.PipelineID)
+	if err := s.startWorkerDetached(parentCtx, node.PipelineID, resume); err != nil {
+		s.blockNode(stack, node.ID, err.Error(), report, now)
+		return true
+	}
+	node.ColdRestarts++
+	node.Status = IssueStackNodeRunning
+	node.Error = ""
+	node.BlockingReason = ""
+	node.CompletedAt = nil
+	node.UpdatedAt = now
+	stack.AppendAudit(IssueStackAuditColdRestart, node.ID, "", node.Status, key+fmt.Sprintf(" cold-restarted transiently-failed pipeline (%d/%d)", node.ColdRestarts, budget), now)
+	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, SupervisorRecoveryColdRestart, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, firstNonEmptyIntake(st.Error, "transient failure"), now))
+	return true
+}
+
+// maxColdRestarts returns the policy-bounded cold-restart budget for a
+// transiently-failed node, falling back to the documented default (#209 AC1).
+func (s IssueStackSupervisor) maxColdRestarts(stack *IssueStack) int {
+	if stack != nil {
+		if n := stack.Supervisor.Policy.Recovery.MaxColdRestarts; n > 0 {
+			return n
+		}
+	}
+	return DefaultSupervisorMaxColdRestarts
 }
 
 func (s IssueStackSupervisor) recoverManuallyMergedPRs(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
@@ -265,6 +337,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 			continue
 		}
 		node.RebaseRefixAttempts = 0
+		node.ColdRestarts = 0
 		s.recordMergeGate(stack, node, true, "PR passed supervisor merge gates", report, now)
 		key := auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber))
 		if s.hasAudit(stack, IssueStackAuditMerge, node.ID, key) {
@@ -450,6 +523,11 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 		// stalling the node (#200).
 		ProviderFailover: stackProvidersFailover(stack.Supervisor.Policy.Providers.Failover),
 		OnSessionLimit:   strings.TrimSpace(stack.Supervisor.Policy.Providers.OnSessionLimit),
+		// Per-provider credential account pools so a session/rate-limited account
+		// rotates to the next pre-authed account of the same provider before
+		// cross-provider failover (#203).
+		ProviderAccounts: stackProviderAccounts(stack.Supervisor.Policy.Providers.Accounts),
+		AccountRotation:  strings.TrimSpace(stack.Supervisor.Policy.Providers.AccountRotation),
 	}
 	return applyIssueStackPipelineEnv(cfg)
 }
@@ -557,6 +635,18 @@ func (s IssueStackSupervisor) recoverVerifiedHandoff(ctx, parentCtx context.Cont
 	return true, "", nil
 }
 
+// pipelineRunStateExists reports whether a pipeline run-state file exists on
+// disk for the given pipeline ID. Recovery guidance uses this to distinguish a
+// worker that failed after writing run-state (recoverable via -resume) from one
+// that failed before writing any (needs a fresh start). See issue #208.
+func (s IssueStackSupervisor) pipelineRunStateExists(pipelineID string) bool {
+	if s.PipelineStore == nil || strings.TrimSpace(pipelineID) == "" {
+		return false
+	}
+	_, ok := s.PipelineStore.ReadState(pipelineID)
+	return ok
+}
+
 func (s IssueStackSupervisor) pipelineStateForNode(node *IssueStackNode) (*PipelineState, bool) {
 	if s.PipelineStore == nil || node == nil || strings.TrimSpace(node.PipelineID) == "" {
 		return nil, false
@@ -623,7 +713,45 @@ func applyIssueStackPipelineEnv(cfg PipelineConfig) PipelineConfig {
 	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_ON_SESSION_LIMIT")); v != "" {
 		cfg.OnSessionLimit = v
 	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_PROVIDER_ACCOUNTS")); v != "" {
+		if accounts := stackProviderAccounts(ParseProviderAccountsEnv(v)); len(accounts) > 0 {
+			cfg.ProviderAccounts = accounts
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_ACCOUNT_ROTATION")); v != "" {
+		cfg.AccountRotation = v
+	}
 	return cfg
+}
+
+// stackProviderAccounts converts policy/env provider→account-name maps (keyed by
+// provider string) into the typed PipelineConfig.ProviderAccounts map, dropping
+// empty providers/names (#203).
+func stackProviderAccounts(accounts map[string][]string) map[Provider][]string {
+	if len(accounts) == 0 {
+		return nil
+	}
+	out := make(map[Provider][]string, len(accounts))
+	for provider, names := range accounts {
+		key := strings.TrimSpace(provider)
+		if key == "" {
+			continue
+		}
+		cleaned := make([]string, 0, len(names))
+		for _, n := range names {
+			if trimmed := strings.TrimSpace(n); trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
+		}
+		if len(cleaned) == 0 {
+			continue
+		}
+		out[Provider(key)] = cleaned
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // stackProvidersFailover converts policy/env provider names into the typed

@@ -148,6 +148,50 @@ func TestIssueStackOperatorReplaysIssue83WithZeroHumanActions(t *testing.T) {
 	}
 }
 
+// Issue #208: resume_worker cold-starts (resume=false) when the node has no
+// pipeline run-state on disk, because -resume would fail with "pipeline not
+// found". When run-state exists it resumes (resume=true).
+func TestIssueStackOperatorResumeWorkerFreshStartsWithoutRunState(t *testing.T) {
+	run := func(t *testing.T, states map[string]*PipelineState, wantResume bool) {
+		t.Helper()
+		now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
+		stack := issueStackSupervisorFixture(t, now)
+		if err := SetIssueStackNodeStatus(stack, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+			Status: IssueStackNodeBlocked, BlockingReason: "start worker: context deadline exceeded", PipelineID: "pipe-88",
+		}, now); err != nil {
+			t.Fatalf("SetIssueStackNodeStatus: %v", err)
+		}
+		stack.Supervisor.Policy.Operator.Mode = SupervisorOperatorModeAct
+
+		gh := &fakeIssueStackGitHub{}
+		op := &fakeOperatorInvoker{decision: &OperatorDecision{
+			Action: OperatorActionResumeWorker, Target: "teslashibe/agent-pipeline-go#88",
+			Justification: "worker tripped the start deadline; restart it",
+		}}
+		supervisor := issueStackSupervisorForTest(newMemoryIssueStackStore(stack), &mutablePipelineStateReader{states: states}, &fakePipelineStarter{}, gh, now)
+		supervisor.Operator = op
+		ws := &fakeIssueStackWorkerStarter{}
+		supervisor.WorkerStarter = ws
+
+		if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if len(ws.calls) != 1 {
+			t.Fatalf("worker start calls = %d, want 1", len(ws.calls))
+		}
+		if ws.calls[0].resume != wantResume {
+			t.Fatalf("resume flag = %v, want %v", ws.calls[0].resume, wantResume)
+		}
+	}
+
+	t.Run("no run-state cold-starts", func(t *testing.T) {
+		run(t, map[string]*PipelineState{}, false)
+	})
+	t.Run("run-state present resumes", func(t *testing.T) {
+		run(t, map[string]*PipelineState{"pipe-88": {ID: "pipe-88", Status: PipelineStatusRunning}}, true)
+	})
+}
+
 // AC 2: a decision outside the authority list is rejected and escalates.
 func TestIssueStackOperatorActModeRejectsOutsideAuthority(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)

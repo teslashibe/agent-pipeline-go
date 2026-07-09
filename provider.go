@@ -35,6 +35,9 @@ type StageResult struct {
 	ExitCode         int
 	Output           string
 	ReviewOutput     *ReviewOutputDiagnostics
+	// Account is the credential-pool account name (never a token) that served
+	// this stage, stamped when a per-provider account pool is configured (#203).
+	Account string
 }
 
 var ErrRateLimited = errors.New("agent: rate limited")
@@ -151,11 +154,39 @@ func runProviderStage(ctx context.Context, cfg PipelineConfig, stage, workDir, p
 		defer os.Setenv("CLAUDE_CODE_EFFORT_LEVEL", prev)
 	}
 
-	if stage == "review" {
-		return runReviewStage(ctx, cfg, agent, prompt, workDir, opts...)
+	// Inject the selected credential-pool account's token into the child CLI's
+	// environment for this invocation only, mirroring the effort-env pattern. The
+	// token is resolved from a secret reference (never inline) and restored on
+	// return so it never persists in the parent environment. Only the account
+	// *name* is stamped onto the result for auditing — the token is never logged
+	// or returned (#203). A missing secret is a hard error so the stage does not
+	// silently run under the wrong (or no) credential.
+	if strings.TrimSpace(cfg.Account) != "" {
+		credVar, token, err := resolveAccountCredential(cfg.Provider, cfg.Account)
+		if err != nil {
+			return nil, err
+		}
+		prev, had := os.LookupEnv(credVar)
+		os.Setenv(credVar, token)
+		defer func() {
+			if had {
+				os.Setenv(credVar, prev)
+			} else {
+				os.Unsetenv(credVar)
+			}
+		}()
 	}
 
-	return runAgentStageOnce(ctx, cfg, agent, stage, workDir, prompt, opts...)
+	var res *StageResult
+	if stage == "review" {
+		res, err = runReviewStage(ctx, cfg, agent, prompt, workDir, opts...)
+	} else {
+		res, err = runAgentStageOnce(ctx, cfg, agent, stage, workDir, prompt, opts...)
+	}
+	if res != nil && strings.TrimSpace(cfg.Account) != "" {
+		res.Account = cfg.Account
+	}
+	return res, err
 }
 
 var RunProviderStageFunc = runProviderStage
@@ -315,10 +346,18 @@ func runAgentStageOnce(ctx context.Context, cfg PipelineConfig, agent codegen.Ag
 		if IsRateLimitError(cfg.Provider, res.Output, err.Error()) {
 			return sr, fmt.Errorf("%w: %s", ErrRateLimited, truncate(res.Output+" "+err.Error(), 300))
 		}
-		// Otherwise unclassified (opaque exit-1 / generic error): probe provider
-		// auth so an out-of-quota / logged-out CLI is reported as its own class
-		// instead of a self-healing transient (#212).
-		return sr, classifyProviderExit(ctx, cfg.Provider, res.Output, err)
+		// Otherwise unclassified (opaque exit-1 / generic error): fold the
+		// provider's output into the surfaced error so its real message (e.g.
+		// codex's "Input exceeds the maximum length ... code -32602") is present
+		// for classification and audit instead of being masked as a bare
+		// "exit code 1" (#210), then probe provider auth so an out-of-quota /
+		// logged-out CLI is reported as its own class rather than a
+		// self-healing transient (#212).
+		surfaced := err
+		if out != "" {
+			surfaced = fmt.Errorf("%w: %s", err, truncate(out, 500))
+		}
+		return sr, classifyProviderExit(ctx, cfg.Provider, res.Output, surfaced)
 	}
 	if res.ExitCode != 0 {
 		if IsSessionLimitError(res.Output) {

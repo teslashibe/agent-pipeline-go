@@ -356,6 +356,14 @@ func HasLocalChanges(ctx context.Context, dir string) (bool, error) {
 
 // CommitAndPush stages all local changes, commits them, and pushes the current
 // branch to origin. Callers should only use this for explicit opt-in fallback.
+//
+// The push is fetch-safe: if the branch has diverged on origin (a sibling recovery
+// or a prior worker pushed), a naive `git push` fails `! [rejected] (fetch first)`
+// and the node blocks. So on a non-fast-forward rejection it fetches origin,
+// rebases the local commits onto the updated upstream, and retries the push once.
+// If the rebase cannot apply cleanly it force-pushes with --force-with-lease,
+// which is safe because the fallback only ever runs on the agent-owned branch and
+// the lease refuses to clobber an upstream that advanced after the fetch (#209 AC5).
 func CommitAndPush(ctx context.Context, dir, message string) error {
 	if strings.TrimSpace(message) == "" {
 		message = "Commit provider changes"
@@ -366,18 +374,73 @@ func CommitAndPush(ctx context.Context, dir, message string) error {
 	if out, err := GitRun(ctx, dir, "commit", "-m", message); err != nil {
 		return fmt.Errorf("git commit: %w: %s", err, out)
 	}
-	if out, err := GitRun(ctx, dir, "push", "-u", "origin", "HEAD"); err != nil {
+	out, err := GitRun(ctx, dir, "push", "-u", "origin", "HEAD")
+	if err == nil {
+		return nil
+	}
+	if !isNonFastForwardPush(out) {
 		return fmt.Errorf("git push: %w: %s", err, out)
 	}
+	branch, berr := CurrentBranch(ctx, dir)
+	if berr != nil || strings.TrimSpace(branch) == "" || branch == "HEAD" {
+		return fmt.Errorf("git push rejected (fetch first) and could not resolve branch to rebase: %w: %s", err, out)
+	}
+	if fout, ferr := GitRun(ctx, dir, "fetch", "origin", branch); ferr != nil {
+		return fmt.Errorf("git fetch before push retry: %w: %s", ferr, fout)
+	}
+	upstream := "origin/" + branch
+	if rout, rerr := GitRun(ctx, dir, "rebase", upstream); rerr != nil {
+		// The rebase left conflicts; abort it and force-push the local branch with a
+		// lease so divergence does not permanently block the node.
+		_, _ = GitRun(ctx, dir, "rebase", "--abort")
+		if pout, perr := GitRun(ctx, dir, "push", "--force-with-lease", "origin", "HEAD"); perr != nil {
+			return fmt.Errorf("git push --force-with-lease after rebase conflict: %w: %s (rebase: %s)", perr, pout, rout)
+		}
+		return nil
+	}
+	if pout, perr := GitRun(ctx, dir, "push", "-u", "origin", "HEAD"); perr != nil {
+		return fmt.Errorf("git push after fetch+rebase: %w: %s", perr, pout)
+	}
 	return nil
+}
+
+// isNonFastForwardPush reports whether a push output indicates the remote
+// advanced (a fetch-first / non-fast-forward rejection) rather than a hard
+// failure (auth, missing remote). Only the former is safe to retry with a
+// fetch+rebase.
+func isNonFastForwardPush(out string) bool {
+	lower := strings.ToLower(out)
+	return strings.Contains(lower, "fetch first") ||
+		strings.Contains(lower, "non-fast-forward") ||
+		strings.Contains(lower, "! [rejected]") ||
+		strings.Contains(lower, "tip of your current branch is behind")
 }
 
 // GitRun runs git with a bounded timeout in dir. It is an overridable function
 // var so tests can fake all git side effects with no subprocess or network.
 var GitRun = realGitRun
 
+// defaultGitRunTimeout bounds a routine git subcommand when the caller does not
+// declare its own timeout class.
+const defaultGitRunTimeout = 60 * time.Second
+
 func realGitRun(ctx context.Context, dir string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	return realGitRunTimeout(ctx, dir, defaultGitRunTimeout, args...)
+}
+
+// GitRunTimeout runs git in dir under an explicit timeout rather than the
+// default 60s bound. Callers with a dedicated timeout class (e.g. the final
+// branch preparer's multi-minute fetch/checkout) use this so a routine op is
+// not SIGKILLed by a tick-sized deadline under load (#207, #172). A non-positive
+// timeout falls back to the default bound. It is an overridable func var so
+// tests can fake it alongside GitRun with no subprocess.
+var GitRunTimeout = realGitRunTimeout
+
+func realGitRunTimeout(ctx context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
+	if timeout <= 0 {
+		timeout = defaultGitRunTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir

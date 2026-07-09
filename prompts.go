@@ -86,6 +86,26 @@ OUTPUT FORMAT (your entire final reply must be this structure, nothing else):
 - <risk>`, issue.Number, repo, issue.Title, issue.Body, comments)
 }
 
+// boundPlan caps a plan to planCharBudget runes so it stays comfortably under
+// codex's 1 MiB (codexInputCharLimit) input ceiling before any downstream stage
+// injects it verbatim (#210). It keeps the HEAD of the plan — the actionable
+// user stories, acceptance criteria, and step-by-step implementation plan live
+// at the top, while the tail is usually raw codex session noise (tool calls,
+// command output, file dumps) captured into the plan — and appends a clear
+// marker so a human recovering the run sees the plan was bounded. It returns the
+// (possibly-truncated) plan and whether truncation occurred.
+func boundPlan(plan string) (string, bool) {
+	if len(plan) <= planCharBudget {
+		return plan, false
+	}
+	runes := []rune(plan)
+	if len(runes) <= planCharBudget {
+		return plan, false
+	}
+	marker := fmt.Sprintf(planTruncateMarker, planCharBudget)
+	return string(runes[:planCharBudget]) + marker, true
+}
+
 func buildCodePrompt(repo string, issue *Issue, plan string) string {
 	return fmt.Sprintf(`You are implementing GitHub issue #%d in the repository %s.
 

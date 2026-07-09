@@ -27,6 +27,11 @@ type SupervisorPolicy struct {
 	// escalates with a distinct reason instead of looping (#206).
 	RebaseRefix SupervisorRebaseRefixPolicy `json:"rebase_refix" yaml:"rebase_refix"`
 
+	// Recovery bounds the auto-resume of a transiently-failed node and caps the
+	// final-validation follow-up cascade so one finding-heavy issue cannot spawn
+	// an unbounded set of blocking nodes (#209 AC1, AC6).
+	Recovery SupervisorRecoveryPolicy `json:"recovery" yaml:"recovery"`
+
 	// FinalReview declares the provider, model, and timeout for the
 	// final-validation reviewer plus an ordered failover list so a
 	// quota-limited provider fails over mid-attempt instead of stalling the
@@ -93,6 +98,11 @@ type SupervisorCleanupPolicy struct {
 	OnStackComplete     string `json:"on_stack_complete" yaml:"on_stack_complete"`
 	IncludeRemote       bool   `json:"include_remote" yaml:"include_remote"`
 	FinalPRClosesIssues bool   `json:"final_pr_closes_issues" yaml:"final_pr_closes_issues"`
+	// SweepFollowUps gates the end-of-run follow-up sweep & cleanup phase (#219):
+	// verify_and_close (dedupe + re-verify deferred follow-ups against the merged
+	// feature branch and auto-close addressed ones), dedupe_only (consolidate
+	// duplicates but never re-verify/auto-close), or off (no sweep).
+	SweepFollowUps string `json:"sweep_follow_ups" yaml:"sweep_follow_ups"`
 }
 
 // SupervisorFinalReviewPolicy governs the final-validation reviewer. Provider
@@ -115,6 +125,13 @@ type SupervisorFinalReviewPolicy struct {
 type SupervisorProvidersPolicy struct {
 	Failover       []string `json:"failover,omitempty" yaml:"failover,omitempty"`
 	OnSessionLimit string   `json:"on_session_limit,omitempty" yaml:"on_session_limit,omitempty"`
+	// Accounts is a per-provider pool of pre-authenticated account *names* (never
+	// inline tokens). On a session/rate limit a stage rotates to the next
+	// non-cooling account of the same provider before cross-provider failover
+	// (#203). AccountRotation selects the selection policy (round_robin default,
+	// least_recently_limited).
+	Accounts        map[string][]string `json:"accounts,omitempty" yaml:"accounts,omitempty"`
+	AccountRotation string              `json:"account_rotation,omitempty" yaml:"account_rotation,omitempty"`
 }
 
 // SupervisorRebaseRefixPolicy bounds the rebase-and-refix recovery for a
@@ -124,6 +141,21 @@ type SupervisorProvidersPolicy struct {
 // looping.
 type SupervisorRebaseRefixPolicy struct {
 	MaxAttempts int `json:"max_attempts,omitempty" yaml:"max_attempts,omitempty"`
+}
+
+// SupervisorRecoveryPolicy bounds unattended self-recovery (#209).
+// MaxColdRestarts caps how many times the supervisor cold-restarts a
+// transiently-failed node before escalating to human input. MaxFollowUpsPerNode
+// caps how many final-validation follow-up issues a single node may spawn per
+// reconcile so a finding-heavy issue cannot wedge the stack with an unbounded
+// cascade; the remainder is collapsed and logged. FollowUpsBlockStack, when
+// false (the default), inserts final-validation follow-up nodes as non-blocking
+// for stack completion so real deferred ACs are tracked without stalling the
+// stack.
+type SupervisorRecoveryPolicy struct {
+	MaxColdRestarts     int  `json:"max_cold_restarts,omitempty" yaml:"max_cold_restarts,omitempty"`
+	MaxFollowUpsPerNode int  `json:"max_follow_ups_per_node,omitempty" yaml:"max_follow_ups_per_node,omitempty"`
+	FollowUpsBlockStack bool `json:"follow_ups_block_stack,omitempty" yaml:"follow_ups_block_stack,omitempty"`
 }
 
 // SupervisorTimeoutPolicy declares the three per-operation timeout classes so an
@@ -192,6 +224,12 @@ const (
 // child PR before the case escalates (#206).
 const DefaultRebaseRefixMaxAttempts = 3
 
+// Recovery defaults (#209): cold-restart budget and the per-node follow-up cap.
+const (
+	DefaultSupervisorMaxColdRestarts     = 3
+	DefaultSupervisorMaxFollowUpsPerNode = 5
+)
+
 // DefaultFinalReviewProvider is the reviewer used when neither the policy nor
 // an env override names one.
 const DefaultFinalReviewProvider = "codex"
@@ -211,6 +249,30 @@ const (
 	SupervisorCleanupNone               = "none"
 	SupervisorCleanupPrune              = "prune"
 )
+
+// Follow-up sweep values (policy.cleanup.sweep_follow_ups, #219).
+const (
+	SupervisorSweepFollowUpsVerifyAndClose = "verify_and_close"
+	SupervisorSweepFollowUpsDedupeOnly     = "dedupe_only"
+	SupervisorSweepFollowUpsOff            = "off"
+
+	DefaultSupervisorSweepFollowUps = SupervisorSweepFollowUpsVerifyAndClose
+)
+
+// NormalizeSweepFollowUps coerces a sweep_follow_ups value to a known token,
+// defaulting unknown/empty values to verify_and_close.
+func NormalizeSweepFollowUps(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case SupervisorSweepFollowUpsOff:
+		return SupervisorSweepFollowUpsOff
+	case SupervisorSweepFollowUpsDedupeOnly:
+		return SupervisorSweepFollowUpsDedupeOnly
+	case SupervisorSweepFollowUpsVerifyAndClose:
+		return SupervisorSweepFollowUpsVerifyAndClose
+	default:
+		return DefaultSupervisorSweepFollowUps
+	}
+}
 
 // DefaultSupervisorPolicy returns the fully-defaulted policy applied when no
 // file or env override is present.
@@ -266,6 +328,12 @@ func (p *SupervisorPolicy) Normalize() {
 	if p.RebaseRefix.MaxAttempts <= 0 {
 		p.RebaseRefix.MaxAttempts = DefaultRebaseRefixMaxAttempts
 	}
+	if p.Recovery.MaxColdRestarts <= 0 {
+		p.Recovery.MaxColdRestarts = DefaultSupervisorMaxColdRestarts
+	}
+	if p.Recovery.MaxFollowUpsPerNode <= 0 {
+		p.Recovery.MaxFollowUpsPerNode = DefaultSupervisorMaxFollowUpsPerNode
+	}
 	// A fresh cleanup block (both mode fields empty) has never been persisted,
 	// so we apply the full defaults including FinalPRClosesIssues=true. Once
 	// the block is non-empty (i.e. round-tripped through stack state) Normalize
@@ -301,6 +369,9 @@ func (p *SupervisorPolicy) Normalize() {
 	if cleanupFresh && !p.cleanupFinalPRClosesIssuesSet {
 		p.Cleanup.FinalPRClosesIssues = true
 	}
+	// sweep_follow_ups defaults to verify_and_close and coerces unknown values
+	// back to the default so a typo never silently disables the sweep (#219).
+	p.Cleanup.SweepFollowUps = NormalizeSweepFollowUps(p.Cleanup.SweepFollowUps)
 	if strings.TrimSpace(p.FinalReview.Provider) == "" {
 		p.FinalReview.Provider = DefaultFinalReviewProvider
 	}
@@ -310,6 +381,31 @@ func (p *SupervisorPolicy) Normalize() {
 		p.Providers.OnSessionLimit = DefaultOnSessionLimit
 	} else {
 		p.Providers.OnSessionLimit = strings.ToLower(strings.TrimSpace(p.Providers.OnSessionLimit))
+	}
+	// Account pools: canonicalize provider keys, trim/dedupe/drop-empty account
+	// names, and drop providers left with no accounts so the config is exactly
+	// today's when unset. AccountRotation defaults to round_robin (#203).
+	if len(p.Providers.Accounts) > 0 {
+		normalized := make(map[string][]string, len(p.Providers.Accounts))
+		for provider, names := range p.Providers.Accounts {
+			key := strings.ToLower(strings.TrimSpace(provider))
+			if key == "" {
+				continue
+			}
+			cleaned := dedupeAccountNames(names)
+			if len(cleaned) == 0 {
+				continue
+			}
+			normalized[key] = cleaned
+		}
+		if len(normalized) > 0 {
+			p.Providers.Accounts = normalized
+		} else {
+			p.Providers.Accounts = nil
+		}
+	}
+	if strings.TrimSpace(p.Providers.AccountRotation) != "" {
+		p.Providers.AccountRotation = normalizeAccountRotation(p.Providers.AccountRotation)
 	}
 }
 
@@ -418,6 +514,21 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 			p.RebaseRefix.MaxAttempts = n
 		}
 	}
+	if v := envTrim("AGENT_STACK_MAX_COLD_RESTARTS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			p.Recovery.MaxColdRestarts = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_MAX_FOLLOW_UPS_PER_NODE"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.Recovery.MaxFollowUpsPerNode = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_FOLLOW_UPS_BLOCK_STACK"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			p.Recovery.FollowUpsBlockStack = b
+		}
+	}
 	if v := envTrim("AGENT_STACK_OPERATOR_PROVIDER"); v != "" {
 		p.Operator.Provider = v
 	}
@@ -463,6 +574,9 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 			p.Cleanup.IncludeRemote = b
 		}
 	}
+	if v := envTrim("AGENT_STACK_CLEANUP_SWEEP_FOLLOW_UPS"); v != "" {
+		p.Cleanup.SweepFollowUps = v
+	}
 	if v := envTrim("AGENT_STACK_FINAL_PR_CLOSES_ISSUES"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			p.Cleanup.FinalPRClosesIssues = b
@@ -501,6 +615,47 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 	if v := envTrim("AGENT_STACK_ON_SESSION_LIMIT"); v != "" {
 		p.Providers.OnSessionLimit = v
 	}
+	if v := envTrim("AGENT_STACK_PROVIDER_ACCOUNTS"); v != "" {
+		if accounts := ParseProviderAccountsEnv(v); len(accounts) > 0 {
+			p.Providers.Accounts = accounts
+		}
+	}
+	if v := envTrim("AGENT_STACK_ACCOUNT_ROTATION"); v != "" {
+		p.Providers.AccountRotation = v
+	}
+}
+
+// ParseProviderAccountsEnv parses the AGENT_STACK_PROVIDER_ACCOUNTS override
+// syntax "claude=a,b;codex=c" into a provider→account-names map. Whitespace is
+// trimmed; malformed segments (no '=', empty provider, no names) are skipped so
+// a partial override never wipes the config.
+func ParseProviderAccountsEnv(v string) map[string][]string {
+	out := map[string][]string{}
+	for _, seg := range strings.Split(v, ";") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		eq := strings.Index(seg, "=")
+		if eq <= 0 {
+			continue
+		}
+		provider := strings.ToLower(strings.TrimSpace(seg[:eq]))
+		if provider == "" {
+			continue
+		}
+		names := make([]string, 0)
+		for _, n := range strings.Split(seg[eq+1:], ",") {
+			if trimmed := strings.TrimSpace(n); trimmed != "" {
+				names = append(names, trimmed)
+			}
+		}
+		if len(names) == 0 {
+			continue
+		}
+		out[provider] = names
+	}
+	return out
 }
 
 func envTrim(key string) string {

@@ -2,6 +2,7 @@ package stack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -471,11 +472,41 @@ func (f *fakeIssueStackBranchManager) EnsureFeatureBranch(_ context.Context, rep
 
 type fakeSupervisorFinalBranchPreparer struct {
 	branches []string
+	err      error
 }
 
 func (f *fakeSupervisorFinalBranchPreparer) PrepareFinalBranch(_ context.Context, featureBranch string) error {
 	f.branches = append(f.branches, featureBranch)
-	return nil
+	return f.err
+}
+
+// TestIssueStackSupervisorTransientFinalBranchPrepDoesNotBlockRunningStack is
+// AC 5: a transient preparer failure (signal: killed) is deferred rather than
+// flipping a stack whose member nodes are still running to blocked (#207).
+func TestIssueStackSupervisorTransientFinalBranchPrepDoesNotBlockRunningStack(t *testing.T) {
+	now := time.Date(2026, 7, 9, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(stack)
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{}}
+	gh := &fakeIssueStackGitHub{}
+	preparer := &fakeSupervisorFinalBranchPreparer{err: errors.New("final branch preparer: inspect worktree: git status --short: signal: killed")}
+	supervisor := issueStackSupervisorForTest(store, states, &fakePipelineStarter{}, gh, now)
+	supervisor.FinalBranchPreparer = preparer
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if result.Status == IssueStackStatusBlocked {
+		t.Fatalf("stack flipped to blocked on a transient preparer failure while members run: %s", result.Message)
+	}
+	if !strings.Contains(result.Message, "deferred") {
+		t.Fatalf("expected a deferred result message, got %q", result.Message)
+	}
+	if !issueStackHasAudit(store.state, IssueStackAuditFinalValidation) {
+		t.Fatal("expected a transient-deferral audit note")
+	}
 }
 
 type fakeIssueStackGitHub struct {
@@ -487,6 +518,7 @@ type fakeIssueStackGitHub struct {
 	findCalls         []string
 	onGetPREvidence   func()
 	commentCalls      []commentCall
+	closeCalls        []closeIssueCall
 	deleteBranchCalls []string
 	commentErr        error
 	deleteBranchErr   error
@@ -499,6 +531,12 @@ type fakeIssueStackGitHub struct {
 func (f *fakeIssueStackGitHub) UpdatePullRequestBranch(_ context.Context, _ string, number int) error {
 	f.updateBranchCalls = append(f.updateBranchCalls, number)
 	return f.updateBranchErr
+}
+
+type closeIssueCall struct {
+	repo    string
+	number  int
+	comment string
 }
 
 type commentCall struct {
@@ -521,6 +559,11 @@ func (f *fakeIssueStackGitHub) CommentPR(_ context.Context, repo string, number 
 		return f.commentErr
 	}
 	f.commentCalls = append(f.commentCalls, commentCall{target: "pr", repo: repo, number: number, body: body})
+	return nil
+}
+
+func (f *fakeIssueStackGitHub) CloseIssue(_ context.Context, repo string, number int, comment string) error {
+	f.closeCalls = append(f.closeCalls, closeIssueCall{repo: repo, number: number, comment: comment})
 	return nil
 }
 

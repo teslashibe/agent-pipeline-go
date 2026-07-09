@@ -216,3 +216,70 @@ func TestCleanupOnCompleteScopedToStack(t *testing.T) {
 		t.Fatalf("pipeline scope = %v, want [pipe-88]", got.StackPipelineIDs)
 	}
 }
+
+// #219: sweepOnStackComplete records a report + audit once all core nodes have
+// merged, and is idempotent under tick retries.
+func TestSweepOnStackCompleteRecordsReportAndIsIdempotent(t *testing.T) {
+	now := time.Date(2026, 7, 9, 12, 0, 0, 0, time.UTC)
+	stack := &IssueStack{
+		StackID:       "stack-sweep",
+		Repo:          "owner/repo",
+		FeatureBranch: "feature/x",
+		BaseBranch:    "main",
+		Status:        IssueStackStatusCompleted,
+		Nodes: []IssueStackNode{
+			{ID: "n1", IssueRef: "owner/repo#1", Status: IssueStackNodeCompleted, Merged: true, MergedBranch: "feature/x"},
+		},
+		FollowUpIssues: []IssueStackFollowUpIssue{
+			{IssueNumber: 1663, Title: "Timeline view", Signature: "a"},
+			{IssueNumber: 1666, Title: "Timeline view", Signature: "b"}, // dup
+			{IssueNumber: 1701, Title: "Genuinely open", Signature: "c"},
+		},
+	}
+	stack.Supervisor.Policy.Cleanup.SweepFollowUps = SupervisorSweepFollowUpsVerifyAndClose
+	gh := &fakeIssueStackGitHub{}
+	rev := &fakeReVerifier{addressed: map[int]bool{}}
+	supervisor := IssueStackSupervisor{GitHub: gh, FollowUpReVerifier: rev, Now: func() time.Time { return now }}
+
+	supervisor.sweepOnStackComplete(context.Background(), stack, now)
+
+	if stack.Sweep == nil {
+		t.Fatal("expected stack.Sweep to be recorded")
+	}
+	if stack.Sweep.ClosedDupCount() != 1 || stack.Sweep.RemainingCount() != 2 {
+		t.Fatalf("sweep report = %+v", stack.Sweep)
+	}
+	if !issueStackHasAudit(stack, IssueStackAuditSweep) {
+		t.Fatal("expected a follow_up_sweep audit event")
+	}
+	closesAfterFirst := len(gh.closeCalls)
+	auditsAfterFirst := len(stack.AuditEvents)
+
+	// Idempotent re-run: no further closes / audits.
+	supervisor.sweepOnStackComplete(context.Background(), stack, now)
+	if len(gh.closeCalls) != closesAfterFirst {
+		t.Fatalf("second sweep closed more issues: %d -> %d", closesAfterFirst, len(gh.closeCalls))
+	}
+	if len(stack.AuditEvents) != auditsAfterFirst {
+		t.Fatalf("second sweep appended audit: %d -> %d", auditsAfterFirst, len(stack.AuditEvents))
+	}
+}
+
+func TestSweepOnStackCompleteOffIsNoOp(t *testing.T) {
+	now := time.Now()
+	stack := &IssueStack{
+		StackID: "s", Repo: "owner/repo", FeatureBranch: "feature/x", Status: IssueStackStatusCompleted,
+		Nodes:          []IssueStackNode{{ID: "n1", Status: IssueStackNodeCompleted, Merged: true, MergedBranch: "feature/x"}},
+		FollowUpIssues: []IssueStackFollowUpIssue{{IssueNumber: 1, Title: "x", Signature: "a"}},
+	}
+	stack.Supervisor.Policy.Cleanup.SweepFollowUps = SupervisorSweepFollowUpsOff
+	gh := &fakeIssueStackGitHub{}
+	supervisor := IssueStackSupervisor{GitHub: gh, Now: func() time.Time { return now }}
+	supervisor.sweepOnStackComplete(context.Background(), stack, now)
+	if stack.Sweep != nil {
+		t.Fatalf("off mode must not record a sweep: %+v", stack.Sweep)
+	}
+	if issueStackHasAudit(stack, IssueStackAuditSweep) {
+		t.Fatal("off mode must not audit a sweep")
+	}
+}

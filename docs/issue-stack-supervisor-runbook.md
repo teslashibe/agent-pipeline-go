@@ -271,6 +271,18 @@ Resume a paused or interrupted worker:
 bin/agent-mcp-worker -pipeline <pipeline-id> -resume
 ```
 
+`-resume` is idempotent and safe even for a worker that failed *before* it wrote
+any run-state (e.g. a node blocked with `start worker: context deadline
+exceeded`, where only `<pipeline-id>.config.json` exists and no run-state
+`<pipeline-id>.json`). In that case `-resume` automatically **cold-starts** from
+the config instead of erroring with `pipeline not found`. The old manual
+workaround — running a *fresh* `agent-mcp-worker -pipeline <id>` (no `-resume`)
+— is no longer required. `agent-stack recover` and the operator `resume_worker`
+action likewise detect a missing run-state and perform the fresh start
+automatically, so the advertised recovery path works regardless of on-disk
+state. Run `agent-stack reconcile` afterward to flip the node
+`blocked -> running` (issue #208).
+
 Cancel a stack run through `agent-stack cancel`. For a bare single-issue worker, terminate the persisted worker PID from the state file when operating manually. The MCP cancel tool is an optional adapter, not required for the primary workflow.
 
 ## Slack-Triggered Pipeline
@@ -389,6 +401,24 @@ supervise: tick 42 stack=<id> blocked category=infra consecutive_blocked_ticks=6
   - `infra` — git/lock/checkout/timeout wedge (e.g. stale `index.lock`,
     "stale or behind base", "context deadline exceeded", `exit status 128`).
     Often auto-recoverable or clearable by an operator action.
+
+    **Stale `index.lock` auto-recovery (#207).** The final branch preparer now
+    self-heals the common wedge where a git subcommand is SIGKILLed under load and
+    leaves a 0-byte `index.lock` behind. Each of the preparer's git ops
+    (`fetch`/`checkout`/`checkout -B`/`status --short`/`reset --hard`/rev-parse)
+    runs under a dedicated timeout class (`DefaultIssueStackPrepareTimeout`, 5m —
+    not the tick-sized bound) and, on a transient error (`signal: killed`,
+    context-deadline, or `Unable to create '…index.lock': File exists`), clears a
+    **stale** `index.lock` and retries with backoff. The lock is only removed when
+    an `lsof` liveness probe finds **no live git process** holding it, so an active
+    git op is never disturbed. When `RepoDir` is itself a worktree the lock is
+    resolved via `git rev-parse --absolute-git-dir` to
+    `<main>/.git/worktrees/<name>/index.lock`. A transient preparer failure that
+    survives the retries is treated as **soft** while member nodes are still
+    running: the stack is not flipped to `blocked`; the tick records an audit note
+    and the next tick retries. Manual `rm <repo>/.git/worktrees/<name>/index.lock`
+    (after confirming no live git owns it) remains the fallback if a lock is
+    genuinely wedged.
   - `dependency` — waiting on an upstream node ("node blocked", "waiting on …").
   - `other` — unclassified; read the raw `reason=`.
   The category is only a hint (substring match on known wordings); always trust
@@ -503,6 +533,60 @@ that survives the retry cap escalates.
 > files. When you know two nodes co-edit the same file(s), add a dependency edge
 > so they run **serialized** rather than in parallel (a separate, up-front
 > improvement; auto-detecting co-editors is a non-goal of #206).
+
+## Unattended self-recovery (#209)
+
+These recover common transients without a human, so an overnight multi-node DAG
+run does not stall on them:
+
+- **Auto-resume transient failures (cold restart).** When a node's pipeline goes
+  `status=failed` on a transient (retryable) error — an intermittent codex
+  `exit code 1`, a network blip, an empty-error worker exit — the supervisor
+  cold-restarts it (resuming when run-state exists, else fresh) instead of
+  leaving it dead until a human runs `-resume`. Bounded by
+  `supervisor.recovery.max_cold_restarts` (default `3`, env
+  `AGENT_STACK_MAX_COLD_RESTARTS`); once the budget is exhausted the node is
+  blocked **and** escalated with the reason `pipeline failed transiently and
+  exhausted cold-restart budget (N)`. A *deterministic* / auth / provider-output
+  failure is **not** cold-restarted (it would recur) — it blocks for human input
+  immediately. A node stuck on a merge-gate `behind`/`conflicting` state is left
+  to the merge-gate/operator path, not cold-restarted.
+- **Duplicate goose migration auto-renumber.** Two parallel-branched nodes can
+  each create the same next `000NN_*.sql`; both merge and the integration branch
+  then carries a duplicate version → `panic: goose: duplicate version NN` breaks
+  every subsequent PR's `go` CI. Final validation scans the migrations dir
+  (`AGENT_STACK_MIGRATIONS_DIR`, default `db/migrations`), auto-renumbers the
+  later sibling(s) to the next free version (preserving padding/name), and
+  commits + pushes the fix to the feature branch so CI recomputes against a clean
+  base. The merge gate also carries a `migration_versions` block so a detected
+  duplicate refuses the merge pending a renumber.
+- **Supervisor-driven stale/behind child-PR refresh.** In **operator=off** runs
+  the supervisor now drives `refresh_child_pr` (behind) and `rebase_and_refix`
+  (conflicting) itself, instead of relying on the operator action that only fires
+  when operator mode is advise/act. In advise/act runs the operator plane still
+  owns this recovery.
+- **Resilient operator invocation.** The operator call retries under bounded
+  backoff and, on a signal-death/SIGKILL under load (`exit code -1: signal ...`),
+  fails over to the alternate provider (claude↔codex) before escalating. A
+  deterministic error is surfaced immediately (it would recur on the other
+  provider).
+- **Fetch-safe fallback push.** The auto-commit fallback push fetches + rebases
+  onto the upstream branch on a non-fast-forward rejection (`! [rejected]
+  (fetch first)`) and retries once; if the rebase conflicts it force-pushes with
+  `--force-with-lease` (scoped to the agent-owned branch), so branch divergence
+  no longer blocks the node.
+- **Bounded follow-up cascade.** Final-validation follow-ups are capped per
+  reconcile (`supervisor.recovery.max_follow_ups_per_node`, default `5`, env
+  `AGENT_STACK_MAX_FOLLOW_UPS_PER_NODE`); the remainder is deferred to the next
+  tick and logged so one finding-heavy issue cannot spawn an unbounded cascade of
+  blocking nodes. `AGENT_STACK_FOLLOW_UPS_BLOCK_STACK` reserves the knob for
+  making follow-up nodes block stack completion (non-blocking is the intent).
+
+**Re-triggering CI after a base fix (#209 AC7).** After fixing a duplicate
+migration (or any base-level fix), do **not** `gh run rerun` the failed PR check —
+a rerun reuses the stale merge ref and re-tests the old base. Push a new head
+commit (the migration auto-renumber does this) or run GitHub "update branch" so a
+fresh `synchronize` recomputes the merge against the fixed base.
 
 ## Running Child Pipelines
 

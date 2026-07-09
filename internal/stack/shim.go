@@ -32,6 +32,9 @@ type (
 	IssueStackFinalPullRequest  = pipeline.IssueStackFinalPullRequest
 	IssueStackFinalValidation   = pipeline.IssueStackFinalValidation
 	IssueStackFollowUpIssue     = pipeline.IssueStackFollowUpIssue
+	IssueStackSweepReport       = pipeline.IssueStackSweepReport
+	IssueStackSweepClosure      = pipeline.IssueStackSweepClosure
+	IssueStackSweepFollowUp     = pipeline.IssueStackSweepFollowUp
 	IssueStackEscalationState   = pipeline.IssueStackEscalationState
 	SupervisorEscalationPolicy  = pipeline.SupervisorEscalationPolicy
 	SupervisorCleanupPolicy     = pipeline.SupervisorCleanupPolicy
@@ -88,6 +91,7 @@ const (
 	IssueStackAuditEscalation           = pipeline.IssueStackAuditEscalation
 	IssueStackAuditEscalationCleared    = pipeline.IssueStackAuditEscalationCleared
 	IssueStackAuditCleanup              = pipeline.IssueStackAuditCleanup
+	IssueStackAuditSweep                = pipeline.IssueStackAuditSweep
 	IssueStackAuditFinalValidation      = pipeline.IssueStackAuditFinalValidation
 	IssueStackAuditFollowUpIssue        = pipeline.IssueStackAuditFollowUpIssue
 	IssueStackAuditManualMergeRecovery  = pipeline.IssueStackAuditManualMergeRecovery
@@ -142,52 +146,56 @@ const (
 	IssueStackNodeRunning               = pipeline.IssueStackNodeRunning
 	SupervisorCleanupDeleteRemoteBranch = pipeline.SupervisorCleanupDeleteRemoteBranch
 	SupervisorCleanupPrune              = pipeline.SupervisorCleanupPrune
-	IssueStackStatusBlocked             = pipeline.IssueStackStatusBlocked
-	IssueStackStatusCancelled           = pipeline.IssueStackStatusCancelled
-	IssueStackStatusCompleted           = pipeline.IssueStackStatusCompleted
-	IssueStackStatusFailed              = pipeline.IssueStackStatusFailed
-	IssueStackStatusRunning             = pipeline.IssueStackStatusRunning
-	IssueStackStatusValidating          = pipeline.IssueStackStatusValidating
-	PipelineApprovalApproved            = pipeline.PipelineApprovalApproved
-	PipelineStatusCancelled             = pipeline.PipelineStatusCancelled
-	PipelineStatusCompleted             = pipeline.PipelineStatusCompleted
-	PipelineStatusFailed                = pipeline.PipelineStatusFailed
-	PipelineStatusPaused                = pipeline.PipelineStatusPaused
-	PipelineStatusRecovered             = pipeline.PipelineStatusRecovered
-	PipelineStatusRunning               = pipeline.PipelineStatusRunning
-	ClassRateLimit                      = pipeline.ClassRateLimit
-	ClassSessionLimit                   = pipeline.ClassSessionLimit
-	ClassProviderAuth                   = pipeline.ClassProviderAuth
-	SupervisorOnSessionLimitSleep       = pipeline.SupervisorOnSessionLimitSleep
-	SupervisorOnSessionLimitFailover    = pipeline.SupervisorOnSessionLimitFailover
-	ProviderClaude                      = pipeline.ProviderClaude
-	ProviderCodex                       = pipeline.ProviderCodex
-	ProviderGemini                      = pipeline.ProviderGemini
-	ProviderOpenCode                    = pipeline.ProviderOpenCode
-	QARuntimeLaneBackendTest            = pipeline.QARuntimeLaneBackendTest
-	QARuntimeLaneLiveHarness            = pipeline.QARuntimeLaneLiveHarness
-	QARuntimeLaneRuntimeMonitor         = pipeline.QARuntimeLaneRuntimeMonitor
-	QARuntimeLaneUIReview               = pipeline.QARuntimeLaneUIReview
-	QARuntimeReportSkipped              = pipeline.QARuntimeReportSkipped
-	ReadyForDevLabel                    = pipeline.ReadyForDevLabel
-	ScopedTicketLabel                   = pipeline.ScopedTicketLabel
-	SupervisorDecisionHardeningTicket   = pipeline.SupervisorDecisionHardeningTicket
-	SupervisorDecisionHumanInput        = pipeline.SupervisorDecisionHumanInput
-	SupervisorDecisionMergeGate         = pipeline.SupervisorDecisionMergeGate
-	SupervisorDecisionQARuntimeGate     = pipeline.SupervisorDecisionQARuntimeGate
-	SupervisorDecisionQueueStart        = pipeline.SupervisorDecisionQueueStart
-	SupervisorDecisionRecover           = pipeline.SupervisorDecisionRecover
-	SupervisorFailureStaleWorker        = pipeline.SupervisorFailureStaleWorker
-	SupervisorRecoveryCreateHardening   = pipeline.SupervisorRecoveryCreateHardening
-	SupervisorRecoveryMergeManually     = pipeline.SupervisorRecoveryMergeManually
-	SupervisorRecoveryNoAction          = pipeline.SupervisorRecoveryNoAction
-	SupervisorRecoveryOpenPRManually    = pipeline.SupervisorRecoveryOpenPRManually
-	SupervisorRecoveryRequestHumanInput = pipeline.SupervisorRecoveryRequestHumanInput
-	SupervisorRecoveryResumeWorker      = pipeline.SupervisorRecoveryResumeWorker
-	SupervisorRecoveryRetryWorker       = pipeline.SupervisorRecoveryRetryWorker
-	DefaultIssueStackProvider           = pipeline.DefaultIssueStackProvider
-	defaultSupervisorHardeningThreshold = pipeline.DefaultSupervisorHardeningThreshold
-	QARuntimeReportPassed               = pipeline.QARuntimeReportPassed
+
+	SupervisorSweepFollowUpsVerifyAndClose = pipeline.SupervisorSweepFollowUpsVerifyAndClose
+	SupervisorSweepFollowUpsDedupeOnly     = pipeline.SupervisorSweepFollowUpsDedupeOnly
+	SupervisorSweepFollowUpsOff            = pipeline.SupervisorSweepFollowUpsOff
+	IssueStackStatusBlocked                = pipeline.IssueStackStatusBlocked
+	IssueStackStatusCancelled              = pipeline.IssueStackStatusCancelled
+	IssueStackStatusCompleted              = pipeline.IssueStackStatusCompleted
+	IssueStackStatusFailed                 = pipeline.IssueStackStatusFailed
+	IssueStackStatusRunning                = pipeline.IssueStackStatusRunning
+	IssueStackStatusValidating             = pipeline.IssueStackStatusValidating
+	PipelineApprovalApproved               = pipeline.PipelineApprovalApproved
+	PipelineStatusCancelled                = pipeline.PipelineStatusCancelled
+	PipelineStatusCompleted                = pipeline.PipelineStatusCompleted
+	PipelineStatusFailed                   = pipeline.PipelineStatusFailed
+	PipelineStatusPaused                   = pipeline.PipelineStatusPaused
+	PipelineStatusRecovered                = pipeline.PipelineStatusRecovered
+	PipelineStatusRunning                  = pipeline.PipelineStatusRunning
+	ClassRateLimit                         = pipeline.ClassRateLimit
+	ClassSessionLimit                      = pipeline.ClassSessionLimit
+	ClassProviderAuth                      = pipeline.ClassProviderAuth
+	SupervisorOnSessionLimitSleep          = pipeline.SupervisorOnSessionLimitSleep
+	SupervisorOnSessionLimitFailover       = pipeline.SupervisorOnSessionLimitFailover
+	ProviderClaude                         = pipeline.ProviderClaude
+	ProviderCodex                          = pipeline.ProviderCodex
+	ProviderGemini                         = pipeline.ProviderGemini
+	ProviderOpenCode                       = pipeline.ProviderOpenCode
+	QARuntimeLaneBackendTest               = pipeline.QARuntimeLaneBackendTest
+	QARuntimeLaneLiveHarness               = pipeline.QARuntimeLaneLiveHarness
+	QARuntimeLaneRuntimeMonitor            = pipeline.QARuntimeLaneRuntimeMonitor
+	QARuntimeLaneUIReview                  = pipeline.QARuntimeLaneUIReview
+	QARuntimeReportSkipped                 = pipeline.QARuntimeReportSkipped
+	ReadyForDevLabel                       = pipeline.ReadyForDevLabel
+	ScopedTicketLabel                      = pipeline.ScopedTicketLabel
+	SupervisorDecisionHardeningTicket      = pipeline.SupervisorDecisionHardeningTicket
+	SupervisorDecisionHumanInput           = pipeline.SupervisorDecisionHumanInput
+	SupervisorDecisionMergeGate            = pipeline.SupervisorDecisionMergeGate
+	SupervisorDecisionQARuntimeGate        = pipeline.SupervisorDecisionQARuntimeGate
+	SupervisorDecisionQueueStart           = pipeline.SupervisorDecisionQueueStart
+	SupervisorDecisionRecover              = pipeline.SupervisorDecisionRecover
+	SupervisorFailureStaleWorker           = pipeline.SupervisorFailureStaleWorker
+	SupervisorRecoveryCreateHardening      = pipeline.SupervisorRecoveryCreateHardening
+	SupervisorRecoveryMergeManually        = pipeline.SupervisorRecoveryMergeManually
+	SupervisorRecoveryNoAction             = pipeline.SupervisorRecoveryNoAction
+	SupervisorRecoveryOpenPRManually       = pipeline.SupervisorRecoveryOpenPRManually
+	SupervisorRecoveryRequestHumanInput    = pipeline.SupervisorRecoveryRequestHumanInput
+	SupervisorRecoveryResumeWorker         = pipeline.SupervisorRecoveryResumeWorker
+	SupervisorRecoveryRetryWorker          = pipeline.SupervisorRecoveryRetryWorker
+	DefaultIssueStackProvider              = pipeline.DefaultIssueStackProvider
+	defaultSupervisorHardeningThreshold    = pipeline.DefaultSupervisorHardeningThreshold
+	QARuntimeReportPassed                  = pipeline.QARuntimeReportPassed
 )
 
 var (
@@ -234,6 +242,7 @@ var (
 	ValidateIssueStack                = pipeline.ValidateIssueStack
 	WorkerAlive                       = pipeline.WorkerAlive
 	FetchBranchRefs                   = pipeline.FetchBranchRefs
+	ParseProviderAccountsEnv          = pipeline.ParseProviderAccountsEnv
 
 	// unexported core helpers mapped to the names the moved code uses
 	applyFinalValidationPhase       = pipeline.ApplyFinalValidationPhase
@@ -256,8 +265,28 @@ var (
 	uniqueSortedStrings             = pipeline.UniqueSortedStrings
 	updateIssueStackStatus          = pipeline.UpdateIssueStackStatus
 	upsertIssueStackFollowUp        = pipeline.UpsertIssueStackFollowUp
+	followUpSweepSignature          = pipeline.FollowUpSweepSignature
+	normalizeSweepFollowUps         = pipeline.NormalizeSweepFollowUps
 	writeBullets                    = pipeline.WriteBullets
 	writeCheckboxes                 = pipeline.WriteCheckboxes
 	runFinalGitOutput               = pipeline.RunFinalGitOutput
 	sanitizeIssueStackID            = pipeline.SanitizeIssueStackID
 )
+
+// #209 additions (cold-restart, child-PR refresh, migration renumber) re-exported
+// for the internal/stack package after the merge union.
+var (
+	SupervisorRecoveryColdRestart        = pipeline.SupervisorRecoveryColdRestart
+	IssueStackAuditColdRestart           = pipeline.IssueStackAuditColdRestart
+	IssueStackAuditChildPRRefresh        = pipeline.IssueStackAuditChildPRRefresh
+	IssueStackAuditMigrationRenumber     = pipeline.IssueStackAuditMigrationRenumber
+	DefaultSupervisorMaxColdRestarts     = pipeline.DefaultSupervisorMaxColdRestarts
+	DefaultSupervisorMaxFollowUpsPerNode = pipeline.DefaultSupervisorMaxFollowUpsPerNode
+	ScanMigrationDir                     = pipeline.ScanMigrationDir
+	RepairDuplicateMigrations            = pipeline.RepairDuplicateMigrations
+	DuplicateMigrationVersionList        = pipeline.DuplicateMigrationVersionList
+	PlanDuplicateMigrationRenumber       = pipeline.PlanDuplicateMigrationRenumber
+	IssueStackAuditFinalFollowUp         = pipeline.IssueStackAuditFinalFollowUp
+)
+
+type RetryPolicy = pipeline.RetryPolicy
