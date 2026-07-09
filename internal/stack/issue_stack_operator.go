@@ -149,7 +149,10 @@ func operatorMergeGateCandidate(node *IssueStackNode) bool {
 	if node == nil || node.Status != IssueStackNodeRunning {
 		return false
 	}
-	if !strings.EqualFold(strings.TrimSpace(node.MergeState), "blocked") {
+	// A stalled merge gate is recorded as generic "blocked" or, for a branch-
+	// freshness block, refined to "behind" / "conflicting" (#206). All three are
+	// operator cases the deterministic loop cannot clear on its own.
+	if !isBlockedMergeState(node.MergeState) {
 		return false
 	}
 	if strings.TrimSpace(node.BlockingReason) == "" {
@@ -195,7 +198,7 @@ func (s IssueStackSupervisor) operatorRequest(stack *IssueStack, node *IssueStac
 	fmt.Fprintf(&b, "Pipeline: %s\n", node.PipelineID)
 	fmt.Fprintf(&b, "Blocked for %d ticks.\n\n", node.BlockedTicks)
 	fmt.Fprintf(&b, "Runbook actions available to you (any other action escalates to a human): %s.\n", strings.Join(operatorAuthorityList(policy.Authority), ", "))
-	fmt.Fprintf(&b, "If a child PR is merely stale/behind its base, choose refresh_child_pr to update its branch. If it has a genuine content conflict that cannot be auto-rebased, choose file_follow_up_issue or escalate instead.\n")
+	fmt.Fprintf(&b, "If a child PR is merely stale/behind its base (merge_state behind), choose refresh_child_pr to fast-forward its branch. If it has a genuine content conflict (merge_state conflicting / GitHub mergeStateStatus DIRTY) from a sibling merging shared files, choose rebase_and_refix so the agent regenerates the change on the merged feature branch. If it repeatedly cannot be rebased, choose file_follow_up_issue or escalate instead.\n")
 	fmt.Fprintf(&b, "Return a single JSON object: {\"action\":..., \"target\":..., \"justification\":..., \"follow_ups\":[...]}\n")
 	return StackOperatorRequest{
 		Provider: provider,
@@ -212,7 +215,7 @@ func operatorAuthorityList(authority []string) []string {
 		return []string{
 			OperatorActionRecoverManualMerge, OperatorActionAcceptChildResidual,
 			OperatorActionResumeWorker, OperatorActionRefreshStaleBranch, OperatorActionRefreshChildPR,
-			OperatorActionFileFollowUpIssue,
+			OperatorActionRebaseAndRefix, OperatorActionFileFollowUpIssue,
 		}
 	}
 	return authority
@@ -270,6 +273,20 @@ func (s IssueStackSupervisor) executeOperatorAction(ctx, parentCtx context.Conte
 		}
 		s.setNodeRunningAfterOperator(node, now)
 		resulting = IssueStackNodeRunning
+	case OperatorActionRebaseAndRefix:
+		// Bound the rebase-and-refix cycles: once the node exceeds the policy cap
+		// the case escalates with a distinct reason instead of looping (#206 AC 3).
+		// The attempt counter persists across ticks via persistSideEffect.
+		maxAttempts := s.rebaseRefixMaxAttempts(stack)
+		if node.RebaseRefixAttempts >= maxAttempts {
+			return fmt.Errorf("rebase-and-refix exhausted after %d attempts", maxAttempts)
+		}
+		node.RebaseRefixAttempts++
+		if err := s.rebaseAndRefix(ctx, stack, node, now); err != nil {
+			return err
+		}
+		s.setNodeRunningAfterOperator(node, now)
+		resulting = IssueStackNodeRunning
 	case OperatorActionFileFollowUpIssue:
 		if err := s.executeOperatorFileFollowUp(ctx, stack, node, decision, now); err != nil {
 			return err
@@ -295,6 +312,11 @@ func (s IssueStackSupervisor) setNodeRunningAfterOperator(node *IssueStackNode, 
 	node.Status = IssueStackNodeRunning
 	node.Error = ""
 	node.BlockingReason = ""
+	// Clear the stalled merge_state so the node is no longer a merge-gate
+	// candidate while the recovered worker re-runs; the next tick's merge gate
+	// re-evaluates the PR fresh (#206). Otherwise a rebase-and-refix / refresh
+	// would re-fire every tick before the worker finishes.
+	node.MergeState = ""
 	node.CompletedAt = nil
 	node.UpdatedAt = now
 }

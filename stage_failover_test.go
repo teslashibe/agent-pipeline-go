@@ -168,6 +168,102 @@ func TestRunStageDeterministicNeverFailsOver(t *testing.T) {
 	}
 }
 
+// TestAuthPauseReason covers AC2: the operator-facing message names the node
+// (issue + pipeline) and the remedy (re-authenticate + resume).
+func TestAuthPauseReason(t *testing.T) {
+	err := fmt.Errorf("%w: claude: not logged in", ErrProviderAuthExhausted)
+	reason, ok := authPauseReason("code run", 1614, "agent-pipe-claude-1614-42", err)
+	if !ok {
+		t.Fatalf("authPauseReason returned ok=false for provider-auth error")
+	}
+	for _, want := range []string{
+		"issue #1614",
+		"agent-pipe-claude-1614-42",
+		"re-authenticate",
+		"-resume",
+		"provider auth/quota exhausted",
+	} {
+		if !strings.Contains(reason, want) {
+			t.Fatalf("pause reason %q missing %q", reason, want)
+		}
+	}
+
+	if _, ok := authPauseReason("code run", 1, "p", errors.New("connection reset")); ok {
+		t.Fatalf("authPauseReason should return ok=false for non-auth errors")
+	}
+}
+
+// TestRunStageProviderAuthBudgetPreserved covers AC1/AC3: a provider-auth
+// exhaustion surfaces immediately (non-retryable) — the stage's retry budget is
+// not spent — and, with no failover candidate, it reaches the caller so the
+// pause/escalation path runs.
+func TestRunStageProviderAuthBudgetPreserved(t *testing.T) {
+	orig := RunProviderStageFunc
+	defer func() { RunProviderStageFunc = orig }()
+
+	var calls int
+	RunProviderStageFunc = func(_ context.Context, _ PipelineConfig, _, _, _ string) (*StageResult, error) {
+		calls++
+		return nil, fmt.Errorf("%w: claude: not logged in", ErrProviderAuthExhausted)
+	}
+
+	store, _ := newFailoverTestStore("p-auth")
+	cfg := PipelineConfig{
+		Provider:         ProviderClaude,
+		OnSessionLimit:   SupervisorOnSessionLimitFailover,
+		RateLimitRetries: 5, // would allow 6 attempts if it were retryable
+		RateLimitBackoff: time.Nanosecond,
+		StageTimeout:     time.Minute,
+	}
+	_, err := runStage(context.Background(), cfg, store, "p-auth", "code", t.TempDir(), "prompt")
+	if !errors.Is(err, ErrProviderAuthExhausted) {
+		t.Fatalf("err = %v, want ErrProviderAuthExhausted", err)
+	}
+	if calls != 1 {
+		t.Fatalf("provider called %d times, want 1 (retry budget must not be spent)", calls)
+	}
+}
+
+// TestRunStageProviderAuthFailover covers AC4/US4: under failover, a
+// provider-auth exhaustion on the primary switches to the next provider and
+// completes, recording the failover audit event.
+func TestRunStageProviderAuthFailover(t *testing.T) {
+	orig := RunProviderStageFunc
+	defer func() { RunProviderStageFunc = orig }()
+
+	var providers []string
+	RunProviderStageFunc = func(_ context.Context, cfg PipelineConfig, _, _, _ string) (*StageResult, error) {
+		providers = append(providers, string(cfg.Provider))
+		if cfg.Provider == ProviderClaude {
+			return nil, fmt.Errorf("%w: claude: out of quota", ErrProviderAuthExhausted)
+		}
+		return &StageResult{Result: "done"}, nil
+	}
+
+	store, state := newFailoverTestStore("p-auth-fo")
+	cfg := PipelineConfig{
+		Provider:         ProviderClaude,
+		ProviderFailover: []Provider{ProviderCodex},
+		OnSessionLimit:   SupervisorOnSessionLimitFailover,
+		RateLimitRetries: 0,
+		RateLimitBackoff: time.Nanosecond,
+		StageTimeout:     time.Minute,
+	}
+	res, err := runStage(context.Background(), cfg, store, "p-auth-fo", "code", t.TempDir(), "prompt")
+	if err != nil {
+		t.Fatalf("runStage: %v", err)
+	}
+	if res == nil || res.Result != "done" {
+		t.Fatalf("res = %#v, want Result=done", res)
+	}
+	if len(providers) != 2 || providers[0] != string(ProviderClaude) || providers[1] != string(ProviderCodex) {
+		t.Fatalf("providers tried = %#v, want [claude codex]", providers)
+	}
+	if !hasProviderFailoverEvent(state, string(ProviderCodex)) {
+		t.Fatalf("expected provider_failover event naming codex, events = %#v", state.Events)
+	}
+}
+
 func TestStageProviderCandidatesDedup(t *testing.T) {
 	cfg := PipelineConfig{
 		Provider:         ProviderClaude,

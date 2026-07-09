@@ -184,17 +184,16 @@ type IssueStackNode struct {
 	Error          string                    `json:"error,omitempty"`
 	BlockingReason string                    `json:"blocking_reason,omitempty"`
 	BlockedTicks   int                       `json:"blocked_ticks,omitempty"`
-	// StartAttempts counts consecutive worker-start timeouts for this node so a
-	// transient slow git/worktree op retries on the next tick instead of
-	// permanently blocking, and escalates once it exceeds the retry cap (#205).
-	// It resets to zero once the worker starts.
-	StartAttempts int `json:"start_attempts,omitempty"`
-	CreatedAt      time.Time                 `json:"created_at"`
-	UpdatedAt      time.Time                 `json:"updated_at"`
-	StartedAt      *time.Time                `json:"started_at,omitempty"`
-	CompletedAt    *time.Time                `json:"completed_at,omitempty"`
-	FinalFollowUp  bool                      `json:"final_follow_up,omitempty"`
-	FinalFindingID string                    `json:"final_finding_id,omitempty"`
+	StartAttempts  int                       `json:"start_attempts,omitempty"`
+	// RebaseRefixAttempts counts how many times the supervisor has rebased-and-
+	// refixed this node's conflicting child PR (#206). Reset to zero when merged.
+	RebaseRefixAttempts int        `json:"rebase_refix_attempts,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+	StartedAt           *time.Time `json:"started_at,omitempty"`
+	CompletedAt         *time.Time `json:"completed_at,omitempty"`
+	FinalFollowUp       bool       `json:"final_follow_up,omitempty"`
+	FinalFindingID      string     `json:"final_finding_id,omitempty"`
 }
 
 type IssueStackFinalValidation struct {

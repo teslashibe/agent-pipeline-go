@@ -22,6 +22,11 @@ type SupervisorPolicy struct {
 	Cleanup    SupervisorCleanupPolicy    `json:"cleanup" yaml:"cleanup"`
 	Timeouts   SupervisorTimeoutPolicy    `json:"timeouts" yaml:"timeouts"`
 
+	// RebaseRefix bounds the rebase-and-refix recovery for a conflicting child
+	// PR: once a node exceeds MaxAttempts rebase-and-refix cycles the case
+	// escalates with a distinct reason instead of looping (#206).
+	RebaseRefix SupervisorRebaseRefixPolicy `json:"rebase_refix" yaml:"rebase_refix"`
+
 	// FinalReview declares the provider, model, and timeout for the
 	// final-validation reviewer plus an ordered failover list so a
 	// quota-limited provider fails over mid-attempt instead of stalling the
@@ -112,6 +117,15 @@ type SupervisorProvidersPolicy struct {
 	OnSessionLimit string   `json:"on_session_limit,omitempty" yaml:"on_session_limit,omitempty"`
 }
 
+// SupervisorRebaseRefixPolicy bounds the rebase-and-refix recovery for a
+// conflicting child PR (#206). MaxAttempts caps how many times the supervisor
+// regenerates a node's change on the merged feature-branch head before
+// escalating; the default (3) keeps a genuinely unresolvable conflict from
+// looping.
+type SupervisorRebaseRefixPolicy struct {
+	MaxAttempts int `json:"max_attempts,omitempty" yaml:"max_attempts,omitempty"`
+}
+
 // SupervisorTimeoutPolicy declares the three per-operation timeout classes so an
 // operator can size long-running work independently of the reconcile tick.
 // TickSeconds bounds a single reconcile tick; StageSeconds bounds a provider
@@ -173,6 +187,10 @@ const (
 	DefaultOperatorActionsPerNode  = 3
 	DefaultOperatorActionsPerStack = 10
 )
+
+// DefaultRebaseRefixMaxAttempts bounds rebase-and-refix cycles for a conflicting
+// child PR before the case escalates (#206).
+const DefaultRebaseRefixMaxAttempts = 3
 
 // DefaultFinalReviewProvider is the reviewer used when neither the policy nor
 // an env override names one.
@@ -244,6 +262,9 @@ func (p *SupervisorPolicy) Normalize() {
 	}
 	if p.Operator.ActionsPerStack <= 0 {
 		p.Operator.ActionsPerStack = DefaultOperatorActionsPerStack
+	}
+	if p.RebaseRefix.MaxAttempts <= 0 {
+		p.RebaseRefix.MaxAttempts = DefaultRebaseRefixMaxAttempts
 	}
 	// A fresh cleanup block (both mode fields empty) has never been persisted,
 	// so we apply the full defaults including FinalPRClosesIssues=true. Once
@@ -390,6 +411,11 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 	if v := envTrim("AGENT_STACK_OPERATOR_ACTIONS_PER_STACK"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			p.Operator.ActionsPerStack = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_REBASE_REFIX_MAX_ATTEMPTS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.RebaseRefix.MaxAttempts = n
 		}
 	}
 	if v := envTrim("AGENT_STACK_OPERATOR_PROVIDER"); v != "" {

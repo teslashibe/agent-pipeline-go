@@ -62,6 +62,14 @@ func safeIssueStackPausedResume(st *PipelineState) bool {
 		strings.Contains(text, "provider output") {
 		return false
 	}
+	// Provider auth/quota exhaustion is operator-fixable but NOT self-healing: it
+	// needs a re-auth, not another worker restart. Block it here (before the
+	// "quota" allow-check below) so an "auth/quota exhausted" pause escalates to
+	// the operator instead of auto-resuming straight into the same failure (#212).
+	if strings.Contains(text, "authenticate") || strings.Contains(text, "re-auth") ||
+		strings.Contains(text, "provider auth") {
+		return false
+	}
 	return strings.Contains(text, "rate limit") || strings.Contains(text, "rate-limit") ||
 		strings.Contains(text, "rate_limited") || strings.Contains(text, "too many requests") ||
 		strings.Contains(text, "quota")

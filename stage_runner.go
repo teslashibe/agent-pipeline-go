@@ -296,6 +296,10 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 				pause("plan", reason)
 				return
 			}
+			if reason, ok := authPauseReason("plan run", cfg.IssueNumber, state.ID, err); ok {
+				pause("plan", reason)
+				return
+			}
 			fail("plan", classifiedReason("plan run", err))
 			return
 		}
@@ -327,6 +331,10 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 				return
 			}
 			if reason, ok := limitPauseReason("code run", err); ok {
+				pause("code", reason)
+				return
+			}
+			if reason, ok := authPauseReason("code run", cfg.IssueNumber, state.ID, err); ok {
 				pause("code", reason)
 				return
 			}
@@ -419,6 +427,10 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 				return
 			}
 			if reason, ok := limitPauseReason(fmt.Sprintf("review run (iter %d)", iter), err); ok {
+				pause("review", reason)
+				return
+			}
+			if reason, ok := authPauseReason(fmt.Sprintf("review run (iter %d)", iter), cfg.IssueNumber, state.ID, err); ok {
 				pause("review", reason)
 				return
 			}
@@ -522,6 +534,10 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 				pause("fix", reason)
 				return
 			}
+			if reason, ok := authPauseReason(fmt.Sprintf("fix run (iter %d)", iter), cfg.IssueNumber, state.ID, err); ok {
+				pause("fix", reason)
+				return
+			}
 			fail("fix", classifiedReason(fmt.Sprintf("fix run (iter %d)", iter), err))
 			return
 		}
@@ -557,12 +573,16 @@ func runStage(ctx context.Context, cfg PipelineConfig, store *pipelineStore, pid
 			return res, nil
 		}
 		class := ClassifyError(err)
-		// Deterministic/auth (and any non-limit) failures never fail over.
-		if class != ClassRateLimit && class != ClassSessionLimit {
+		// Deterministic/generic-auth (and any non-limit) failures never fail over.
+		// Provider auth/quota exhaustion (#212) joins rate/session limits as a
+		// failover trigger so a single out-of-quota account doesn't necessarily
+		// block the run; when no candidate remains it surfaces to the pause path.
+		if class != ClassRateLimit && class != ClassSessionLimit && class != ClassProviderAuth {
 			return res, err
 		}
-		// Rate/session-limited: fail over only when enabled and a next candidate
-		// remains; otherwise surface so the caller pauses (sleep mode).
+		// Rate/session-limited or provider-auth-exhausted: fail over only when
+		// enabled and a next candidate remains; otherwise surface so the caller
+		// pauses (sleep mode / re-auth escalation).
 		if failover && i < len(candidates)-1 {
 			recordProviderFailoverEvent(store, pid, stage, candidate, candidates[i+1], err)
 			log.Printf("pipeline %s: stage %s provider %s hit %s; failing over to %s",
@@ -670,6 +690,21 @@ func limitPauseReason(label string, err error) (string, bool) {
 		return fmt.Sprintf("%s rate-limited: %v", label, err), true
 	}
 	return "", false
+}
+
+// authPauseReason builds the operator-facing pause reason for a provider
+// auth/quota exhaustion that could not be failed over. It names the affected
+// node (issue + pipeline) and the remedy (re-authenticate the provider CLI and
+// resume) so an operator doesn't have to read worker logs to diagnose a stalled
+// stack. Because ClassProviderAuth is non-retryable, RunWithRetry surfaces it
+// without spending the retry budget; pausing (not failing) keeps the run
+// resumable after re-auth (#212). Returns ok=false for non-auth errors.
+func authPauseReason(label string, issue int, pid string, err error) (string, bool) {
+	if !errors.Is(err, ErrProviderAuthExhausted) {
+		return "", false
+	}
+	return fmt.Sprintf("%s provider auth/quota exhausted for issue #%d (pipeline %s) — re-authenticate the provider CLI and resume (agent-mcp-worker -pipeline %s -resume): %v",
+		label, issue, pid, pid, err), true
 }
 
 // retryPolicyFromConfig maps the existing RateLimit* config knobs onto the

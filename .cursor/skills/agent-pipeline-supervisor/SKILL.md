@@ -255,6 +255,18 @@ and an ahead branch before clearing the stale block and resuming the worker. For
 provider-output `manual_review`, follow Manual-Review Recovery. `cancel -stack-id
 <id> -reason "<why>"` cancels a stack.
 
+Conflicting child PR (issue #206): when two parallel nodes edit the same file(s)
+and one merges first, the other child PR goes `DIRTY`. The merge gate classifies
+the node's `merge_state` as `behind` (fast-forwardable) vs `conflicting` (needs
+regeneration). In `operator.mode=act` a `conflicting` node self-heals via the
+`rebase_and_refix` action: the supervisor resets the node's worktree to the
+feature-branch head and re-runs the fix stage so the agent regenerates its change
+on the merged base, then pushes — no human step. It is bounded by
+`supervisor.rebase_refix.max_attempts` (default `3`); past the cap it escalates
+with `rebase-and-refix exhausted after N attempts`. Prefer preventing the
+conflict: when authoring the DAG, add a dependency edge between nodes you know
+co-edit the same file(s) so they run serialized instead of in parallel.
+
 ## Manual-Review Recovery
 
 Manual review is a stop sign, not approval.

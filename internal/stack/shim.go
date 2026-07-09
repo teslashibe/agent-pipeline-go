@@ -105,12 +105,14 @@ const (
 	OperatorActionResumeWorker          = pipeline.OperatorActionResumeWorker
 	OperatorActionRefreshStaleBranch    = pipeline.OperatorActionRefreshStaleBranch
 	OperatorActionRefreshChildPR        = pipeline.OperatorActionRefreshChildPR
+	OperatorActionRebaseAndRefix        = pipeline.OperatorActionRebaseAndRefix
 	OperatorActionFileFollowUpIssue     = pipeline.OperatorActionFileFollowUpIssue
 	OperatorActionEscalate              = pipeline.OperatorActionEscalate
 	OperatorActionNoAction              = pipeline.OperatorActionNoAction
 	SupervisorOperatorModeOff           = pipeline.SupervisorOperatorModeOff
 	SupervisorOperatorModeAdvise        = pipeline.SupervisorOperatorModeAdvise
 	SupervisorOperatorModeAct           = pipeline.SupervisorOperatorModeAct
+	DefaultRebaseRefixMaxAttempts       = pipeline.DefaultRebaseRefixMaxAttempts
 	IssueStackAuditResume               = pipeline.IssueStackAuditResume
 	IssueStackAuditSkipped              = pipeline.IssueStackAuditSkipped
 	IssueStackAuditStaleRecovery        = pipeline.IssueStackAuditStaleRecovery
@@ -154,6 +156,7 @@ const (
 	PipelineStatusRunning               = pipeline.PipelineStatusRunning
 	ClassRateLimit                      = pipeline.ClassRateLimit
 	ClassSessionLimit                   = pipeline.ClassSessionLimit
+	ClassProviderAuth                   = pipeline.ClassProviderAuth
 	SupervisorOnSessionLimitSleep       = pipeline.SupervisorOnSessionLimitSleep
 	SupervisorOnSessionLimitFailover    = pipeline.SupervisorOnSessionLimitFailover
 	ProviderClaude                      = pipeline.ProviderClaude
@@ -196,11 +199,14 @@ var (
 	ClassifyError                     = pipeline.ClassifyError
 	ErrRateLimited                    = pipeline.ErrRateLimited
 	ErrSessionLimited                 = pipeline.ErrSessionLimited
+	ErrProviderAuthExhausted          = pipeline.ErrProviderAuthExhausted
 	EvaluatePRMergeGate               = pipeline.EvaluatePRMergeGate
 	EvaluateQARuntimeGate             = pipeline.EvaluateQARuntimeGate
 	ReviewMergeGatePasses             = pipeline.ReviewMergeGatePasses
 	GitRevParse                       = pipeline.GitRevParse
 	GitStatusShort                    = pipeline.GitStatusShort
+	ResetHard                         = pipeline.ResetHard
+	MergeTreeConflicts                = pipeline.MergeTreeConflicts
 	InsertIssueStackFinalFollowUp     = pipeline.InsertIssueStackFinalFollowUp
 	IssueStackNodeID                  = pipeline.IssueStackNodeID
 	IssueStackReadyForFinalValidation = pipeline.IssueStackReadyForFinalValidation
