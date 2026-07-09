@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -98,6 +99,12 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	if err := s.prepareFinalBranch(ctx, stack); err != nil {
 		return err
 	}
+	// Two DAG nodes branched from the same base can each create the next goose
+	// migration `000NN_*.sql`; both merge and the integration branch then carries
+	// a duplicate version → `panic: goose: duplicate version NN` breaks every
+	// subsequent PR's `go` CI. Detect and auto-renumber before validating so the
+	// final branch is not left with a poison migration (#209 AC2).
+	s.reconcileDuplicateMigrations(ctx, stack, now)
 	qaReports, err := s.runQALanes(ctx, stack, now)
 	if err != nil {
 		return err
@@ -188,6 +195,56 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	stack.UpdatedAt = now
 	stack.AppendAudit(IssueStackAuditFinalPR, "", "", fv.Phase, fmt.Sprintf("final PR ready: #%d %s", pr.Number, pr.URL), now)
 	return nil
+}
+
+// reconcileDuplicateMigrations detects colliding goose migration versions on the
+// prepared feature branch and auto-renumbers the later siblings, committing and
+// pushing the fix so CI recomputes against a clean base (#209 AC2). It is
+// best-effort: without a checkout dir, without a migrations dir, or on any git
+// failure it records an audit event and returns without failing the reconcile.
+func (s IssueStackFinalValidationService) reconcileDuplicateMigrations(ctx context.Context, stack *IssueStack, now time.Time) {
+	repoDir := strings.TrimSpace(s.RepoDir)
+	if repoDir == "" {
+		return
+	}
+	migDir := firstNonEmptyIntake(strings.TrimSpace(os.Getenv("AGENT_STACK_MIGRATIONS_DIR")), "db/migrations")
+	dir := filepath.Join(repoDir, migDir)
+	files, err := ScanMigrationDir(dir)
+	if err != nil || len(files) == 0 {
+		return
+	}
+	dups := DuplicateMigrationVersionList(files)
+	if len(dups) == 0 {
+		return
+	}
+	renames, rerr := RepairDuplicateMigrations(dir)
+	if rerr != nil || len(renames) == 0 {
+		stack.AppendAudit(IssueStackAuditMigrationRenumber, "", "", stack.Status,
+			fmt.Sprintf("detected duplicate migration version(s) %v but could not auto-renumber: %v", dups, rerr), now)
+		return
+	}
+	summary := make([]string, 0, len(renames))
+	for _, r := range renames {
+		summary = append(summary, filepath.Base(r.OldPath)+"->"+filepath.Base(r.NewPath))
+	}
+	msg := "chore(migrations): auto-renumber duplicate goose versions " + strings.Join(summary, ", ")
+	if gerr := s.commitMigrationRenumber(ctx, repoDir, stack.FeatureBranch, msg); gerr != nil {
+		stack.AppendAudit(IssueStackAuditMigrationRenumber, "", "", stack.Status,
+			fmt.Sprintf("renumbered duplicate migrations %v but push failed: %v", dups, gerr), now)
+		return
+	}
+	stack.AppendAudit(IssueStackAuditMigrationRenumber, "", "", stack.Status,
+		fmt.Sprintf("auto-renumbered duplicate migration version(s) %v: %s", dups, strings.Join(summary, ", ")), now)
+}
+
+func (s IssueStackFinalValidationService) commitMigrationRenumber(ctx context.Context, repoDir, branch, message string) error {
+	if err := runFinalGit(ctx, repoDir, "add", "-A"); err != nil {
+		return err
+	}
+	if err := runFinalGit(ctx, repoDir, "commit", "-m", message); err != nil {
+		return err
+	}
+	return runFinalGit(ctx, repoDir, "push", "origin", "HEAD:"+strings.TrimSpace(branch))
 }
 
 func (s IssueStackFinalValidationService) prepareFinalBranch(ctx context.Context, stack *IssueStack) error {
@@ -288,10 +345,23 @@ func (s IssueStackFinalValidationService) createFollowUpIssues(ctx context.Conte
 	if gh == nil {
 		gh = issueStackFinalGHClient{GH: NewGH("")}
 	}
+	// Cap the follow-ups created per reconcile so one finding-heavy issue cannot
+	// spawn an unbounded cascade of blocking nodes that wedges the stack (#209
+	// AC6). The remainder is left un-ticketed (still visible in fv.Findings) and
+	// logged, and is picked up on the next reconcile once earlier follow-ups drain.
+	cap := stack.Supervisor.Policy.Recovery.MaxFollowUpsPerNode
+	if cap <= 0 {
+		cap = DefaultSupervisorMaxFollowUpsPerNode
+	}
 	created := 0
+	collapsed := 0
 	for i := range fv.Findings {
 		finding := &fv.Findings[i]
 		if finding.Kind != IssueStackFinalFindingConcrete || finding.Status == IssueStackFinalFindingResolved || finding.IssueRef != "" {
+			continue
+		}
+		if created >= cap {
+			collapsed++
 			continue
 		}
 		body := RenderIssueStackFinalFollowUpIssueBody(stack, *finding, fv)
@@ -313,6 +383,10 @@ func (s IssueStackFinalValidationService) createFollowUpIssues(ctx context.Conte
 		if inserted {
 			created++
 		}
+	}
+	if collapsed > 0 {
+		stack.AppendAudit(IssueStackAuditFinalFollowUp, "", "", stack.Status,
+			fmt.Sprintf("capped final-validation follow-ups at %d this reconcile; %d finding(s) deferred to the next tick", cap, collapsed), now)
 	}
 	return created, nil
 }

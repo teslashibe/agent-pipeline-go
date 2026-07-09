@@ -302,7 +302,9 @@ func TestIssueStackSupervisorFailedUpstreamBlocksDependent(t *testing.T) {
 	}
 	states.states["pipe-88"] = &PipelineState{
 		ID: "pipe-88", Repo: stack.Repo, Issue: 88, Status: PipelineStatusFailed,
-		Stage: "code", Error: "go test failed", UpdatedAt: now.Add(time.Minute),
+		// A deterministic failure blocks immediately; a transient one would instead
+		// cold-restart under the auto-resume budget (#209 AC1).
+		Stage: "code", Error: "validation failed: go test failed", UpdatedAt: now.Add(time.Minute),
 	}
 	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
 	if err != nil {

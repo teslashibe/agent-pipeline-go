@@ -27,6 +27,11 @@ type SupervisorPolicy struct {
 	// escalates with a distinct reason instead of looping (#206).
 	RebaseRefix SupervisorRebaseRefixPolicy `json:"rebase_refix" yaml:"rebase_refix"`
 
+	// Recovery bounds the auto-resume of a transiently-failed node and caps the
+	// final-validation follow-up cascade so one finding-heavy issue cannot spawn
+	// an unbounded set of blocking nodes (#209 AC1, AC6).
+	Recovery SupervisorRecoveryPolicy `json:"recovery" yaml:"recovery"`
+
 	// FinalReview declares the provider, model, and timeout for the
 	// final-validation reviewer plus an ordered failover list so a
 	// quota-limited provider fails over mid-attempt instead of stalling the
@@ -126,6 +131,21 @@ type SupervisorRebaseRefixPolicy struct {
 	MaxAttempts int `json:"max_attempts,omitempty" yaml:"max_attempts,omitempty"`
 }
 
+// SupervisorRecoveryPolicy bounds unattended self-recovery (#209).
+// MaxColdRestarts caps how many times the supervisor cold-restarts a
+// transiently-failed node before escalating to human input. MaxFollowUpsPerNode
+// caps how many final-validation follow-up issues a single node may spawn per
+// reconcile so a finding-heavy issue cannot wedge the stack with an unbounded
+// cascade; the remainder is collapsed and logged. FollowUpsBlockStack, when
+// false (the default), inserts final-validation follow-up nodes as non-blocking
+// for stack completion so real deferred ACs are tracked without stalling the
+// stack.
+type SupervisorRecoveryPolicy struct {
+	MaxColdRestarts     int  `json:"max_cold_restarts,omitempty" yaml:"max_cold_restarts,omitempty"`
+	MaxFollowUpsPerNode int  `json:"max_follow_ups_per_node,omitempty" yaml:"max_follow_ups_per_node,omitempty"`
+	FollowUpsBlockStack bool `json:"follow_ups_block_stack,omitempty" yaml:"follow_ups_block_stack,omitempty"`
+}
+
 // SupervisorTimeoutPolicy declares the three per-operation timeout classes so an
 // operator can size long-running work independently of the reconcile tick.
 // TickSeconds bounds a single reconcile tick; StageSeconds bounds a provider
@@ -191,6 +211,12 @@ const (
 // DefaultRebaseRefixMaxAttempts bounds rebase-and-refix cycles for a conflicting
 // child PR before the case escalates (#206).
 const DefaultRebaseRefixMaxAttempts = 3
+
+// Recovery defaults (#209): cold-restart budget and the per-node follow-up cap.
+const (
+	DefaultSupervisorMaxColdRestarts     = 3
+	DefaultSupervisorMaxFollowUpsPerNode = 5
+)
 
 // DefaultFinalReviewProvider is the reviewer used when neither the policy nor
 // an env override names one.
@@ -265,6 +291,12 @@ func (p *SupervisorPolicy) Normalize() {
 	}
 	if p.RebaseRefix.MaxAttempts <= 0 {
 		p.RebaseRefix.MaxAttempts = DefaultRebaseRefixMaxAttempts
+	}
+	if p.Recovery.MaxColdRestarts <= 0 {
+		p.Recovery.MaxColdRestarts = DefaultSupervisorMaxColdRestarts
+	}
+	if p.Recovery.MaxFollowUpsPerNode <= 0 {
+		p.Recovery.MaxFollowUpsPerNode = DefaultSupervisorMaxFollowUpsPerNode
 	}
 	// A fresh cleanup block (both mode fields empty) has never been persisted,
 	// so we apply the full defaults including FinalPRClosesIssues=true. Once
@@ -416,6 +448,21 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 	if v := envTrim("AGENT_STACK_REBASE_REFIX_MAX_ATTEMPTS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			p.RebaseRefix.MaxAttempts = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_MAX_COLD_RESTARTS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			p.Recovery.MaxColdRestarts = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_MAX_FOLLOW_UPS_PER_NODE"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.Recovery.MaxFollowUpsPerNode = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_FOLLOW_UPS_BLOCK_STACK"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			p.Recovery.FollowUpsBlockStack = b
 		}
 	}
 	if v := envTrim("AGENT_STACK_OPERATOR_PROVIDER"); v != "" {

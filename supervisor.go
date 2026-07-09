@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -17,6 +18,7 @@ const (
 	SupervisorDecisionHumanInput      = "human.input"
 
 	SupervisorRecoveryRetryWorker        = "retry_worker"
+	SupervisorRecoveryColdRestart        = "cold_restart"
 	SupervisorRecoveryResumeWorker       = "resume_worker"
 	SupervisorRecoveryOpenPRManually     = "open_pr_manually"
 	SupervisorRecoveryMergeManually      = "merge_manually_after_verification"
@@ -143,6 +145,12 @@ type PRGateInput struct {
 	BranchFresh             bool
 	Approved                bool
 	ChangedFiles            []string
+	// DuplicateMigrationVersions lists goose migration version numbers that
+	// collide on the merge target (two parallel-branched nodes each created the
+	// same 000NN_*.sql). A non-empty list blocks the merge so a human/auto
+	// renumber runs before the duplicate lands and breaks every downstream `go`
+	// CI (#209 AC2).
+	DuplicateMigrationVersions []int
 }
 
 type PRGateResult struct {
@@ -368,14 +376,45 @@ func ClassifySupervisorFailure(st *PipelineState, cfg SupervisorConfig) FailureC
 		fc.Reason = firstNonEmptyIntake(st.Checks.BlockingReason, "checks failed")
 	case st.Status == PipelineStatusFailed:
 		fc.FailureClass = SupervisorFailureUnknown
-		fc.RecoveryAction = SupervisorRecoveryRequestHumanInput
 		fc.HardeningEligible = true
-		fc.Reason = firstNonEmptyIntake(st.Error, "pipeline failed")
+		// A pipeline that failed on a transient (retryable) error — an intermittent
+		// codex exit code 1, a network blip, a timeout — self-heals on a bounded
+		// cold-restart, so classify it distinctly and let the lifecycle enforce the
+		// restart budget before escalating to a human (#209 AC1). A deterministic /
+		// auth / provider-output failure will recur, so it stays a human-input case.
+		if supervisorFailedIsTransient(st) {
+			fc.RecoveryAction = SupervisorRecoveryColdRestart
+			fc.Reason = firstNonEmptyIntake(st.Error, "pipeline failed on a transient error")
+		} else {
+			fc.RecoveryAction = SupervisorRecoveryRequestHumanInput
+			fc.Reason = firstNonEmptyIntake(st.Error, "pipeline failed")
+		}
 	default:
 		return FailureClassification{}
 	}
 	fc.Signature = failureSignature(fc)
 	return fc
+}
+
+// supervisorFailedIsTransient reports whether a failed pipeline failed on a
+// transient (retryable) error so the supervisor may cold-restart it under a
+// bounded budget rather than immediately requesting human input (#209 AC1). A
+// provider-output, deterministic, or auth failure will recur on restart, so it
+// is not transient. An empty error is treated as transient: an intermittent
+// worker exit (codex exit code 1 with no classified detail) is the exact case
+// the auto-resume budget exists to clear.
+func supervisorFailedIsTransient(st *PipelineState) bool {
+	if st == nil {
+		return false
+	}
+	if st.FailureKind == PipelineFailureProviderOutput {
+		return false
+	}
+	msg := strings.TrimSpace(st.Error)
+	if msg == "" {
+		return true
+	}
+	return ClassifyError(errors.New(msg)).Retryable()
 }
 
 func EvaluatePRMergeGate(in PRGateInput, cfg SupervisorConfig) PRGateResult {
@@ -433,6 +472,15 @@ func EvaluatePRMergeGate(in PRGateInput, cfg SupervisorConfig) PRGateResult {
 		addBlock("generated_junk", "generated junk/artifacts present: "+strings.Join(junk, ", "))
 	} else {
 		pass("generated_junk")
+	}
+	if len(in.DuplicateMigrationVersions) > 0 {
+		versions := make([]string, 0, len(in.DuplicateMigrationVersions))
+		for _, v := range in.DuplicateMigrationVersions {
+			versions = append(versions, fmt.Sprintf("%d", v))
+		}
+		addBlock("migration_versions", "duplicate goose migration version(s) on merge target: "+strings.Join(versions, ", "))
+	} else {
+		pass("migration_versions")
 	}
 	return result
 }

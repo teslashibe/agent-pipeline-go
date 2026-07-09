@@ -111,6 +111,77 @@ func dependencyBlockedMessage(dep, reason string) string {
 	return fmt.Sprintf("dependency %s blocked: %s", dep, reason)
 }
 
+// refreshStuckChildPRs acts on a running node whose merge gate stalled on branch
+// freshness (merge_state behind/conflicting) directly from the supervisor, rather
+// than deferring to the operator plane which is a no-op unless operator mode is
+// set (#209 AC3). A merely-behind PR is fast-forwarded via update-branch; a
+// conflicting PR is regenerated on the merged base via rebase-and-refix (bounded
+// by the rebase-refix budget). It clears the stalled merge_state so a later
+// runOperator tick does not double-act on the same node. Errors escalate.
+func (s IssueStackSupervisor) refreshStuckChildPRs(ctx, parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+	if stack == nil {
+		return nil
+	}
+	// When operator mode is advise/act the operator plane owns stuck-PR recovery
+	// (refresh_child_pr / rebase_and_refix). Only drive it directly from the
+	// supervisor in operator=off runs, where the operator action would never fire
+	// and the node would otherwise sit running forever (#209 AC3).
+	mode := strings.ToLower(strings.TrimSpace(stack.Supervisor.Policy.Operator.Mode))
+	if mode == SupervisorOperatorModeAdvise || mode == SupervisorOperatorModeAct {
+		return nil
+	}
+	changed := false
+	for i := range stack.Nodes {
+		node := &stack.Nodes[i]
+		if node.Status != IssueStackNodeRunning || node.Merged {
+			continue
+		}
+		state := strings.ToLower(strings.TrimSpace(node.MergeState))
+		if state != issueStackMergeStateBehind && state != issueStackMergeStateConflicting {
+			continue
+		}
+		if strings.TrimSpace(node.BlockingReason) == "" || dependencyBlockedReason(node.BlockingReason) {
+			continue
+		}
+		key := auditKey(IssueStackAuditChildPRRefresh, node.ID, node.PipelineID, state)
+		if s.hasAudit(stack, IssueStackAuditChildPRRefresh, node.ID, key) {
+			continue
+		}
+		switch state {
+		case issueStackMergeStateBehind:
+			if s.GitHub == nil {
+				continue
+			}
+			if err := s.executeOperatorRefreshChildPR(ctx, parentCtx, node); err != nil {
+				s.escalate(stack, node, fmt.Sprintf("child PR refresh (behind) failed: %v", err), report, now)
+				changed = true
+				continue
+			}
+		case issueStackMergeStateConflicting:
+			maxAttempts := s.rebaseRefixMaxAttempts(stack)
+			if node.RebaseRefixAttempts >= maxAttempts {
+				s.escalate(stack, node, fmt.Sprintf("rebase-and-refix exhausted after %d attempts", maxAttempts), report, now)
+				changed = true
+				continue
+			}
+			node.RebaseRefixAttempts++
+			if err := s.rebaseAndRefix(ctx, stack, node, now); err != nil {
+				s.escalate(stack, node, fmt.Sprintf("rebase-and-refix failed: %v", err), report, now)
+				changed = true
+				continue
+			}
+		}
+		s.setNodeRunningAfterOperator(node, now)
+		stack.AppendAudit(IssueStackAuditChildPRRefresh, node.ID, "", node.Status, key+" supervisor refreshed stale/behind child PR", now)
+		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, SupervisorRecoveryRetryWorker, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "supervisor refreshed stale/behind child PR ("+state+")", now))
+		changed = true
+	}
+	if changed {
+		return s.persistSideEffect(stack)
+	}
+	return nil
+}
+
 // rebaseAndRefix resets the node's worktree to the current feature-branch head
 // and re-runs the fix stage so the agent regenerates the node's change on the
 // merged base, then pushes (via the worker). It is the deterministic mechanic

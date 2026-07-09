@@ -516,6 +516,60 @@ that survives the retry cap escalates.
 > so they run **serialized** rather than in parallel (a separate, up-front
 > improvement; auto-detecting co-editors is a non-goal of #206).
 
+## Unattended self-recovery (#209)
+
+These recover common transients without a human, so an overnight multi-node DAG
+run does not stall on them:
+
+- **Auto-resume transient failures (cold restart).** When a node's pipeline goes
+  `status=failed` on a transient (retryable) error — an intermittent codex
+  `exit code 1`, a network blip, an empty-error worker exit — the supervisor
+  cold-restarts it (resuming when run-state exists, else fresh) instead of
+  leaving it dead until a human runs `-resume`. Bounded by
+  `supervisor.recovery.max_cold_restarts` (default `3`, env
+  `AGENT_STACK_MAX_COLD_RESTARTS`); once the budget is exhausted the node is
+  blocked **and** escalated with the reason `pipeline failed transiently and
+  exhausted cold-restart budget (N)`. A *deterministic* / auth / provider-output
+  failure is **not** cold-restarted (it would recur) — it blocks for human input
+  immediately. A node stuck on a merge-gate `behind`/`conflicting` state is left
+  to the merge-gate/operator path, not cold-restarted.
+- **Duplicate goose migration auto-renumber.** Two parallel-branched nodes can
+  each create the same next `000NN_*.sql`; both merge and the integration branch
+  then carries a duplicate version → `panic: goose: duplicate version NN` breaks
+  every subsequent PR's `go` CI. Final validation scans the migrations dir
+  (`AGENT_STACK_MIGRATIONS_DIR`, default `db/migrations`), auto-renumbers the
+  later sibling(s) to the next free version (preserving padding/name), and
+  commits + pushes the fix to the feature branch so CI recomputes against a clean
+  base. The merge gate also carries a `migration_versions` block so a detected
+  duplicate refuses the merge pending a renumber.
+- **Supervisor-driven stale/behind child-PR refresh.** In **operator=off** runs
+  the supervisor now drives `refresh_child_pr` (behind) and `rebase_and_refix`
+  (conflicting) itself, instead of relying on the operator action that only fires
+  when operator mode is advise/act. In advise/act runs the operator plane still
+  owns this recovery.
+- **Resilient operator invocation.** The operator call retries under bounded
+  backoff and, on a signal-death/SIGKILL under load (`exit code -1: signal ...`),
+  fails over to the alternate provider (claude↔codex) before escalating. A
+  deterministic error is surfaced immediately (it would recur on the other
+  provider).
+- **Fetch-safe fallback push.** The auto-commit fallback push fetches + rebases
+  onto the upstream branch on a non-fast-forward rejection (`! [rejected]
+  (fetch first)`) and retries once; if the rebase conflicts it force-pushes with
+  `--force-with-lease` (scoped to the agent-owned branch), so branch divergence
+  no longer blocks the node.
+- **Bounded follow-up cascade.** Final-validation follow-ups are capped per
+  reconcile (`supervisor.recovery.max_follow_ups_per_node`, default `5`, env
+  `AGENT_STACK_MAX_FOLLOW_UPS_PER_NODE`); the remainder is deferred to the next
+  tick and logged so one finding-heavy issue cannot spawn an unbounded cascade of
+  blocking nodes. `AGENT_STACK_FOLLOW_UPS_BLOCK_STACK` reserves the knob for
+  making follow-up nodes block stack completion (non-blocking is the intent).
+
+**Re-triggering CI after a base fix (#209 AC7).** After fixing a duplicate
+migration (or any base-level fix), do **not** `gh run rerun` the failed PR check —
+a rerun reuses the stale merge ref and re-tests the old base. Push a new head
+commit (the migration auto-renumber does this) or run GitHub "update branch" so a
+fresh `synchronize` recomputes the merge against the fixed base.
+
 ## Running Child Pipelines
 
 For each runnable node:
