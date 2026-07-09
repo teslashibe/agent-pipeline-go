@@ -184,12 +184,17 @@ type IssueStackNode struct {
 	Error          string                    `json:"error,omitempty"`
 	BlockingReason string                    `json:"blocking_reason,omitempty"`
 	BlockedTicks   int                       `json:"blocked_ticks,omitempty"`
-	CreatedAt      time.Time                 `json:"created_at"`
-	UpdatedAt      time.Time                 `json:"updated_at"`
-	StartedAt      *time.Time                `json:"started_at,omitempty"`
-	CompletedAt    *time.Time                `json:"completed_at,omitempty"`
-	FinalFollowUp  bool                      `json:"final_follow_up,omitempty"`
-	FinalFindingID string                    `json:"final_finding_id,omitempty"`
+	// RebaseRefixAttempts counts how many times the supervisor has rebased-and-
+	// refixed this node's conflicting child PR. It persists across ticks so the
+	// bounded retry cap (policy.rebase_refix.max_attempts) can trip and escalate
+	// instead of looping (#206). Reset to zero when the node merges.
+	RebaseRefixAttempts int        `json:"rebase_refix_attempts,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+	StartedAt           *time.Time `json:"started_at,omitempty"`
+	CompletedAt         *time.Time `json:"completed_at,omitempty"`
+	FinalFollowUp       bool       `json:"final_follow_up,omitempty"`
+	FinalFindingID      string     `json:"final_finding_id,omitempty"`
 }
 
 type IssueStackFinalValidation struct {

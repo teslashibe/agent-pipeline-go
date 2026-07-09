@@ -253,9 +253,17 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 		gate := EvaluatePRMergeGate(gateInput, SupervisorConfig{ExpectedBaseBranch: stack.FeatureBranch, Now: now, QARuntimePolicy: stack.Supervisor.QARuntimePolicy})
 		report.PRGates = append(report.PRGates, gate)
 		if !gate.Eligible {
-			s.recordMergeGate(stack, node, false, strings.Join(gate.BlockingReasons, "; "), report, now)
+			// Classify a pure branch-freshness block as behind (fast-forwardable)
+			// vs conflicting (needs rebase-and-refix) so the operator routes each to
+			// the right recovery (#206). Non-freshness blocks stay generic.
+			state := issueStackMergeStateBlocked
+			if mergeGateBlockedByFreshness(gate.BlockingReasons) {
+				state = classifyStuckChildPR(evidence)
+			}
+			s.recordMergeGateState(stack, node, false, state, strings.Join(gate.BlockingReasons, "; "), report, now)
 			continue
 		}
+		node.RebaseRefixAttempts = 0
 		s.recordMergeGate(stack, node, true, "PR passed supervisor merge gates", report, now)
 		key := auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber))
 		if s.hasAudit(stack, IssueStackAuditMerge, node.ID, key) {
@@ -646,7 +654,10 @@ func (s IssueStackSupervisor) propagateBlockedDependents(stack *IssueStack, repo
 				if !ok {
 					continue
 				}
-				message := fmt.Sprintf("dependency %s blocked: %s", dep, reason)
+				// A conflicting/rebasing parent's transient reason must not leak into
+				// the dependent's blocking_reason (#206 AC 4); substitute a generic
+				// "not yet merged" message that stays recognizable to the unblock path.
+				message := dependencyBlockedMessage(dep, reason)
 				setNodeBlocked(node, message, now)
 				failed[node.ID] = message
 				changed = true
@@ -738,10 +749,21 @@ func (s IssueStackSupervisor) persistBlocked(stack *IssueStack, nodeID, reason s
 }
 
 func (s IssueStackSupervisor) recordMergeGate(stack *IssueStack, node *IssueStackNode, eligible bool, reason string, report *SupervisorReport, now time.Time) {
-	state := "blocked"
-	action := SupervisorRecoveryRequestHumanInput
+	state := issueStackMergeStateBlocked
 	if eligible {
 		state = "passed"
+	}
+	s.recordMergeGateState(stack, node, eligible, state, reason, report, now)
+}
+
+// recordMergeGateState records a merge-gate outcome with an explicit merge_state.
+// mergeReadyNodes uses it to stamp "behind" vs "conflicting" on a branch-
+// freshness block (#206) so status reflects whether the child PR is fast-
+// forwardable or needs rebase-and-refix; all other callers keep the generic
+// "blocked"/"passed" states.
+func (s IssueStackSupervisor) recordMergeGateState(stack *IssueStack, node *IssueStackNode, eligible bool, state, reason string, report *SupervisorReport, now time.Time) {
+	action := SupervisorRecoveryRequestHumanInput
+	if eligible {
 		action = SupervisorRecoveryNoAction
 	}
 	node.MergeState = state

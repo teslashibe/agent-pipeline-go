@@ -67,6 +67,12 @@ type IssueStackPREvidence struct {
 	BranchFresh             bool
 	Approved                bool
 	ChangedFiles            []string
+	// MergeStateStatus is the raw GitHub mergeStateStatus (e.g. BEHIND, DIRTY,
+	// CLEAN, UNKNOWN). It is the classification input the recovery family uses to
+	// route a stuck child PR to "behind" (fast-forward) vs "conflicting"
+	// (rebase-and-refix) recovery (#206). BranchFresh is the derived boolean;
+	// MergeStateStatus preserves the distinction the boolean flattens away.
+	MergeStateStatus string
 }
 
 type IssueStackMergeEvidence struct {

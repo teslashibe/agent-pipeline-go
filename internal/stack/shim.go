@@ -105,12 +105,14 @@ const (
 	OperatorActionResumeWorker          = pipeline.OperatorActionResumeWorker
 	OperatorActionRefreshStaleBranch    = pipeline.OperatorActionRefreshStaleBranch
 	OperatorActionRefreshChildPR        = pipeline.OperatorActionRefreshChildPR
+	OperatorActionRebaseAndRefix        = pipeline.OperatorActionRebaseAndRefix
 	OperatorActionFileFollowUpIssue     = pipeline.OperatorActionFileFollowUpIssue
 	OperatorActionEscalate              = pipeline.OperatorActionEscalate
 	OperatorActionNoAction              = pipeline.OperatorActionNoAction
 	SupervisorOperatorModeOff           = pipeline.SupervisorOperatorModeOff
 	SupervisorOperatorModeAdvise        = pipeline.SupervisorOperatorModeAdvise
 	SupervisorOperatorModeAct           = pipeline.SupervisorOperatorModeAct
+	DefaultRebaseRefixMaxAttempts       = pipeline.DefaultRebaseRefixMaxAttempts
 	IssueStackAuditResume               = pipeline.IssueStackAuditResume
 	IssueStackAuditSkipped              = pipeline.IssueStackAuditSkipped
 	IssueStackAuditStaleRecovery        = pipeline.IssueStackAuditStaleRecovery
@@ -201,6 +203,8 @@ var (
 	ReviewMergeGatePasses             = pipeline.ReviewMergeGatePasses
 	GitRevParse                       = pipeline.GitRevParse
 	GitStatusShort                    = pipeline.GitStatusShort
+	ResetHard                         = pipeline.ResetHard
+	MergeTreeConflicts                = pipeline.MergeTreeConflicts
 	InsertIssueStackFinalFollowUp     = pipeline.InsertIssueStackFinalFollowUp
 	IssueStackNodeID                  = pipeline.IssueStackNodeID
 	IssueStackReadyForFinalValidation = pipeline.IssueStackReadyForFinalValidation
