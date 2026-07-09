@@ -104,7 +104,20 @@ func ResumePipeline(parentCtx context.Context, gh *GHClient, disk *DiskStore, pi
 	}
 	state, ok := disk.ReadState(pipelineID)
 	if !ok {
-		return nil, fmt.Errorf("resume: pipeline %s not found", pipelineID)
+		// No run-state on disk. This happens when a worker failed to start
+		// before writing any state (e.g. a tick-sized "context deadline
+		// exceeded" during spawn). If the config still exists we treat
+		// -resume as idempotent and fall back to a cold start rather than
+		// erroring with "pipeline not found" — otherwise the advertised
+		// recovery path (agent-stack recover / resume_worker, which emit
+		// -resume) can never recover such a node. See issue #208.
+		cfg, cfgErr := disk.ReadConfig(pipelineID)
+		if cfgErr != nil {
+			return nil, fmt.Errorf("resume: pipeline %s not found", pipelineID)
+		}
+		log.Printf("pipeline %s: no run-state found, cold-starting from config (resume fallback)", pipelineID)
+		cfg.PipelineID = pipelineID
+		return RunPipelineDetached(parentCtx, gh, *cfg, disk, workerPID)
 	}
 	if state.Status == "completed" {
 		return state, nil // nothing to do

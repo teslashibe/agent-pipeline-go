@@ -31,6 +31,14 @@ func runRecover(ctx context.Context, args []string, stdout, stderr io.Writer, ne
 	if err != nil {
 		return writeResult(stdout, stderr, result, err)
 	}
-	fmt.Fprint(stdout, stack.IssueStackRecoveryReport(result.State))
+	// Thread a run-state existence predicate so recovery guidance emits a
+	// fresh start (not -resume) for nodes whose worker failed before writing
+	// any run-state. See issue #208.
+	pipelineStore := stack.NewDiskStore()
+	stateExists := func(pipelineID string) bool {
+		_, ok := pipelineStore.ReadState(pipelineID)
+		return ok
+	}
+	fmt.Fprint(stdout, stack.IssueStackRecoveryReport(result.State, stateExists))
 	return 0
 }

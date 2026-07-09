@@ -107,7 +107,7 @@ func (s IssueStackSupervisor) postEscalationComment(ctx context.Context, stack *
 	} else {
 		fmt.Fprintf(&b, "Stack `%s` is blocked and needs attention.\n\n", stack.StackID)
 	}
-	b.WriteString(IssueStackRecoveryReport(stack))
+	b.WriteString(IssueStackRecoveryReport(stack, s.pipelineRunStateExists))
 	body := b.String()
 	if isPR {
 		if err := s.GitHub.CommentPR(ctx, stack.Repo, number, body); err != nil {

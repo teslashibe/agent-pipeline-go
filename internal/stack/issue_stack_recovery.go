@@ -13,7 +13,22 @@ import (
 // IssueStackRecoveryReport renders read-only recovery guidance for a stack: its
 // status, blocking reason, the blocked/failed/running nodes that need
 // attention, and the manual-review recovery checklist. It never mutates state.
-func IssueStackRecoveryReport(stack *IssueStack) string {
+//
+// The optional stateExists predicate reports whether a pipeline run-state file
+// (<id>.json) exists on disk. When supplied, recovery guidance for a node whose
+// run-state is missing (a worker that failed before it ever wrote state, e.g. a
+// tick-sized "context deadline exceeded" during spawn — issue #208) emits a
+// fresh start (`-pipeline <id>`, no `-resume`) instead of `-resume`, which would
+// fail with "pipeline not found". When nil, the report falls back to the prior
+// `-resume` guidance for every node.
+func IssueStackRecoveryReport(stack *IssueStack, stateExists ...func(string) bool) string {
+	var runStateExists func(string) bool
+	for _, fn := range stateExists {
+		if fn != nil {
+			runStateExists = fn
+			break
+		}
+	}
 	var b strings.Builder
 	if stack == nil {
 		b.WriteString("No stack state to recover.\n")
@@ -42,7 +57,15 @@ func IssueStackRecoveryReport(stack *IssueStack) string {
 				fmt.Fprintf(&b, "      PR: %s\n", node.PRURL)
 			}
 			if node.PipelineID != "" {
-				fmt.Fprintf(&b, "      Resume the worker: agent-mcp-worker -pipeline %s -resume\n", node.PipelineID)
+				if runStateExists != nil && !runStateExists(node.PipelineID) {
+					// No run-state on disk (the worker failed before writing
+					// any). -resume would return "pipeline not found"; a fresh
+					// start creates run-state and lets a subsequent reconcile
+					// advance the node. See issue #208.
+					fmt.Fprintf(&b, "      Start a fresh worker (no run-state exists): agent-mcp-worker -pipeline %s\n", node.PipelineID)
+				} else {
+					fmt.Fprintf(&b, "      Resume the worker: agent-mcp-worker -pipeline %s -resume\n", node.PipelineID)
+				}
 			}
 		}
 		b.WriteString("\n")

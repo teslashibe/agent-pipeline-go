@@ -557,6 +557,18 @@ func (s IssueStackSupervisor) recoverVerifiedHandoff(ctx, parentCtx context.Cont
 	return true, "", nil
 }
 
+// pipelineRunStateExists reports whether a pipeline run-state file exists on
+// disk for the given pipeline ID. Recovery guidance uses this to distinguish a
+// worker that failed after writing run-state (recoverable via -resume) from one
+// that failed before writing any (needs a fresh start). See issue #208.
+func (s IssueStackSupervisor) pipelineRunStateExists(pipelineID string) bool {
+	if s.PipelineStore == nil || strings.TrimSpace(pipelineID) == "" {
+		return false
+	}
+	_, ok := s.PipelineStore.ReadState(pipelineID)
+	return ok
+}
+
 func (s IssueStackSupervisor) pipelineStateForNode(node *IssueStackNode) (*PipelineState, bool) {
 	if s.PipelineStore == nil || node == nil || strings.TrimSpace(node.PipelineID) == "" {
 		return nil, false

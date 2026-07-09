@@ -271,6 +271,18 @@ Resume a paused or interrupted worker:
 bin/agent-mcp-worker -pipeline <pipeline-id> -resume
 ```
 
+`-resume` is idempotent and safe even for a worker that failed *before* it wrote
+any run-state (e.g. a node blocked with `start worker: context deadline
+exceeded`, where only `<pipeline-id>.config.json` exists and no run-state
+`<pipeline-id>.json`). In that case `-resume` automatically **cold-starts** from
+the config instead of erroring with `pipeline not found`. The old manual
+workaround — running a *fresh* `agent-mcp-worker -pipeline <id>` (no `-resume`)
+— is no longer required. `agent-stack recover` and the operator `resume_worker`
+action likewise detect a missing run-state and perform the fresh start
+automatically, so the advertised recovery path works regardless of on-disk
+state. Run `agent-stack reconcile` afterward to flip the node
+`blocked -> running` (issue #208).
+
 Cancel a stack run through `agent-stack cancel`. For a bare single-issue worker, terminate the persisted worker PID from the state file when operating manually. The MCP cancel tool is an optional adapter, not required for the primary workflow.
 
 ## Slack-Triggered Pipeline
