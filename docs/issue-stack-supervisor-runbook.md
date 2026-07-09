@@ -373,6 +373,28 @@ Set these on the stack's `supervisor` policy to control `supervise` behavior:
 Cleanup failures are fail-open: they log, post an escalation comment, and never
 change stack status.
 
+### Timeout classes & worker-start recovery (#172, #205)
+
+Long-running operations are bounded by their own timeout class so a tick-sized
+global timeout never SIGKILLs multi-minute work. Sizes are set on the stack's
+`supervisor.timeouts` policy (or the matching env var; env wins over policy):
+
+- `timeouts.tick_seconds` / `AGENT_STACK_TIMEOUT_SECONDS` (default 5s) — one reconcile tick.
+- `timeouts.stage_seconds` / `AGENT_STACK_STAGE_TIMEOUT_SECONDS` (default 30m) — a provider stage.
+- `timeouts.final_review_seconds` / `AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS` (default 30m, clamped ≥ 30m) — final validation.
+- `timeouts.worker_start_seconds` / `AGENT_STACK_WORKER_START_TIMEOUT_SECONDS` (default 5m) — a single detached `agent-mcp-worker` launch (git worktree creation + fetch/ref setup on a large repo).
+
+Every worker-start / `StartPipeline` launch runs under the **worker-start** class,
+detached from the short reconcile tick, so worktree setup on a large repo is never
+killed by the tick deadline. If a runnable node's start times out it is **not**
+permanently blocked: the supervisor bumps its `start_attempts` and retries on the
+next tick (self-heal — a slow git op no longer forces you to hand-start
+`agent-mcp-worker -pipeline <id>`). Only after
+`timeouts.worker_start_max_attempts` (env `AGENT_STACK_WORKER_START_MAX_ATTEMPTS`,
+default 3) does the node escalate with the distinct reason
+`worker start timed out after N attempts`. A transient start-timeout on one node
+is never surfaced verbatim on its dependents' `blocking_reason`.
+
 ### Agent-operator recovery actions
 
 When `supervisor.operator.mode=act`, the supervisor packages a stuck node for the

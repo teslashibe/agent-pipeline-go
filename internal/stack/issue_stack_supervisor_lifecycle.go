@@ -14,7 +14,7 @@ import (
 // and hardening follow-ups. Split from issue_stack_supervisor.go to keep each
 // file under the size budget (see docs/specs/issue-stack.md).
 
-func (s IssueStackSupervisor) recoverRuns(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+func (s IssueStackSupervisor) recoverRuns(ctx, parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	if s.PipelineStore == nil || s.WorkerStarter == nil {
 		return nil
 	}
@@ -53,7 +53,7 @@ func (s IssueStackSupervisor) recoverRuns(ctx context.Context, stack *IssueStack
 				s.auditOnce(stack, IssueStackAuditSkipped, node.ID, auditKey(IssueStackAuditSkipped, node.ID, key), "resume already requested", now)
 				continue
 			}
-			if err := s.WorkerStarter.StartWorker(ctx, node.PipelineID, true); err != nil {
+			if err := s.startWorkerDetached(parentCtx, node.PipelineID, true); err != nil {
 				s.blockNode(stack, node.ID, err.Error(), report, now)
 				continue
 			}
@@ -68,7 +68,7 @@ func (s IssueStackSupervisor) recoverRuns(ctx context.Context, stack *IssueStack
 				s.auditOnce(stack, IssueStackAuditSkipped, node.ID, auditKey(IssueStackAuditSkipped, node.ID, key), "stale recovery already requested", now)
 				continue
 			}
-			if err := s.WorkerStarter.StartWorker(ctx, node.PipelineID, true); err != nil {
+			if err := s.startWorkerDetached(parentCtx, node.PipelineID, true); err != nil {
 				s.blockNode(stack, node.ID, err.Error(), report, now)
 				continue
 			}
@@ -322,7 +322,7 @@ func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNod
 	return in
 }
 
-func (s IssueStackSupervisor) startRunnable(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+func (s IssueStackSupervisor) startRunnable(ctx, parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	if s.Starter == nil {
 		s.persistBlocked(stack, "", "issue stack supervisor: pipeline starter is required", now)
 		return nil
@@ -338,8 +338,24 @@ func (s IssueStackSupervisor) startRunnable(ctx context.Context, stack *IssueSta
 			continue
 		}
 		cfg := s.pipelineConfigForNode(stack, node)
-		pipelineID, err := s.Starter.StartPipeline(ctx, cfg)
+		// Start under the worker-start timeout class (derived from parentCtx, not
+		// the short tick ctx) so worktree creation on a large repo is not killed by
+		// the tick deadline (#205).
+		startCtx, cancel := s.workerStartContext(parentCtx)
+		pipelineID, err := s.Starter.StartPipeline(startCtx, cfg)
+		cancel()
 		if err != nil {
+			// A transient start timeout must not permanently block the node: leave
+			// it pending so the next tick retries under a fresh start budget, and
+			// escalate only once the retry cap is exceeded (#205).
+			if isWorkerStartTimeoutError(err) {
+				if s.recordWorkerStartTimeout(stack, node, report, now) {
+					if perr := s.persistSideEffect(stack); perr != nil {
+						return perr
+					}
+				}
+				continue
+			}
 			s.blockNode(stack, node.ID, err.Error(), report, now)
 			continue
 		}
@@ -347,6 +363,7 @@ func (s IssueStackSupervisor) startRunnable(ctx context.Context, stack *IssueSta
 			s.blockNode(stack, node.ID, "pipeline starter returned empty ID", report, now)
 			continue
 		}
+		node.StartAttempts = 0
 		cfg.PipelineID = pipelineID
 		node.PipelineID = pipelineID
 		node.PipelineConfig = &IssueStackPipelineConfig{Provider: cfg.Provider, Repo: cfg.Repo, IssueNumber: cfg.IssueNumber, BaseBranch: cfg.BaseBranch, PipelineID: cfg.PipelineID, AutoCommitProviderChanges: cfg.AutoCommitProviderChanges}
@@ -428,7 +445,7 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 	return applyIssueStackPipelineEnv(cfg)
 }
 
-func (s IssueStackSupervisor) recoverVerifiedHandoff(ctx context.Context, stack *IssueStack, node *IssueStackNode, st *PipelineState, report *SupervisorReport, now time.Time, explicit bool) (bool, string, error) {
+func (s IssueStackSupervisor) recoverVerifiedHandoff(ctx, parentCtx context.Context, stack *IssueStack, node *IssueStackNode, st *PipelineState, report *SupervisorReport, now time.Time, explicit bool) (bool, string, error) {
 	if stack == nil || node == nil || st == nil {
 		return false, "stack, node, and pipeline state are required", nil
 	}
@@ -506,7 +523,7 @@ func (s IssueStackSupervisor) recoverVerifiedHandoff(ctx context.Context, stack 
 		}
 	}
 	if s.WorkerStarter != nil {
-		if err := s.WorkerStarter.StartWorker(ctx, st.ID, true); err != nil {
+		if err := s.startWorkerDetached(parentCtx, st.ID, true); err != nil {
 			st.Status = PipelineStatusFailed
 			st.Stage = "code"
 			st.Error = "handoff recovery verified but worker resume failed: " + err.Error()
@@ -646,6 +663,13 @@ func (s IssueStackSupervisor) propagateBlockedDependents(stack *IssueStack, repo
 				if !ok {
 					continue
 				}
+				// A transient worker-start timeout on the dependency is not a real
+				// fault (it self-heals on retry): never copy its raw
+				// "context deadline exceeded" into a dependent's blocking_reason, or
+				// the stale error lingers as a misleading permanent block (#205).
+				if isTransientStartTimeoutReason(reason) {
+					reason = "dependency worker start is retrying"
+				}
 				message := fmt.Sprintf("dependency %s blocked: %s", dep, reason)
 				setNodeBlocked(node, message, now)
 				failed[node.ID] = message
@@ -705,6 +729,31 @@ func staleDependencyBlockCandidate(node *IssueStackNode) bool {
 	}
 	reason := strings.ToLower(strings.TrimSpace(strings.Join([]string{node.BlockingReason, node.Error}, " ")))
 	return strings.HasPrefix(reason, "dependency ") && (strings.Contains(reason, " blocked:") || strings.Contains(reason, " status is ") || strings.Contains(reason, " is not merged") || strings.Contains(reason, " merged into "))
+}
+
+// recordWorkerStartTimeout handles a transient worker-start timeout for a pending
+// node: it bumps the node's StartAttempts and, while under the retry cap, leaves
+// the node pending so the next tick retries it under a fresh start budget instead
+// of permanently blocking (self-heal, #205). Once StartAttempts reaches the cap it
+// blocks the node with a distinct, actionable reason and escalates via the normal
+// escalation path so it stops re-failing under the same deadline forever. It
+// returns true when it mutated stack state (always, so the caller persists).
+func (s IssueStackSupervisor) recordWorkerStartTimeout(stack *IssueStack, node *IssueStackNode, report *SupervisorReport, now time.Time) bool {
+	node.StartAttempts++
+	node.UpdatedAt = now
+	stack.UpdatedAt = now
+	stack.Version++
+	maxAttempts := s.workerStartMaxAttempts()
+	if node.StartAttempts >= maxAttempts {
+		reason := fmt.Sprintf("worker start timed out after %d attempts", node.StartAttempts)
+		s.blockNode(stack, node.ID, reason, report, now)
+		s.escalate(stack, node, reason, report, now)
+		return true
+	}
+	reason := fmt.Sprintf("worker start timed out (attempt %d/%d); retrying next tick", node.StartAttempts, maxAttempts)
+	stack.AppendAudit(IssueStackAuditStart, node.ID, "", node.Status, auditKey("worker_start_retry", node.ID, fmt.Sprint(node.StartAttempts))+" "+reason, now)
+	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionQueueStart, "retry_worker_start", node.Repo, node.IssueNumber, node.PipelineID, 0, reason, now))
+	return true
 }
 
 func (s IssueStackSupervisor) blockNode(stack *IssueStack, nodeID, reason string, report *SupervisorReport, now time.Time) {

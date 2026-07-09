@@ -24,6 +24,7 @@ func clearPolicyEnv(t *testing.T) {
 		"AGENT_STACK_FINAL_REVIEW_PROVIDER", "AGENT_STACK_FINAL_REVIEW_MODEL",
 		"AGENT_STACK_FINAL_REVIEW_TIMEOUT", "AGENT_STACK_FINAL_REVIEW_FAILOVER",
 		"AGENT_STACK_PROVIDERS_FAILOVER", "AGENT_STACK_ON_SESSION_LIMIT",
+		"AGENT_STACK_WORKER_START_TIMEOUT_SECONDS", "AGENT_STACK_WORKER_START_MAX_ATTEMPTS",
 	} {
 		t.Setenv(k, "")
 	}
@@ -69,6 +70,34 @@ func TestDefaultSupervisorPolicy(t *testing.T) {
 	}
 	if p.Providers.OnSessionLimit != DefaultOnSessionLimit {
 		t.Errorf("providers.on_session_limit default = %q, want %q", p.Providers.OnSessionLimit, DefaultOnSessionLimit)
+	}
+}
+
+// TestSupervisorPolicyWorkerStartTimeoutDefaultsAndEnv covers the #205 worker-start
+// timeout class: Normalize applies the generous default and its retry cap, and the
+// env overrides win over the default.
+func TestSupervisorPolicyWorkerStartTimeoutDefaultsAndEnv(t *testing.T) {
+	clearPolicyEnv(t)
+
+	p := DefaultSupervisorPolicy()
+	if p.Timeouts.WorkerStartSeconds != DefaultSupervisorWorkerStartSeconds {
+		t.Errorf("timeouts.worker_start_seconds default = %d, want %d", p.Timeouts.WorkerStartSeconds, DefaultSupervisorWorkerStartSeconds)
+	}
+	if p.Timeouts.WorkerStartMaxAttempts != DefaultSupervisorWorkerStartMaxAttempts {
+		t.Errorf("timeouts.worker_start_max_attempts default = %d, want %d", p.Timeouts.WorkerStartMaxAttempts, DefaultSupervisorWorkerStartMaxAttempts)
+	}
+
+	t.Setenv("AGENT_STACK_WORKER_START_TIMEOUT_SECONDS", "720")
+	t.Setenv("AGENT_STACK_WORKER_START_MAX_ATTEMPTS", "6")
+	resolved, err := ResolveSupervisorPolicy("")
+	if err != nil {
+		t.Fatalf("ResolveSupervisorPolicy: %v", err)
+	}
+	if resolved.Timeouts.WorkerStartSeconds != 720 {
+		t.Errorf("env worker_start_seconds = %d, want 720", resolved.Timeouts.WorkerStartSeconds)
+	}
+	if resolved.Timeouts.WorkerStartMaxAttempts != 6 {
+		t.Errorf("env worker_start_max_attempts = %d, want 6", resolved.Timeouts.WorkerStartMaxAttempts)
 	}
 }
 

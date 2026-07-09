@@ -184,6 +184,11 @@ type IssueStackNode struct {
 	Error          string                    `json:"error,omitempty"`
 	BlockingReason string                    `json:"blocking_reason,omitempty"`
 	BlockedTicks   int                       `json:"blocked_ticks,omitempty"`
+	// StartAttempts counts consecutive worker-start timeouts for this node so a
+	// transient slow git/worktree op retries on the next tick instead of
+	// permanently blocking, and escalates once it exceeds the retry cap (#205).
+	// It resets to zero once the worker starts.
+	StartAttempts int `json:"start_attempts,omitempty"`
 	CreatedAt      time.Time                 `json:"created_at"`
 	UpdatedAt      time.Time                 `json:"updated_at"`
 	StartedAt      *time.Time                `json:"started_at,omitempty"`

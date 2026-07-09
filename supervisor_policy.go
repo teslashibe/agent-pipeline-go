@@ -121,14 +121,28 @@ type SupervisorTimeoutPolicy struct {
 	TickSeconds        int `json:"tick_seconds,omitempty" yaml:"tick_seconds,omitempty"`
 	StageSeconds       int `json:"stage_seconds,omitempty" yaml:"stage_seconds,omitempty"`
 	FinalReviewSeconds int `json:"final_review_seconds,omitempty" yaml:"final_review_seconds,omitempty"`
+	// WorkerStartSeconds bounds a single worker-start launch as its own class,
+	// detached from the short reconcile-tick deadline so normal worktree creation
+	// on a large repo is never SIGKILLed by a tick-sized bound (#205). Default is
+	// generous (5m) to cover fetch/ref setup under I/O contention.
+	WorkerStartSeconds int `json:"worker_start_seconds,omitempty" yaml:"worker_start_seconds,omitempty"`
+	// WorkerStartMaxAttempts caps consecutive worker-start timeouts for a node
+	// before it escalates via the normal escalation path with a distinct reason,
+	// instead of re-failing under the same deadline forever (#205).
+	WorkerStartMaxAttempts int `json:"worker_start_max_attempts,omitempty" yaml:"worker_start_max_attempts,omitempty"`
 }
 
 // Timeout-class defaults (seconds). Tick is deliberately short (polled); the
-// final-review default is 30 minutes.
+// final-review default is 30 minutes; worker-start is 5 minutes so a large-repo
+// worktree/fetch setup is not killed by a tick-sized bound (#205).
 const (
 	DefaultSupervisorTickSeconds        = 5
 	DefaultSupervisorStageSeconds       = 30 * 60
 	DefaultSupervisorFinalReviewSeconds = 30 * 60
+	DefaultSupervisorWorkerStartSeconds = 5 * 60
+	// DefaultSupervisorWorkerStartMaxAttempts is the retry cap for worker-start
+	// timeouts before a node escalates (#205).
+	DefaultSupervisorWorkerStartMaxAttempts = 3
 )
 
 // Merge authority values.
@@ -246,6 +260,14 @@ func (p *SupervisorPolicy) Normalize() {
 	// 30-minute default so a tick-sized policy value can never SIGKILL a review.
 	if p.Timeouts.FinalReviewSeconds < DefaultSupervisorFinalReviewSeconds {
 		p.Timeouts.FinalReviewSeconds = DefaultSupervisorFinalReviewSeconds
+	}
+	// Worker-start defaults generously (unlike final review it is not clamped, so
+	// an operator can tune it down for a small repo). Zero/unset -> the default.
+	if p.Timeouts.WorkerStartSeconds <= 0 {
+		p.Timeouts.WorkerStartSeconds = DefaultSupervisorWorkerStartSeconds
+	}
+	if p.Timeouts.WorkerStartMaxAttempts <= 0 {
+		p.Timeouts.WorkerStartMaxAttempts = DefaultSupervisorWorkerStartMaxAttempts
 	}
 	cleanupFresh := strings.TrimSpace(p.Cleanup.OnNodeMerge) == "" &&
 		strings.TrimSpace(p.Cleanup.OnStackComplete) == ""
@@ -392,6 +414,16 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 	if v := envTrim("AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			p.Timeouts.FinalReviewSeconds = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_WORKER_START_TIMEOUT_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.Timeouts.WorkerStartSeconds = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_WORKER_START_MAX_ATTEMPTS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.Timeouts.WorkerStartMaxAttempts = n
 		}
 	}
 	if v := envTrim("AGENT_STACK_CLEANUP_ON_NODE_MERGE"); v != "" {
