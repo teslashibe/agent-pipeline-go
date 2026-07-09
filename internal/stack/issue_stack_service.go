@@ -2,6 +2,7 @@ package stack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -32,6 +33,48 @@ const (
 type IssueStackStore interface {
 	WriteState(state *IssueStack) error
 	ReadState(id string) (*IssueStack, bool)
+}
+
+// versionedIssueStackStore is the optional compare-and-swap extension to
+// IssueStackStore. WriteStateCAS writes only when the on-disk version equals
+// expectedVersion, bumping it to expectedVersion+1 on success and returning an
+// error wrapping ErrIssueStackVersionConflict on mismatch. Callers type-assert
+// against it and fall back to the unconditional WriteState when a store does not
+// implement it (bare test fakes), so unrelated tests stay green while the disk
+// store and CAS-aware fakes get lost-write protection (#211).
+type versionedIssueStackStore interface {
+	WriteStateCAS(state *IssueStack, expectedVersion int) error
+}
+
+// stackWriteGuard threads a single "expected on-disk version" through every
+// write a supervisor tick makes. It starts at the version read at tick start and
+// advances by one after each successful compare-and-swap write, so repeated
+// mid-tick side-effect persists never falsely conflict with the tick's own
+// earlier writes — yet a foreign write (an out-of-band `agent-stack extend`)
+// lands as a real conflict the tick honors instead of clobbering (#211).
+//
+// The same pointer is shared (by value copies of the supervisor and its final
+// validator), so all writers in a tick observe one running expectation.
+type stackWriteGuard struct {
+	expected int
+}
+
+// write performs a guarded write. When the store supports CAS the write is
+// version-checked and the expectation advances; otherwise it falls back to an
+// unconditional WriteState so bare fakes keep working. A version conflict is
+// returned to the caller (wrapping ErrIssueStackVersionConflict) so the tick can
+// skip-and-log rather than overwrite newer state.
+func (g *stackWriteGuard) write(store IssueStackStore, stack *IssueStack) error {
+	cas, ok := store.(versionedIssueStackStore)
+	if !ok {
+		return store.WriteState(stack)
+	}
+	if err := cas.WriteStateCAS(stack, g.expected); err != nil {
+		return err
+	}
+	// WriteStateCAS set stack.Version = g.expected + 1 on success.
+	g.expected = stack.Version
+	return nil
 }
 
 type IssueStackService struct {
@@ -193,74 +236,74 @@ func (s IssueStackService) Submit(ctx context.Context, req IssueStackSubmitReque
 // stack without disturbing running/completed nodes. Dependencies may reference
 // existing nodes; duplicate IDs and cycle-creating edges are rejected (#157).
 func (s IssueStackService) Extend(ctx context.Context, req IssueStackExtendRequest) (IssueStackExtendResult, error) {
-	stack, err := s.read(ctx, req.StackID)
-	if err != nil {
-		return IssueStackExtendResult{}, err
-	}
-	ctx, cancel := s.boundedContext(ctx)
-	defer cancel()
-	// Extending a terminally cancelled stack is meaningless: the run is closed.
-	if stack.Status == IssueStackStatusCancelled {
-		return IssueStackExtendResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
-	}
-	now := s.now()
-	existing := make(map[string]bool, len(stack.Nodes))
-	for i := range stack.Nodes {
-		existing[stack.Nodes[i].ID] = true
-	}
-	inputs, err := issueStackNodesFromRequestWithExisting(req.Issues, req.Depends, existing)
-	if err != nil {
-		return IssueStackExtendResult{}, err
-	}
-	added := make([]string, 0, len(inputs))
-	for _, in := range inputs {
-		ref, err := ParseIssueRef(in.IssueRef)
+	var added []string
+	// applyExtend mutates a freshly-read stack in place. It is pure w.r.t. the
+	// request, so it can be safely re-run against a re-read stack when a
+	// concurrent supervisor write triggers a CAS conflict (#211).
+	applyExtend := func(stack *IssueStack) error {
+		// Extending a terminally cancelled stack is meaningless: the run is closed.
+		if stack.Status == IssueStackStatusCancelled {
+			return NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
+		}
+		now := s.now()
+		existing := make(map[string]bool, len(stack.Nodes))
+		for i := range stack.Nodes {
+			existing[stack.Nodes[i].ID] = true
+		}
+		inputs, err := issueStackNodesFromRequestWithExisting(req.Issues, req.Depends, existing)
 		if err != nil {
-			return IssueStackExtendResult{}, NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
+			return err
 		}
-		id := IssueStackNodeID(ref)
-		deps := make([]string, 0, len(in.Dependencies))
-		for _, dep := range in.Dependencies {
-			depRef, err := ParseIssueRef(dep)
+		added = added[:0]
+		for _, in := range inputs {
+			ref, err := ParseIssueRef(in.IssueRef)
 			if err != nil {
-				return IssueStackExtendResult{}, NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
+				return NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
 			}
-			deps = append(deps, IssueStackNodeID(depRef))
+			id := IssueStackNodeID(ref)
+			deps := make([]string, 0, len(in.Dependencies))
+			for _, dep := range in.Dependencies {
+				depRef, err := ParseIssueRef(dep)
+				if err != nil {
+					return NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
+				}
+				deps = append(deps, IssueStackNodeID(depRef))
+			}
+			stack.Nodes = append(stack.Nodes, IssueStackNode{
+				ID:           id,
+				IssueRef:     id,
+				Repo:         ref.Repo,
+				IssueNumber:  ref.IssueNumber,
+				Status:       IssueStackNodePending,
+				Dependencies: uniqueSortedStrings(deps),
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			})
+			added = append(added, id)
 		}
-		stack.Nodes = append(stack.Nodes, IssueStackNode{
-			ID:           id,
-			IssueRef:     id,
-			Repo:         ref.Repo,
-			IssueNumber:  ref.IssueNumber,
-			Status:       IssueStackNodePending,
-			Dependencies: uniqueSortedStrings(deps),
-			CreatedAt:    now,
-			UpdatedAt:    now,
-		})
-		added = append(added, id)
+		stack.Edges = issueStackEdges(stack.Nodes)
+		// ValidateIssueStack runs topological ordering (cycle detection),
+		// duplicate-node and missing-dependency checks against the full graph.
+		if err := ValidateIssueStack(stack, now); err != nil {
+			return NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
+		}
+		// Attach pipeline configs to the newly appended nodes only; existing
+		// configs are preserved (guarded inside attachIssueStackPipelineConfigs).
+		attachIssueStackPipelineConfigs(stack, stack.Provider, issueStackAutoCommitProviderChangesFromEnv())
+		for _, id := range added {
+			stack.AppendOperatorAudit(IssueStackAuditOperatorExtend, id, IssueStackNodePending, IssueStackActorOperator, "", "node appended via extend", now)
+		}
+		stack.UpdatedAt = now
+		// The CAS store owns the version bump; do not increment here or the
+		// stored version double-counts and the next reader's expectation desyncs.
+		// Reopen the stack so reconcile picks up the new pending nodes even if it
+		// had already reached a completed status.
+		updateIssueStackStatus(stack, now)
+		return nil
 	}
-	stack.Edges = issueStackEdges(stack.Nodes)
-	// ValidateIssueStack runs topological ordering (cycle detection),
-	// duplicate-node and missing-dependency checks against the full graph.
-	if err := ValidateIssueStack(stack, now); err != nil {
-		return IssueStackExtendResult{}, NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
-	}
-	// Attach pipeline configs to the newly appended nodes only; existing configs
-	// are preserved (guarded inside attachIssueStackPipelineConfigs).
-	attachIssueStackPipelineConfigs(stack, stack.Provider, issueStackAutoCommitProviderChangesFromEnv())
-	for _, id := range added {
-		stack.AppendOperatorAudit(IssueStackAuditOperatorExtend, id, IssueStackNodePending, IssueStackActorOperator, "", "node appended via extend", now)
-	}
-	stack.UpdatedAt = now
-	stack.Version++
-	// Reopen the stack so reconcile picks up the new pending nodes even if it
-	// had already reached a completed status.
-	updateIssueStackStatus(stack, now)
-	if err := ctx.Err(); err != nil {
+	stack, err := s.mutateWithRetry(ctx, req.StackID, applyExtend)
+	if err != nil {
 		return IssueStackExtendResult{}, err
-	}
-	if err := s.Store.WriteState(stack); err != nil {
-		return IssueStackExtendResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack service: write state failed", err)
 	}
 	return IssueStackExtendResult{OK: true, StackID: stack.StackID, Status: stack.Status, AddedNodes: added, State: stack}, nil
 }
@@ -274,42 +317,30 @@ func (s IssueStackService) Status(ctx context.Context, stackID string) (IssueSta
 }
 
 func (s IssueStackService) Cancel(ctx context.Context, stackID, reason string) (IssueStackCancelResult, error) {
-	ctx, cancel := s.boundedContext(ctx)
-	defer cancel()
-	stack, err := s.read(ctx, stackID)
+	stack, err := s.mutateWithRetry(ctx, stackID, func(stack *IssueStack) error {
+		if stack.Status == IssueStackStatusCancelled {
+			return NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is already cancelled", stack.StackID), nil)
+		}
+		if err := CancelIssueStack(stack, reason, s.now()); err != nil {
+			return NewIssueStackError(IssueStackErrorInternal, err.Error(), err)
+		}
+		return nil
+	})
 	if err != nil {
 		return IssueStackCancelResult{}, err
-	}
-	if stack.Status == IssueStackStatusCancelled {
-		return IssueStackCancelResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is already cancelled", stack.StackID), nil)
-	}
-	if err := CancelIssueStack(stack, reason, s.now()); err != nil {
-		return IssueStackCancelResult{}, NewIssueStackError(IssueStackErrorInternal, err.Error(), err)
-	}
-	if err := ctx.Err(); err != nil {
-		return IssueStackCancelResult{}, err
-	}
-	if err := s.Store.WriteState(stack); err != nil {
-		return IssueStackCancelResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack service: write state failed", err)
 	}
 	return IssueStackCancelResult{OK: true, StackID: stack.StackID, Status: stack.Status, State: stack}, nil
 }
 
 func (s IssueStackService) AcceptResidualRisk(ctx context.Context, req IssueStackAcceptResidualRequest) (IssueStackAcceptResidualResult, error) {
-	ctx, cancel := s.boundedContext(ctx)
-	defer cancel()
-	stack, err := s.read(ctx, req.StackID)
+	stack, err := s.mutateWithRetry(ctx, req.StackID, func(stack *IssueStack) error {
+		if err := AcceptIssueStackResidualRisk(stack, req.FindingID, req.Actor, req.Reason, s.now()); err != nil {
+			return NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
+		}
+		return nil
+	})
 	if err != nil {
 		return IssueStackAcceptResidualResult{}, err
-	}
-	if err := AcceptIssueStackResidualRisk(stack, req.FindingID, req.Actor, req.Reason, s.now()); err != nil {
-		return IssueStackAcceptResidualResult{}, NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
-	}
-	if err := ctx.Err(); err != nil {
-		return IssueStackAcceptResidualResult{}, err
-	}
-	if err := s.Store.WriteState(stack); err != nil {
-		return IssueStackAcceptResidualResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack service: write state failed", err)
 	}
 	return IssueStackAcceptResidualResult{OK: true, StackID: stack.StackID, FindingID: strings.TrimSpace(req.FindingID), Status: stack.Status, State: stack}, nil
 }
@@ -340,6 +371,58 @@ func (s IssueStackService) FixHandoff(ctx context.Context, req IssueStackFixHand
 		return IssueStackFixHandoffResult{}, err
 	}
 	return IssueStackFixHandoffResult{OK: result.OK, StackID: result.StackID, NodeID: strings.TrimSpace(req.NodeID), Status: result.Status, State: result.State, Report: result.Report}, nil
+}
+
+// issueStackWriteMaxAttempts bounds the optimistic-concurrency retry loop for
+// operator mutations (extend/cancel/accept-residual). A hot supervisor loop can
+// briefly race a slow mutation; after this many conflicts the mutation fails
+// loudly with a conflict error rather than spinning forever or silently giving
+// up (#211).
+const issueStackWriteMaxAttempts = 5
+
+// mutateWithRetry runs a read-modify-write against the stack under optimistic
+// concurrency: it re-reads fresh state, applies mutate, and writes via CAS. On a
+// version conflict (a concurrent supervisor tick or command wrote between the
+// read and the write) it re-reads and re-applies, up to a bounded number of
+// attempts, then surfaces a loud conflict error. This keeps operator commands
+// from clobbering — or being clobbered by — the supervisor (#211).
+func (s IssueStackService) mutateWithRetry(ctx context.Context, stackID string, mutate func(*IssueStack) error) (*IssueStack, error) {
+	ctx, cancel := s.boundedContext(ctx)
+	defer cancel()
+	var lastConflict error
+	for attempt := 0; attempt < issueStackWriteMaxAttempts; attempt++ {
+		stack, err := s.read(ctx, stackID)
+		if err != nil {
+			return nil, err
+		}
+		expected := stack.Version
+		if err := mutate(stack); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := s.writeStateCAS(stack, expected); err != nil {
+			if errors.Is(err, ErrIssueStackVersionConflict) {
+				lastConflict = err
+				continue
+			}
+			return nil, NewIssueStackError(IssueStackErrorInternal, "issue stack service: write state failed", err)
+		}
+		return stack, nil
+	}
+	return nil, NewIssueStackError(IssueStackErrorConflict, fmt.Sprintf("issue stack %q kept changing underneath this write after %d attempts; re-read with `agent-stack status` and retry (stop the supervisor before extend for a quiet window)", strings.TrimSpace(stackID), issueStackWriteMaxAttempts), lastConflict)
+}
+
+// writeStateCAS writes via the store's compare-and-swap path when available,
+// falling back to an unconditional WriteState (with the version bump applied
+// locally) for bare fakes that do not implement versionedIssueStackStore.
+func (s IssueStackService) writeStateCAS(stack *IssueStack, expectedVersion int) error {
+	if cas, ok := s.Store.(versionedIssueStackStore); ok {
+		return cas.WriteStateCAS(stack, expectedVersion)
+	}
+	stack.Version = expectedVersion + 1
+	return s.Store.WriteState(stack)
 }
 
 func (s IssueStackService) read(ctx context.Context, stackID string) (*IssueStack, error) {

@@ -3,6 +3,8 @@ package stack
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -354,6 +356,123 @@ func TestIssueStackServiceExtendAppendsAndReconcileStarts(t *testing.T) {
 	started := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#90")
 	if started == nil || started.Status != IssueStackNodeRunning {
 		t.Fatalf("appended node after reconcile = %#v", started)
+	}
+}
+
+// AC 3 (#211): extend against a live supervised stack must survive the
+// supervisor's stale read-modify-write. A supervisor tick that read state before
+// the extend must fail its write loudly (version conflict) instead of clobbering
+// the appended node, and later ticks must dispatch it.
+func TestIssueStackServiceExtendSurvivesStaleSupervisorWrite(t *testing.T) {
+	now := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
+	store := &memoryIssueStackStore{}
+	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
+	submitted, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		Repo:          "teslashibe/agent-pipeline-go",
+		BaseBranch:    "main",
+		FeatureBranch: "feature/x-workspace-hardening",
+		Issues:        []string{"teslashibe/agent-pipeline-go#88"},
+	})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	// The lone existing node completes and merges: the supervisor is about to run
+	// final validation and declare the stack done — the exact window the reported
+	// extend raced.
+	if err := SetIssueStackNodeStatus(submitted.State, "teslashibe/agent-pipeline-go#88", IssueStackNodeUpdate{
+		Status:       IssueStackNodeCompleted,
+		Merged:       boolPtr(true),
+		MergedBranch: submitted.State.FeatureBranch,
+	}, now); err != nil {
+		t.Fatalf("SetIssueStackNodeStatus: %v", err)
+	}
+	if err := store.WriteState(submitted.State); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+
+	// A supervisor tick reads state here, capturing its pre-extend snapshot.
+	staleSnapshot, ok := store.ReadState(submitted.StackID)
+	if !ok {
+		t.Fatalf("ReadState: not found")
+	}
+	baseVersion := staleSnapshot.Version
+
+	// The operator extends the live stack; the CAS store bumps the version.
+	extended, err := service.Extend(context.Background(), IssueStackExtendRequest{
+		StackID: submitted.StackID,
+		Issues:  []string{"teslashibe/agent-pipeline-go#90"},
+	})
+	if err != nil {
+		t.Fatalf("Extend: %v", err)
+	}
+	if issueStackNodeByID(extended.State, "teslashibe/agent-pipeline-go#90") == nil {
+		t.Fatalf("extend did not append node #90: %#v", extended.State.Nodes)
+	}
+	if extended.State.Version <= baseVersion {
+		t.Fatalf("extend did not advance version: base=%d new=%d", baseVersion, extended.State.Version)
+	}
+
+	// The supervisor now writes back its stale snapshot (missing #90). The CAS
+	// store must reject it loudly instead of clobbering the appended node.
+	reconcileTime := now.Add(time.Minute)
+	staleSnapshot.LastReconcileAt = &reconcileTime
+	err = store.WriteStateCAS(staleSnapshot, baseVersion)
+	if !errors.Is(err, ErrIssueStackVersionConflict) {
+		t.Fatalf("stale supervisor write err = %v, want ErrIssueStackVersionConflict", err)
+	}
+	persisted, ok := store.ReadState(submitted.StackID)
+	if !ok || issueStackNodeByID(persisted, "teslashibe/agent-pipeline-go#90") == nil {
+		t.Fatalf("appended node lost after rejected stale write: %#v", persisted)
+	}
+
+	// Fresh reconcile ticks must keep the appended node and dispatch it. Each
+	// tick reads the current on-disk state, so it sees #90 and starts it.
+	starter := &fakePipelineStarter{}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, starter, &fakeIssueStackGitHub{}, now.Add(2*time.Minute))
+	dispatched := false
+	for tick := 0; tick < 3; tick++ {
+		result, err := supervisor.Reconcile(context.Background(), submitted.StackID)
+		if err != nil {
+			t.Fatalf("Reconcile tick %d: %v", tick, err)
+		}
+		node := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#90")
+		if node == nil {
+			t.Fatalf("appended node vanished on tick %d", tick)
+		}
+		if node.Status == IssueStackNodeRunning {
+			dispatched = true
+		}
+	}
+	if !dispatched {
+		t.Fatalf("appended node was never dispatched to running across ticks")
+	}
+}
+
+// #211: a supervisor tick that races a concurrent extend must skip its own
+// write (not clobber) and report the concurrent modification rather than error.
+func TestIssueStackSupervisorReconcileSkipsWriteOnConcurrentExtend(t *testing.T) {
+	now := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	// Simulate a concurrent `agent-stack extend` landing between the tick's read
+	// and its first write: the store's version advances out from under the tick,
+	// so the tick's CAS write conflicts and must skip rather than clobber.
+	store.onCAS = func(s *memoryIssueStackStore) {
+		s.state.Version++
+		s.onCAS = nil // one-shot
+	}
+	starter := &fakePipelineStarter{}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, starter, &fakeIssueStackGitHub{}, now)
+
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !result.OK {
+		t.Fatalf("result not OK: %#v", result)
+	}
+	if !strings.Contains(result.Message, "concurrent modification") {
+		t.Fatalf("result message = %q, want concurrent-modification skip", result.Message)
 	}
 }
 

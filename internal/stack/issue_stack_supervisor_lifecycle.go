@@ -2,6 +2,7 @@ package stack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -1090,7 +1091,12 @@ func (s IssueStackSupervisor) persistSideEffect(stack *IssueStack) error {
 		return NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: store is required", nil)
 	}
 	sortIssueStackState(stack)
-	if err := s.Store.WriteState(stack); err != nil {
+	if err := s.writeGuarded(stack); err != nil {
+		// Surface a version conflict raw so the reconcile loop can detect it and
+		// skip-and-log rather than clobber a concurrent extend/cancel (#211).
+		if errors.Is(err, ErrIssueStackVersionConflict) {
+			return err
+		}
 		return NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: write state after side effect failed", err)
 	}
 	return nil

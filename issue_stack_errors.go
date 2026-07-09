@@ -12,8 +12,17 @@ const (
 	IssueStackErrorValidationFailed IssueStackErrorCode = "validation_failed"
 	IssueStackErrorNotFound         IssueStackErrorCode = "stack_not_found"
 	IssueStackErrorCancelled        IssueStackErrorCode = "stack_cancelled"
+	IssueStackErrorConflict         IssueStackErrorCode = "stack_conflict"
 	IssueStackErrorInternal         IssueStackErrorCode = "internal_failure"
 )
+
+// ErrIssueStackVersionConflict is the sentinel returned by the versioned
+// (compare-and-swap) write path when the on-disk stack version no longer
+// matches the version a writer read. It lets a stale writer — most commonly the
+// supervisor's read-modify-write reconcile loop racing an out-of-band
+// `agent-stack extend` — fail loudly and re-read instead of silently clobbering
+// newer state (#211). Callers detect it with errors.Is.
+var ErrIssueStackVersionConflict = errors.New("issue stack state changed underneath this write")
 
 type IssueStackError struct {
 	Code    IssueStackErrorCode
@@ -84,6 +93,8 @@ func IssueStackErrorHint(code IssueStackErrorCode, message string) string {
 		return "The command arguments were rejected. Run `agent-stack <command> -h` for required flags and an example."
 	case IssueStackErrorCancelled:
 		return "This stack is already cancelled. Start a new stack with `agent-stack submit`, or inspect it with `agent-stack status`."
+	case IssueStackErrorConflict:
+		return "The stack state changed underneath this write (a supervisor tick or another command wrote concurrently). Re-read with `agent-stack status` and retry. If a supervisor is running, extend is safest with the supervisor stopped; verify the node count afterward."
 	case IssueStackErrorInternal:
 		return internalFailureHint(message)
 	default:

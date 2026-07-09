@@ -118,6 +118,7 @@ const (
 	IssueStackAuditStaleRecovery        = pipeline.IssueStackAuditStaleRecovery
 	IssueStackAuditStart                = pipeline.IssueStackAuditStart
 	IssueStackErrorCancelled            = pipeline.IssueStackErrorCancelled
+	IssueStackErrorConflict             = pipeline.IssueStackErrorConflict
 	IssueStackErrorInternal             = pipeline.IssueStackErrorInternal
 	IssueStackErrorNotFound             = pipeline.IssueStackErrorNotFound
 	IssueStackErrorValidationFailed     = pipeline.IssueStackErrorValidationFailed
@@ -199,6 +200,7 @@ var (
 	ClassifyError                     = pipeline.ClassifyError
 	ErrRateLimited                    = pipeline.ErrRateLimited
 	ErrSessionLimited                 = pipeline.ErrSessionLimited
+	ErrIssueStackVersionConflict      = pipeline.ErrIssueStackVersionConflict
 	ErrProviderAuthExhausted          = pipeline.ErrProviderAuthExhausted
 	EvaluatePRMergeGate               = pipeline.EvaluatePRMergeGate
 	EvaluateQARuntimeGate             = pipeline.EvaluateQARuntimeGate
