@@ -36,6 +36,10 @@ type IssueStackGitHubClient interface {
 	CommentIssue(ctx context.Context, repo string, number int, body string) error
 	// CommentPR posts a comment on a PR. Used to escalate on a blocked node's PR.
 	CommentPR(ctx context.Context, repo string, number int, body string) error
+	// CloseIssue closes a follow-up issue (optionally with a comment). Used by
+	// the end-of-run sweep to consolidate duplicates and auto-close follow-ups
+	// verified as already addressed in the merged code (#219).
+	CloseIssue(ctx context.Context, repo string, number int, comment string) error
 	// DeleteRemoteBranch deletes a merged child PR's remote branch per the
 	// cleanup.on_node_merge policy.
 	DeleteRemoteBranch(ctx context.Context, repo, branch string) error
@@ -133,6 +137,12 @@ type IssueStackSupervisor struct {
 	// CleanupRunner runs the cleanup engine. Overridable so tests inject a fake;
 	// defaults to Cleanup.
 	CleanupRunner func(context.Context, CleanupOptions) (CleanupResult, error)
+
+	// FollowUpReVerifier re-checks a deferred follow-up against the merged
+	// feature branch during the end-of-run sweep (#219). Nil disables re-verify
+	// (the sweep degrades to dedupe-only); the daemon wires a provider-backed
+	// re-verifier, tests inject a fake.
+	FollowUpReVerifier FollowUpReVerifier
 
 	// writeGuard threads the per-tick optimistic-concurrency expectation through
 	// every state write the tick makes (persistSideEffect, blocked persists, the
@@ -251,6 +261,12 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		}
 	}
 	updateIssueStackStatus(stack, now)
+	// End-of-run follow-up sweep (#219): once every core node has merged, dedupe
+	// and re-verify the deferred follow-ups against the merged code BEFORE final
+	// validation opens the final PR, so the PR body can cite the verified-
+	// remaining backlog. Fail-open, idempotent (audit-key guarded), never changes
+	// stack status. parentCtx: a provider re-review derives its own timeout class.
+	s.sweepOnStackComplete(parentCtx, stack, now)
 	// parentCtx (not the tick-bounded ctx): final validation derives its own
 	// final-review timeout class and must not inherit the tick deadline.
 	if err := s.reconcileFinalValidation(parentCtx, stack, &report, now); err != nil {

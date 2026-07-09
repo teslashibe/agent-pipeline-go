@@ -272,3 +272,69 @@ func (s IssueStackSupervisor) cleanupOnStackComplete(ctx context.Context, stack 
 	stack.AppendAudit(IssueStackAuditCleanup, "", "", stack.Status, "pruned stack state on completion", now)
 	stack.UpdatedAt = now
 }
+
+// sweepOnStackComplete runs the end-of-run follow-up sweep & cleanup phase once
+// all core nodes have merged to the feature branch (#219). It consolidates
+// duplicate follow-ups, re-verifies the remainder against the merged code and
+// auto-closes the ones already addressed, then records a sweep report on the
+// stack (stack.Sweep) and in the audit trail. It runs BEFORE final validation
+// opens the final PR so the PR body can cite the verified-remaining backlog.
+//
+// It is gated by policy.cleanup.sweep_follow_ups (off => no-op), idempotent via
+// an audit-key guard, and fail-open: a GitHub error escalates but never blocks
+// stack completion.
+func (s IssueStackSupervisor) sweepOnStackComplete(ctx context.Context, stack *IssueStack, now time.Time) {
+	mode := normalizeSweepFollowUps(stack.Supervisor.Policy.Cleanup.SweepFollowUps)
+	if mode == SupervisorSweepFollowUpsOff {
+		return
+	}
+	// Only sweep once every core node has merged to the feature branch — the
+	// point at which the deferred follow-ups can be re-verified against the
+	// fully-merged code.
+	if ready, _ := IssueStackReadyForFinalValidation(stack); !ready {
+		return
+	}
+	// Idempotency: the sweep runs exactly once per stack. stack.Sweep is the
+	// persisted marker; the audit-key guard is a belt-and-braces second check
+	// mirroring cleanupOnStackComplete.
+	key := auditKey(IssueStackAuditSweep, "sweep", stack.StackID)
+	if stack.Sweep != nil || s.hasAudit(stack, IssueStackAuditSweep, "", key) {
+		return
+	}
+	if s.GitHub == nil {
+		return
+	}
+	sweeper := IssueStackFollowUpSweeper{
+		GitHub:   s.GitHub,
+		Reviewer: s.FollowUpReVerifier,
+		RepoDir:  s.RepoDir,
+		Mode:     mode,
+	}
+	report, err := sweeper.Sweep(ctx, stack, now)
+	if err != nil {
+		s.escalateCleanupFailure(ctx, stack, "follow_up_sweep", err, now)
+		return
+	}
+	if report == nil {
+		return
+	}
+	stack.Sweep = report
+	stack.AppendAudit(IssueStackAuditSweep, "", "", stack.Status,
+		fmt.Sprintf("%s follow-up sweep: closed_fixed=%d closed_dup=%d remaining=%d [%s] %s",
+			mode, report.ClosedFixedCount(), report.ClosedDupCount(), report.RemainingCount(), sweepRemainingSummary(report), key),
+		now)
+	stack.UpdatedAt = now
+}
+
+// sweepRemainingSummary renders the verified-remaining follow-up issue numbers
+// for the audit line so a human sees the short real backlog at a glance.
+func sweepRemainingSummary(report *IssueStackSweepReport) string {
+	if report == nil || len(report.Remaining) == 0 {
+		return "none"
+	}
+	refs := make([]string, 0, len(report.Remaining))
+	for _, r := range report.Remaining {
+		refs = append(refs, fmt.Sprintf("#%d", r.IssueNumber))
+	}
+	return strings.Join(refs, " ")
+}

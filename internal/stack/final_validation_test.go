@@ -738,3 +738,35 @@ func finalReviewAuditMentions(stack *IssueStack, substr string) bool {
 	}
 	return false
 }
+
+func TestRenderFinalPRBodyIncludesSweepRemainingAndResidualRisks(t *testing.T) {
+	stack := &IssueStack{
+		StackID:       "stack-1",
+		Repo:          "owner/repo",
+		FeatureBranch: "feature/x",
+		BaseBranch:    "main",
+		Nodes:         []IssueStackNode{{IssueRef: "owner/repo#1", Status: IssueStackNodeCompleted, Merged: true}},
+		FinalValidation: &IssueStackFinalValidation{
+			AcceptedResidualRisks: []IssueStackAcceptedResidual{{FindingID: "f1", Actor: "operator", Reason: "acceptable perf risk"}},
+		},
+		Sweep: &IssueStackSweepReport{
+			Mode:        SupervisorSweepFollowUpsVerifyAndClose,
+			ClosedFixed: []IssueStackSweepClosure{{IssueNumber: 1692}},
+			ClosedDup:   []IssueStackSweepClosure{{IssueNumber: 1666, CanonicalIssue: 1663}},
+			Remaining:   []IssueStackSweepFollowUp{{IssueNumber: 1701, Title: "Genuinely open finding"}},
+		},
+	}
+	body := RenderIssueStackFinalPRBody(stack)
+	for _, want := range []string{
+		"## Remaining follow-ups",
+		"#1701 Genuinely open finding",
+		"closed 1 already-fixed, 1 duplicate; 1 verified-remaining",
+		"## Residual risks",
+		"acceptable perf risk",
+		"## Child issues",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("final PR body missing %q\n---\n%s", want, body)
+		}
+	}
+}

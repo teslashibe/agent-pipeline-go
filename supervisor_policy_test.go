@@ -59,6 +59,9 @@ func TestDefaultSupervisorPolicy(t *testing.T) {
 	if !p.Cleanup.FinalPRClosesIssues {
 		t.Errorf("cleanup.final_pr_closes_issues default = false, want true")
 	}
+	if p.Cleanup.SweepFollowUps != SupervisorSweepFollowUpsVerifyAndClose {
+		t.Errorf("cleanup.sweep_follow_ups default = %q, want %q", p.Cleanup.SweepFollowUps, SupervisorSweepFollowUpsVerifyAndClose)
+	}
 	if p.FinalReview.Provider != DefaultFinalReviewProvider {
 		t.Errorf("final_review.provider default = %q, want %q", p.FinalReview.Provider, DefaultFinalReviewProvider)
 	}
@@ -386,6 +389,24 @@ func TestSupervisorPolicyLegacyMigration(t *testing.T) {
 	modern.NormalizeSupervisorPolicy()
 	if modern.Supervisor.AllowSupervisorAutoApproval != stack.Supervisor.AllowSupervisorAutoApproval {
 		t.Errorf("modern vs legacy auto-approval mismatch")
+	}
+}
+
+func TestSupervisorPolicySweepFollowUpsOverrideAndCoercion(t *testing.T) {
+	cases := map[string]string{
+		"verify_and_close": SupervisorSweepFollowUpsVerifyAndClose,
+		"dedupe_only":      SupervisorSweepFollowUpsDedupeOnly,
+		"off":              SupervisorSweepFollowUpsOff,
+		"DEDUPE_ONLY":      SupervisorSweepFollowUpsDedupeOnly,     // case-insensitive
+		"garbage":          SupervisorSweepFollowUpsVerifyAndClose, // unknown coerces to default
+		"":                 SupervisorSweepFollowUpsVerifyAndClose, // empty defaults
+	}
+	for in, want := range cases {
+		p := SupervisorPolicy{Cleanup: SupervisorCleanupPolicy{SweepFollowUps: in}}
+		p.Normalize()
+		if p.Cleanup.SweepFollowUps != want {
+			t.Errorf("sweep_follow_ups %q -> %q, want %q", in, p.Cleanup.SweepFollowUps, want)
+		}
 	}
 }
 

@@ -163,6 +163,24 @@ func (g *GHClient) CommentIssue(ctx context.Context, repo string, number int, bo
 	return err
 }
 
+// CloseIssue closes a GitHub issue, optionally posting a closing comment. It is
+// used by the end-of-run follow-up sweep to consolidate duplicates and to
+// auto-close follow-ups verified as already addressed in the merged code (#219).
+func (g *GHClient) CloseIssue(ctx context.Context, repo string, number int, comment string) error {
+	if repo == "" {
+		return errors.New("gh: repo is required")
+	}
+	if number <= 0 {
+		return errors.New("gh: issue number is required")
+	}
+	args := []string{"issue", "close", fmt.Sprintf("%d", number), "-R", repo}
+	if strings.TrimSpace(comment) != "" {
+		args = append(args, "--comment", comment)
+	}
+	_, err := g.run(ctx, args...)
+	return err
+}
+
 // AddIssueLabels applies labels to a GitHub issue.
 func (g *GHClient) AddIssueLabels(ctx context.Context, repo string, number int, labels []string) error {
 	if repo == "" {

@@ -944,6 +944,8 @@ func RenderIssueStackFinalPRBody(stack *IssueStack) string {
 			b.WriteString("\n")
 		}
 	}
+	renderIssueStackResidualRisks(&b, stack)
+	renderIssueStackRemainingFollowUps(&b, stack)
 	b.WriteString("\n## Supervisor audit summary\n\n")
 	for _, event := range finalPRAuditSummary(stack.AuditEvents) {
 		fmt.Fprintf(&b, "- %s: %s\n", event.Action, event.Body)
@@ -953,6 +955,71 @@ func RenderIssueStackFinalPRBody(stack *IssueStack) string {
 		b.WriteString(closes)
 	}
 	return b.String()
+}
+
+// renderIssueStackResidualRisks writes the residual-risks section of the final
+// PR body: the operator-accepted residual risks plus any unresolved final-
+// validation findings the run is knowingly carrying forward (#219 AC 3).
+func renderIssueStackResidualRisks(b *strings.Builder, stack *IssueStack) {
+	b.WriteString("\n## Residual risks\n\n")
+	wrote := false
+	if fv := stack.FinalValidation; fv != nil {
+		for _, residual := range fv.AcceptedResidualRisks {
+			fmt.Fprintf(b, "- Accepted residual: %s (by %s): %s\n", residual.FindingID, residual.Actor, residual.Reason)
+			wrote = true
+		}
+		for _, finding := range fv.Findings {
+			if finding.Status == IssueStackFinalFindingResolved {
+				continue
+			}
+			if finding.Kind != IssueStackFinalFindingResidual && strings.TrimSpace(finding.RecommendedAction) == "" && finding.IssueRef == "" {
+				continue
+			}
+			fmt.Fprintf(b, "- Carrying %s [%s]: %s", finding.ID, finding.Severity, finding.Title)
+			if finding.IssueRef != "" {
+				fmt.Fprintf(b, " (%s)", finding.IssueRef)
+			}
+			b.WriteString("\n")
+			wrote = true
+		}
+	}
+	if !wrote {
+		b.WriteString("- None\n")
+	}
+}
+
+// renderIssueStackRemainingFollowUps writes the verified-remaining follow-up
+// backlog produced by the end-of-run sweep (#219 AC 3). When no sweep has run it
+// falls back to the raw recorded follow-ups so the section is never empty by
+// omission.
+func renderIssueStackRemainingFollowUps(b *strings.Builder, stack *IssueStack) {
+	b.WriteString("\n## Remaining follow-ups\n\n")
+	if sweep := stack.Sweep; sweep != nil {
+		fmt.Fprintf(b, "Sweep (%s): closed %d already-fixed, %d duplicate; %d verified-remaining.\n\n",
+			sweep.Mode, sweep.ClosedFixedCount(), sweep.ClosedDupCount(), sweep.RemainingCount())
+		if len(sweep.Remaining) == 0 {
+			b.WriteString("- None\n")
+			return
+		}
+		for _, r := range sweep.Remaining {
+			fmt.Fprintf(b, "- #%d %s", r.IssueNumber, r.Title)
+			if strings.TrimSpace(r.URL) != "" {
+				fmt.Fprintf(b, " (%s)", r.URL)
+			}
+			b.WriteString("\n")
+		}
+		return
+	}
+	if len(stack.FollowUpIssues) == 0 {
+		b.WriteString("- None\n")
+		return
+	}
+	for _, fu := range stack.FollowUpIssues {
+		if fu.IssueNumber <= 0 {
+			continue
+		}
+		fmt.Fprintf(b, "- #%d %s\n", fu.IssueNumber, fu.Title)
+	}
 }
 
 // renderIssueStackClosesLines generates one `Closes #N` line per stack node when
