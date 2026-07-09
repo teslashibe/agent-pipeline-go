@@ -523,6 +523,11 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 		// stalling the node (#200).
 		ProviderFailover: stackProvidersFailover(stack.Supervisor.Policy.Providers.Failover),
 		OnSessionLimit:   strings.TrimSpace(stack.Supervisor.Policy.Providers.OnSessionLimit),
+		// Per-provider credential account pools so a session/rate-limited account
+		// rotates to the next pre-authed account of the same provider before
+		// cross-provider failover (#203).
+		ProviderAccounts: stackProviderAccounts(stack.Supervisor.Policy.Providers.Accounts),
+		AccountRotation:  strings.TrimSpace(stack.Supervisor.Policy.Providers.AccountRotation),
 	}
 	return applyIssueStackPipelineEnv(cfg)
 }
@@ -708,7 +713,45 @@ func applyIssueStackPipelineEnv(cfg PipelineConfig) PipelineConfig {
 	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_ON_SESSION_LIMIT")); v != "" {
 		cfg.OnSessionLimit = v
 	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_PROVIDER_ACCOUNTS")); v != "" {
+		if accounts := stackProviderAccounts(ParseProviderAccountsEnv(v)); len(accounts) > 0 {
+			cfg.ProviderAccounts = accounts
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_ACCOUNT_ROTATION")); v != "" {
+		cfg.AccountRotation = v
+	}
 	return cfg
+}
+
+// stackProviderAccounts converts policy/env provider→account-name maps (keyed by
+// provider string) into the typed PipelineConfig.ProviderAccounts map, dropping
+// empty providers/names (#203).
+func stackProviderAccounts(accounts map[string][]string) map[Provider][]string {
+	if len(accounts) == 0 {
+		return nil
+	}
+	out := make(map[Provider][]string, len(accounts))
+	for provider, names := range accounts {
+		key := strings.TrimSpace(provider)
+		if key == "" {
+			continue
+		}
+		cleaned := make([]string, 0, len(names))
+		for _, n := range names {
+			if trimmed := strings.TrimSpace(n); trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
+		}
+		if len(cleaned) == 0 {
+			continue
+		}
+		out[Provider(key)] = cleaned
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // stackProvidersFailover converts policy/env provider names into the typed

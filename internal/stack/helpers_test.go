@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
@@ -48,8 +49,9 @@ type gitCall struct {
 func stubGitRun(t *testing.T, calls []gitCall) func() {
 	t.Helper()
 	original := gitops.GitRun
+	originalTimeout := gitops.GitRunTimeout
 	var got [][]string
-	gitops.GitRun = func(_ context.Context, _ string, args ...string) (string, error) {
+	next := func(args ...string) (string, error) {
 		got = append(got, append([]string(nil), args...))
 		if len(got) > len(calls) {
 			return "", nil
@@ -60,8 +62,18 @@ func stubGitRun(t *testing.T, calls []gitCall) func() {
 		}
 		return call.out, call.err
 	}
+	gitops.GitRun = func(_ context.Context, _ string, args ...string) (string, error) {
+		return next(args...)
+	}
+	// The final branch preparer routes its git through GitRunTimeout (dedicated
+	// timeout class); stub it to the same recorded sequence so preparer tests see
+	// one ordered call list regardless of which entry point is used.
+	gitops.GitRunTimeout = func(_ context.Context, _ string, _ time.Duration, args ...string) (string, error) {
+		return next(args...)
+	}
 	return func() {
 		gitops.GitRun = original
+		gitops.GitRunTimeout = originalTimeout
 		if len(got) != len(calls) {
 			t.Fatalf("git calls = %#v, want %d calls", got, len(calls))
 		}

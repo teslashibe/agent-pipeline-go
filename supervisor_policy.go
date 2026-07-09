@@ -98,6 +98,11 @@ type SupervisorCleanupPolicy struct {
 	OnStackComplete     string `json:"on_stack_complete" yaml:"on_stack_complete"`
 	IncludeRemote       bool   `json:"include_remote" yaml:"include_remote"`
 	FinalPRClosesIssues bool   `json:"final_pr_closes_issues" yaml:"final_pr_closes_issues"`
+	// SweepFollowUps gates the end-of-run follow-up sweep & cleanup phase (#219):
+	// verify_and_close (dedupe + re-verify deferred follow-ups against the merged
+	// feature branch and auto-close addressed ones), dedupe_only (consolidate
+	// duplicates but never re-verify/auto-close), or off (no sweep).
+	SweepFollowUps string `json:"sweep_follow_ups" yaml:"sweep_follow_ups"`
 }
 
 // SupervisorFinalReviewPolicy governs the final-validation reviewer. Provider
@@ -120,6 +125,13 @@ type SupervisorFinalReviewPolicy struct {
 type SupervisorProvidersPolicy struct {
 	Failover       []string `json:"failover,omitempty" yaml:"failover,omitempty"`
 	OnSessionLimit string   `json:"on_session_limit,omitempty" yaml:"on_session_limit,omitempty"`
+	// Accounts is a per-provider pool of pre-authenticated account *names* (never
+	// inline tokens). On a session/rate limit a stage rotates to the next
+	// non-cooling account of the same provider before cross-provider failover
+	// (#203). AccountRotation selects the selection policy (round_robin default,
+	// least_recently_limited).
+	Accounts        map[string][]string `json:"accounts,omitempty" yaml:"accounts,omitempty"`
+	AccountRotation string              `json:"account_rotation,omitempty" yaml:"account_rotation,omitempty"`
 }
 
 // SupervisorRebaseRefixPolicy bounds the rebase-and-refix recovery for a
@@ -238,6 +250,30 @@ const (
 	SupervisorCleanupPrune              = "prune"
 )
 
+// Follow-up sweep values (policy.cleanup.sweep_follow_ups, #219).
+const (
+	SupervisorSweepFollowUpsVerifyAndClose = "verify_and_close"
+	SupervisorSweepFollowUpsDedupeOnly     = "dedupe_only"
+	SupervisorSweepFollowUpsOff            = "off"
+
+	DefaultSupervisorSweepFollowUps = SupervisorSweepFollowUpsVerifyAndClose
+)
+
+// NormalizeSweepFollowUps coerces a sweep_follow_ups value to a known token,
+// defaulting unknown/empty values to verify_and_close.
+func NormalizeSweepFollowUps(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case SupervisorSweepFollowUpsOff:
+		return SupervisorSweepFollowUpsOff
+	case SupervisorSweepFollowUpsDedupeOnly:
+		return SupervisorSweepFollowUpsDedupeOnly
+	case SupervisorSweepFollowUpsVerifyAndClose:
+		return SupervisorSweepFollowUpsVerifyAndClose
+	default:
+		return DefaultSupervisorSweepFollowUps
+	}
+}
+
 // DefaultSupervisorPolicy returns the fully-defaulted policy applied when no
 // file or env override is present.
 func DefaultSupervisorPolicy() SupervisorPolicy {
@@ -333,6 +369,9 @@ func (p *SupervisorPolicy) Normalize() {
 	if cleanupFresh && !p.cleanupFinalPRClosesIssuesSet {
 		p.Cleanup.FinalPRClosesIssues = true
 	}
+	// sweep_follow_ups defaults to verify_and_close and coerces unknown values
+	// back to the default so a typo never silently disables the sweep (#219).
+	p.Cleanup.SweepFollowUps = NormalizeSweepFollowUps(p.Cleanup.SweepFollowUps)
 	if strings.TrimSpace(p.FinalReview.Provider) == "" {
 		p.FinalReview.Provider = DefaultFinalReviewProvider
 	}
@@ -342,6 +381,31 @@ func (p *SupervisorPolicy) Normalize() {
 		p.Providers.OnSessionLimit = DefaultOnSessionLimit
 	} else {
 		p.Providers.OnSessionLimit = strings.ToLower(strings.TrimSpace(p.Providers.OnSessionLimit))
+	}
+	// Account pools: canonicalize provider keys, trim/dedupe/drop-empty account
+	// names, and drop providers left with no accounts so the config is exactly
+	// today's when unset. AccountRotation defaults to round_robin (#203).
+	if len(p.Providers.Accounts) > 0 {
+		normalized := make(map[string][]string, len(p.Providers.Accounts))
+		for provider, names := range p.Providers.Accounts {
+			key := strings.ToLower(strings.TrimSpace(provider))
+			if key == "" {
+				continue
+			}
+			cleaned := dedupeAccountNames(names)
+			if len(cleaned) == 0 {
+				continue
+			}
+			normalized[key] = cleaned
+		}
+		if len(normalized) > 0 {
+			p.Providers.Accounts = normalized
+		} else {
+			p.Providers.Accounts = nil
+		}
+	}
+	if strings.TrimSpace(p.Providers.AccountRotation) != "" {
+		p.Providers.AccountRotation = normalizeAccountRotation(p.Providers.AccountRotation)
 	}
 }
 
@@ -510,6 +574,9 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 			p.Cleanup.IncludeRemote = b
 		}
 	}
+	if v := envTrim("AGENT_STACK_CLEANUP_SWEEP_FOLLOW_UPS"); v != "" {
+		p.Cleanup.SweepFollowUps = v
+	}
 	if v := envTrim("AGENT_STACK_FINAL_PR_CLOSES_ISSUES"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			p.Cleanup.FinalPRClosesIssues = b
@@ -548,6 +615,47 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 	if v := envTrim("AGENT_STACK_ON_SESSION_LIMIT"); v != "" {
 		p.Providers.OnSessionLimit = v
 	}
+	if v := envTrim("AGENT_STACK_PROVIDER_ACCOUNTS"); v != "" {
+		if accounts := ParseProviderAccountsEnv(v); len(accounts) > 0 {
+			p.Providers.Accounts = accounts
+		}
+	}
+	if v := envTrim("AGENT_STACK_ACCOUNT_ROTATION"); v != "" {
+		p.Providers.AccountRotation = v
+	}
+}
+
+// ParseProviderAccountsEnv parses the AGENT_STACK_PROVIDER_ACCOUNTS override
+// syntax "claude=a,b;codex=c" into a provider→account-names map. Whitespace is
+// trimmed; malformed segments (no '=', empty provider, no names) are skipped so
+// a partial override never wipes the config.
+func ParseProviderAccountsEnv(v string) map[string][]string {
+	out := map[string][]string{}
+	for _, seg := range strings.Split(v, ";") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		eq := strings.Index(seg, "=")
+		if eq <= 0 {
+			continue
+		}
+		provider := strings.ToLower(strings.TrimSpace(seg[:eq]))
+		if provider == "" {
+			continue
+		}
+		names := make([]string, 0)
+		for _, n := range strings.Split(seg[eq+1:], ",") {
+			if trimmed := strings.TrimSpace(n); trimmed != "" {
+				names = append(names, trimmed)
+			}
+		}
+		if len(names) == 0 {
+			continue
+		}
+		out[provider] = names
+	}
+	return out
 }
 
 func envTrim(key string) string {

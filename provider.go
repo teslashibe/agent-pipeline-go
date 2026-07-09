@@ -35,6 +35,9 @@ type StageResult struct {
 	ExitCode         int
 	Output           string
 	ReviewOutput     *ReviewOutputDiagnostics
+	// Account is the credential-pool account name (never a token) that served
+	// this stage, stamped when a per-provider account pool is configured (#203).
+	Account string
 }
 
 var ErrRateLimited = errors.New("agent: rate limited")
@@ -151,11 +154,39 @@ func runProviderStage(ctx context.Context, cfg PipelineConfig, stage, workDir, p
 		defer os.Setenv("CLAUDE_CODE_EFFORT_LEVEL", prev)
 	}
 
-	if stage == "review" {
-		return runReviewStage(ctx, cfg, agent, prompt, workDir, opts...)
+	// Inject the selected credential-pool account's token into the child CLI's
+	// environment for this invocation only, mirroring the effort-env pattern. The
+	// token is resolved from a secret reference (never inline) and restored on
+	// return so it never persists in the parent environment. Only the account
+	// *name* is stamped onto the result for auditing — the token is never logged
+	// or returned (#203). A missing secret is a hard error so the stage does not
+	// silently run under the wrong (or no) credential.
+	if strings.TrimSpace(cfg.Account) != "" {
+		credVar, token, err := resolveAccountCredential(cfg.Provider, cfg.Account)
+		if err != nil {
+			return nil, err
+		}
+		prev, had := os.LookupEnv(credVar)
+		os.Setenv(credVar, token)
+		defer func() {
+			if had {
+				os.Setenv(credVar, prev)
+			} else {
+				os.Unsetenv(credVar)
+			}
+		}()
 	}
 
-	return runAgentStageOnce(ctx, cfg, agent, stage, workDir, prompt, opts...)
+	var res *StageResult
+	if stage == "review" {
+		res, err = runReviewStage(ctx, cfg, agent, prompt, workDir, opts...)
+	} else {
+		res, err = runAgentStageOnce(ctx, cfg, agent, stage, workDir, prompt, opts...)
+	}
+	if res != nil && strings.TrimSpace(cfg.Account) != "" {
+		res.Account = cfg.Account
+	}
+	return res, err
 }
 
 var RunProviderStageFunc = runProviderStage

@@ -66,6 +66,20 @@ type PipelineConfig struct {
 	// provider in ProviderFailover).
 	OnSessionLimit string `json:"on_session_limit,omitempty"`
 
+	// ProviderAccounts is a per-provider pool of pre-authenticated account
+	// *names* (never inline tokens). On a session/rate-limit failure a stage
+	// rotates to the next non-cooling account of the same provider before
+	// falling through to cross-provider failover (#203). Each name resolves to a
+	// secret reference at run time via resolveAccountCredential.
+	ProviderAccounts map[Provider][]string `json:"provider_accounts,omitempty"`
+	// AccountRotation selects the account selection policy: "round_robin"
+	// (default) or "least_recently_limited".
+	AccountRotation string `json:"account_rotation,omitempty"`
+	// Account is the selected account name for a single stage invocation. It is
+	// set by runStage before dispatching to runProviderStage so the provider
+	// credential can be injected; it is not a persisted operator knob.
+	Account string `json:"account,omitempty"`
+
 	// Rules injection.
 	RulesDir  string `json:"rules_dir,omitempty"`
 	InjectAll bool   `json:"inject_all,omitempty"`
@@ -125,6 +139,25 @@ func defaultConfig(cfg *PipelineConfig) {
 	} else {
 		cfg.OnSessionLimit = strings.ToLower(strings.TrimSpace(cfg.OnSessionLimit))
 	}
+	// Normalize the per-provider account pools: canonical provider keys, trimmed
+	// account names, empties dropped, duplicates removed. Providers left with no
+	// accounts are dropped so the pool config is exactly today's when unset (#203).
+	if len(cfg.ProviderAccounts) > 0 {
+		normalized := make(map[Provider][]string, len(cfg.ProviderAccounts))
+		for provider, names := range cfg.ProviderAccounts {
+			cleaned := dedupeAccountNames(names)
+			if len(cleaned) == 0 {
+				continue
+			}
+			normalized[normalizeProvider(provider)] = cleaned
+		}
+		if len(normalized) > 0 {
+			cfg.ProviderAccounts = normalized
+		} else {
+			cfg.ProviderAccounts = nil
+		}
+	}
+	cfg.AccountRotation = normalizeAccountRotation(cfg.AccountRotation)
 }
 
 func modelForStage(cfg PipelineConfig, stage string) string {
