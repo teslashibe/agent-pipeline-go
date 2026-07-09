@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -116,6 +117,16 @@ type IssueStackSupervisor struct {
 	// CleanupRunner runs the cleanup engine. Overridable so tests inject a fake;
 	// defaults to Cleanup.
 	CleanupRunner func(context.Context, CleanupOptions) (CleanupResult, error)
+
+	// writeGuard threads the per-tick optimistic-concurrency expectation through
+	// every state write the tick makes (persistSideEffect, blocked persists, the
+	// final write, and the shared final validator). It is set at the top of
+	// Reconcile/FixHandoff after the tick's read; when nil (unset, or the store
+	// lacks CAS) writes fall back to unconditional WriteState. Sharing one
+	// pointer across the supervisor's value copies means all writers in a tick
+	// observe one running version, so a foreign `extend` write conflicts loudly
+	// instead of being clobbered (#211).
+	writeGuard *stackWriteGuard
 }
 
 type pipelineStateWriter interface {
@@ -142,6 +153,11 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	if stack.Status == IssueStackStatusCancelled {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
 	}
+	// Optimistic concurrency: every write this tick makes is compared against the
+	// version read here. A concurrent `agent-stack extend` (or cancel/accept)
+	// that lands mid-tick bumps the on-disk version, so the tick's stale write
+	// conflicts and is skipped instead of clobbering the appended node (#211).
+	s.writeGuard = &stackWriteGuard{expected: stack.Version}
 	validationCopy := *stack
 	validationCopy.Nodes = append([]IssueStackNode(nil), stack.Nodes...)
 	validationCopy.Edges = append([]IssueStackEdge(nil), stack.Edges...)
@@ -160,36 +176,48 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 
 	if err := s.ensureFeatureBranch(ctx, stack, &report, now); err != nil {
 		s.persistBlocked(stack, "", err.Error(), now)
-		_ = s.Store.WriteState(stack)
+		if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		return s.result(stack, report, "feature branch verification failed"), nil
 	}
 	if err := s.prepareFinalBranch(ctx, stack, now); err != nil {
+		if errors.Is(err, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		s.persistBlocked(stack, "", err.Error(), now)
-		_ = s.Store.WriteState(stack)
+		if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		return s.result(stack, report, "final branch preparation failed"), nil
 	}
 
 	s.recordDependencyBlockedAudit(stack, now)
 	s.refreshNodes(ctx, stack, &report, now)
 	if err := s.recoverManuallyMergedPRs(ctx, stack, &report, now); err != nil {
-		return IssueStackReconcileResult{}, err
+		return s.reconcileError(stack, report, err)
 	}
 	s.unblockRecoveredDependents(stack, &report, now)
 	s.propagateBlockedDependents(stack, &report, now)
 	if err := s.recoverRuns(ctx, stack, &report, now); err != nil {
-		return IssueStackReconcileResult{}, err
+		return s.reconcileError(stack, report, err)
 	}
 	if err := s.runOperator(ctx, stack, &report, now); err != nil {
-		return IssueStackReconcileResult{}, err
+		return s.reconcileError(stack, report, err)
 	}
 	if err := s.mergeReadyNodes(ctx, stack, &report, now); err != nil {
-		return IssueStackReconcileResult{}, err
+		return s.reconcileError(stack, report, err)
 	}
 	report.HardeningTickets = append(
 		PlanHardeningTickets(report.Failures, SupervisorConfig{Repo: stack.Repo, HardeningThreshold: s.hardeningThreshold(), Now: now}),
 		s.finalValidationFollowUpPlans(stack, now)...,
 	)
 	if err := s.createFollowUpIssues(ctx, stack, report.HardeningTickets, &report, now); err != nil {
+		// A concurrent extend/cancel that conflicted the follow-up persist must
+		// not be swallowed: skip the tick and re-read fresh next tick (#211).
+		if errors.Is(err, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		// Follow-up issue creation is a best-effort side effect. A GitHub
 		// failure here must not abort the tick or drop recovered node state
 		// (e.g. a node just marked complete after a manual-validation merge).
@@ -201,13 +229,16 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	updateIssueStackStatus(stack, now)
 	if stack.Status != IssueStackStatusCompleted && stack.Status != IssueStackStatusFailed && stack.Status != IssueStackStatusCancelled {
 		if err := s.startRunnable(ctx, stack, &report, now); err != nil {
-			return IssueStackReconcileResult{}, err
+			return s.reconcileError(stack, report, err)
 		}
 	}
 	updateIssueStackStatus(stack, now)
 	// parentCtx (not the tick-bounded ctx): final validation derives its own
 	// final-review timeout class and must not inherit the tick deadline.
 	if err := s.reconcileFinalValidation(parentCtx, stack, &report, now); err != nil {
+		if errors.Is(err, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		s.persistBlocked(stack, "", err.Error(), now)
 	}
 	// Outward escalation + fail-open cleanup run after the final status for this
@@ -219,10 +250,43 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	// can observe progress without parsing logs.
 	stack.LastReconcileAt = &now
 	sortIssueStackState(stack)
-	if err := s.Store.WriteState(stack); err != nil {
+	if err := s.writeGuarded(stack); err != nil {
+		if errors.Is(err, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: write state failed", err)
 	}
 	return s.result(stack, report, "active reconcile completed"), nil
+}
+
+// writeGuarded persists stack through the per-tick write guard (optimistic
+// concurrency). When no guard is set — or the store lacks CAS — it falls back to
+// an unconditional WriteState so existing callers and bare fakes are unaffected.
+func (s IssueStackSupervisor) writeGuarded(stack *IssueStack) error {
+	if s.writeGuard == nil {
+		return s.Store.WriteState(stack)
+	}
+	return s.writeGuard.write(s.Store, stack)
+}
+
+// reconcileError maps a helper error to a reconcile outcome: a version conflict
+// (a concurrent extend/cancel) is a benign skip so the loop re-reads next tick;
+// anything else is a hard error.
+func (s IssueStackSupervisor) reconcileError(stack *IssueStack, report SupervisorReport, err error) (IssueStackReconcileResult, error) {
+	if errors.Is(err, ErrIssueStackVersionConflict) {
+		return s.conflictSkip(stack, report), nil
+	}
+	return IssueStackReconcileResult{}, err
+}
+
+// conflictSkip records that this tick declined to write because the on-disk
+// stack changed underneath it (most often an out-of-band `agent-stack extend`),
+// and returns a benign result. The tick's side effects (worker starts, merges,
+// follow-up issues) are audit-guarded and idempotently re-derived next tick from
+// the fresh state, so skipping the write drops no real progress (#211).
+func (s IssueStackSupervisor) conflictSkip(stack *IssueStack, report SupervisorReport) IssueStackReconcileResult {
+	fmt.Fprintf(os.Stderr, "issue-stack supervisor: skipping write for stack %q: on-disk state changed underneath this tick (concurrent extend/cancel); re-reading fresh next tick\n", stack.StackID)
+	return s.result(stack, report, "skipped write: concurrent modification detected; state re-read on next reconcile")
 }
 
 func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID string) (IssueStackReconcileResult, error) {
@@ -238,6 +302,9 @@ func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID st
 	if stack.Status == IssueStackStatusCancelled {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
 	}
+	// Guard the write against a concurrent extend/cancel that landed while this
+	// handoff recovery ran (#211).
+	s.writeGuard = &stackWriteGuard{expected: stack.Version}
 	sortIssueStackState(stack)
 	now := s.now()
 	report := SupervisorReport{GeneratedAt: now, Repo: stack.Repo, DryRun: false, CurrentOwner: "stack_supervisor"}
@@ -257,7 +324,10 @@ func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID st
 	updateIssueStackStatus(stack, now)
 	stack.LastReconcileAt = &now
 	sortIssueStackState(stack)
-	if err := s.Store.WriteState(stack); err != nil {
+	if err := s.writeGuarded(stack); err != nil {
+		if errors.Is(err, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: write state failed", err)
 	}
 	return s.result(stack, report, "handoff recovery completed"), nil
@@ -278,6 +348,17 @@ func (s IssueStackSupervisor) reconcileFinalValidation(ctx context.Context, stac
 	validator := s.FinalValidator
 	if validator == nil {
 		return errors.New("issue stack supervisor: final validator is required")
+	}
+	// Share the tick's write guard with the default validator so its mid-review
+	// persists honor the same optimistic-concurrency expectation. Final
+	// validation runs a multi-minute review during which an out-of-band extend is
+	// most likely to land; without the shared guard the validator would clobber
+	// it (this is the exact window in the reported race, #211).
+	if s.writeGuard != nil {
+		if fv, ok := validator.(IssueStackFinalValidationService); ok {
+			fv.WriteGuard = s.writeGuard
+			validator = fv
+		}
 	}
 	// Run final validation under its own timeout class. ctx here is the parent
 	// context (operator cancellation / process shutdown) without the reconcile

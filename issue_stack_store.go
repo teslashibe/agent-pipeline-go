@@ -61,6 +61,45 @@ func (s *IssueStackDiskStore) WriteState(state *IssueStack) error {
 	if err := s.EnsureDir(); err != nil {
 		return err
 	}
+	return s.writeStateFile(state)
+}
+
+// WriteStateCAS is the optimistic-concurrency (compare-and-swap) write path. It
+// only writes when the on-disk version equals expectedVersion, then sets
+// state.Version = expectedVersion + 1 before persisting. When no file exists yet
+// it treats the write as a create. On a version mismatch it returns an error
+// wrapping ErrIssueStackVersionConflict WITHOUT writing, so a stale writer (a
+// supervisor reconcile tick racing an out-of-band `agent-stack extend`) fails
+// loudly instead of clobbering newer state (#211).
+//
+// The compare-then-rename window is guarded by an advisory file lock scoped to
+// this stack, closing the check-then-write TOCTOU between the supervisor daemon
+// and the extend CLI running as separate processes.
+func (s *IssueStackDiskStore) WriteStateCAS(state *IssueStack, expectedVersion int) error {
+	if state == nil || strings.TrimSpace(state.StackID) == "" {
+		return fmt.Errorf("issue stack disk: state and state.StackID are required")
+	}
+	if err := s.EnsureDir(); err != nil {
+		return err
+	}
+	unlock, err := s.acquireLock(state.StackID)
+	if err != nil {
+		return fmt.Errorf("issue stack disk: lock: %w", err)
+	}
+	defer unlock()
+	if existing, ok := s.ReadState(state.StackID); ok && existing != nil {
+		if existing.Version != expectedVersion {
+			return fmt.Errorf("%w: on-disk version %d != expected %d", ErrIssueStackVersionConflict, existing.Version, expectedVersion)
+		}
+	}
+	state.Version = expectedVersion + 1
+	return s.writeStateFile(state)
+}
+
+// writeStateFile marshals and atomically persists state via a temp file +
+// rename. Callers own version/lock semantics; this only fills zero timestamps
+// and writes.
+func (s *IssueStackDiskStore) writeStateFile(state *IssueStack) error {
 	now := time.Now()
 	if state.CreatedAt.IsZero() {
 		state.CreatedAt = now
@@ -115,6 +154,7 @@ func (s *IssueStackDiskStore) ListStates() []*IssueStack {
 func (s *IssueStackDiskStore) Delete(id string) {
 	_ = os.Remove(s.statePath(id))
 	_ = os.Remove(s.statePath(id) + ".tmp")
+	_ = os.Remove(filepath.Join(s.dir, sanitizeIssueStackID(id)+".lock"))
 }
 
 func (s *IssueStackDiskStore) statePath(id string) string {

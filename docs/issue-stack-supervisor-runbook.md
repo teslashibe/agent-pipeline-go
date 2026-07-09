@@ -42,6 +42,25 @@ agent-stack submit \
 agent-stack extend \
   -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> \
   -issue owner/name#3 -depends owner/name#3:owner/name#1
+#
+# Concurrency (extend during a LIVE supervisor): stack writes are versioned with
+# optimistic concurrency (compare-and-swap + a per-stack advisory file lock).
+# `extend` and the supervisor's reconcile loop can no longer silently clobber
+# each other (#211): a stale writer fails loudly with a `stack_conflict` error
+# instead of dropping the appended node. `extend` retries a few times on
+# conflict; the supervisor skips its own stale write and re-reads fresh next
+# tick (you may see a one-line "concurrent modification detected" note in its
+# logs — this is expected and harmless).
+#
+# SAFE PROCEDURE (recommended until you have confirmed CAS behavior in your
+# environment, e.g. on NFS where advisory locks can be unreliable):
+#   1. Stop the supervisor for this stack (SIGTERM the supervise process).
+#   2. Run `agent-stack extend ...`.
+#   3. Verify the node count with `agent-stack status -stack-id <id>`
+#      (confirm the new node is present and pending).
+#   4. Resume `agent-stack supervise ...`.
+# Extending while the supervisor is live is now safe by design, but stopping it
+# first gives a quiet window and an unambiguous status check.
 
 # 2. Supervise: run the reconcile loop in-process until terminal (PRIMARY PATH).
 #    supervise replaces the old `while true; reconcile; sleep 30` bash loop. It

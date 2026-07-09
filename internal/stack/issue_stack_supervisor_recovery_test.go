@@ -391,6 +391,10 @@ func markNodeRunning(t *testing.T, stack *IssueStack, nodeID, pipelineID string,
 type memoryIssueStackStore struct {
 	state  *IssueStack
 	writes []*IssueStack
+	// onCAS, when set, fires at the start of WriteStateCAS before the version
+	// compare. Tests use it to simulate a concurrent writer (an `agent-stack
+	// extend`) landing between a tick's read and its write (#211).
+	onCAS func(*memoryIssueStackStore)
 }
 
 func newMemoryIssueStackStore(state *IssueStack) *memoryIssueStackStore {
@@ -398,6 +402,23 @@ func newMemoryIssueStackStore(state *IssueStack) *memoryIssueStackStore {
 }
 
 func (s *memoryIssueStackStore) WriteState(state *IssueStack) error {
+	s.state = cloneIssueStack(state)
+	s.writes = append(s.writes, cloneIssueStack(state))
+	return nil
+}
+
+// WriteStateCAS mirrors IssueStackDiskStore.WriteStateCAS so supervisor/service
+// tests exercise the real optimistic-concurrency path: it rejects a write whose
+// expectedVersion no longer matches the stored version, and bumps to
+// expectedVersion+1 on success (#211).
+func (s *memoryIssueStackStore) WriteStateCAS(state *IssueStack, expectedVersion int) error {
+	if s.onCAS != nil {
+		s.onCAS(s)
+	}
+	if s.state != nil && s.state.Version != expectedVersion {
+		return fmt.Errorf("%w: on-disk version %d != expected %d", ErrIssueStackVersionConflict, s.state.Version, expectedVersion)
+	}
+	state.Version = expectedVersion + 1
 	s.state = cloneIssueStack(state)
 	s.writes = append(s.writes, cloneIssueStack(state))
 	return nil
