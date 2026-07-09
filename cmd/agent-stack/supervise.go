@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,7 +25,87 @@ import (
 const (
 	defaultSuperviseInterval = 30 * time.Second
 	defaultSuperviseJitter   = 5 * time.Second
+	// superviseReasonRepeatEvery is K: while a stack stays blocked on an
+	// unchanged reason, the reason line is re-logged every K ticks so an
+	// operator tailing supervise.log keeps seeing the cause without the log
+	// filling with an identical line every tick. Tune in the runbook.
+	superviseReasonRepeatEvery = 20
 )
+
+// Block-reason categories logged alongside the raw reason so an operator can
+// tell an auto-recoverable infra wedge from one needing human action. The raw
+// reason is always logged verbatim, so a mis-bucketed novel reason is only a
+// weaker hint, never a lost cause.
+const (
+	superviseBlockCategoryHumanGate  = "human-gate"
+	superviseBlockCategoryInfra      = "infra"
+	superviseBlockCategoryDependency = "dependency"
+	superviseBlockCategoryOther      = "other"
+)
+
+// classifyBlockReason maps a blocking_reason string to a stable category token
+// for the supervise.log. Matching is case-insensitive substring matching on the
+// reason wordings surfaced by the reconcile engine and the issue. The source
+// wordings live in state_transitions.go ("... requires human input") and
+// issue_stack.go ("node blocked" / dependency phrasing); if those change this
+// silently degrades a reason to "other", which is acceptable because the raw
+// reason is always logged too.
+func classifyBlockReason(reason string) string {
+	r := strings.ToLower(strings.TrimSpace(reason))
+	if r == "" {
+		return superviseBlockCategoryOther
+	}
+	switch {
+	case containsAny(r, "requires human input", "manual_review", "manual review", "human input", "human"):
+		return superviseBlockCategoryHumanGate
+	// Note: substrings are deliberately specific — a bare "lock" would match
+	// "blocked" and a bare "git" would match unrelated words, so lock/git use
+	// anchored forms (".lock", "git ") instead.
+	case containsAny(r, "index.lock", ".lock", "exit status 128", "stale or behind base", "context deadline exceeded", "checkout", "git "):
+		return superviseBlockCategoryInfra
+	case containsAny(r, "node blocked", "waiting on", "dependency", "depends on", "upstream"):
+		return superviseBlockCategoryDependency
+	default:
+		return superviseBlockCategoryOther
+	}
+}
+
+func containsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// superviseBlockReason derives the reason to log for a blocked stack: the
+// stack-level BlockingReason if set, else the first attention node's
+// BlockingReason/Error (mirroring the reconcile engine's own reason selection).
+// Returns "" only when nothing explains the block. Nil-safe.
+func superviseBlockReason(state *pipeline.IssueStack) string {
+	if state == nil {
+		return ""
+	}
+	if reason := strings.TrimSpace(state.BlockingReason); reason != "" {
+		return reason
+	}
+	for _, node := range state.Nodes {
+		if reason := strings.TrimSpace(firstNonEmpty(node.BlockingReason, node.Error)); reason != "" {
+			return reason
+		}
+	}
+	return ""
+}
+
+// superviseConsecutiveBlockedTicks returns the persisted consecutive-blocked
+// count, nil-guarded so a state that never populated Escalation reads 0.
+func superviseConsecutiveBlockedTicks(state *pipeline.IssueStack) int {
+	if state == nil || state.Escalation == nil {
+		return 0
+	}
+	return state.Escalation.ConsecutiveBlockedTicks
+}
 
 // superviseSignalCtx returns a context cancelled on SIGTERM/SIGINT. Overridable
 // so tests drive shutdown deterministically without real signals.
@@ -66,6 +147,11 @@ func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, 
 	defer stop()
 
 	lastStatus := ""
+	// Reason-dedup + escalation-transition tracking, reset whenever the stack
+	// leaves the blocked state so a fresh block always logs its reason.
+	lastLoggedReason := ""
+	ticksSinceReasonLog := 0
+	lastEscalationActive := false
 	for tick := 0; *maxTicks <= 0 || tick < *maxTicks; tick++ {
 		if sigCtx.Err() != nil {
 			fmt.Fprintf(stdout, "supervise: shutdown requested before tick %d; last status=%s\n", tick, firstNonEmpty(lastStatus, "unknown"))
@@ -81,6 +167,29 @@ func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		}
 		lastStatus = result.Status
 		fmt.Fprintf(stdout, "supervise: tick %d stack=%s status=%s\n", tick, result.StackID, result.Status)
+		// Additive reason/escalation diagnostics: the tick line above stays
+		// byte-for-byte stable for existing log parsers; these lines explain a
+		// block so an operator no longer needs a manual reconcile to see why.
+		if result.Status == pipeline.IssueStackStatusBlocked {
+			reason := superviseBlockReason(result.State)
+			category := classifyBlockReason(reason)
+			ticks := superviseConsecutiveBlockedTicks(result.State)
+			if reason != lastLoggedReason || ticksSinceReasonLog >= superviseReasonRepeatEvery {
+				fmt.Fprintf(stdout, "supervise: tick %d stack=%s blocked category=%s consecutive_blocked_ticks=%d reason=%q\n",
+					tick, result.StackID, category, ticks, firstNonEmpty(reason, "unknown"))
+				lastLoggedReason = reason
+				ticksSinceReasonLog = 0
+			} else {
+				ticksSinceReasonLog++
+			}
+			lastEscalationActive = superviseLogEscalationTransition(stdout, result.StackID, result.State, ticks, lastEscalationActive)
+		} else {
+			// Leaving blocked: reset dedup so the next block re-logs, and clear
+			// escalation tracking so a re-escalation is announced.
+			lastLoggedReason = ""
+			ticksSinceReasonLog = 0
+			lastEscalationActive = false
+		}
 		if !superviseShouldKeepTicking(result.Status) {
 			break
 		}
@@ -91,6 +200,26 @@ func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		superviseSleep(sigCtx, superviseJitteredInterval(*interval, *jitter))
 	}
 	return superviseExitCode(lastStatus)
+}
+
+// superviseLogEscalationTransition logs a distinct line when the persisted
+// escalation.active flag flips, so a wedged-but-ticking supervisor is
+// distinguishable from a healthy one (AC 3). It returns the new active state
+// for the caller to carry into the next tick. Nil-safe.
+func superviseLogEscalationTransition(stdout io.Writer, stackID string, state *pipeline.IssueStack, ticks int, lastActive bool) bool {
+	active := state != nil && state.Escalation != nil && state.Escalation.Active
+	switch {
+	case active && !lastActive:
+		threshold := 0
+		if state != nil {
+			threshold = state.Supervisor.Policy.Escalation.AfterBlockedTicks
+		}
+		fmt.Fprintf(stdout, "supervise: stack=%s escalation activated after %d consecutive blocked ticks (threshold=%d)\n",
+			stackID, ticks, threshold)
+	case !active && lastActive:
+		fmt.Fprintf(stdout, "supervise: stack=%s escalation cleared\n", stackID)
+	}
+	return active
 }
 
 // superviseShouldKeepTicking reports whether the daemon keeps reconciling. Unlike

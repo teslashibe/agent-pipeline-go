@@ -347,6 +347,49 @@ the in-flight tick finish and write valid, resumable state.
 Flags: `-interval` (base tick, default 30s), `-jitter` (max added jitter,
 default 5s), `-max-ticks` (bound the run; 0 = until terminal or signal).
 
+#### Reading `supervise.log`
+
+Every tick emits the stable, parse-friendly status line:
+
+```
+supervise: tick 42 stack=<id> status=blocked
+```
+
+When `status=blocked`, `supervise` additionally logs the cause so you no longer
+need a manual `reconcile`/`status` to see why a stack is wedged:
+
+```
+supervise: tick 42 stack=<id> blocked category=infra consecutive_blocked_ticks=6 reason="Unable to create 'index.lock': File exists ... exit status 128"
+```
+
+- `reason=` is the stack's `blocking_reason` (falling back to the first blocked
+  node's reason), logged verbatim so it is never lossy.
+- `category=` is a hint bucket derived from the reason:
+  - `human-gate` — needs a human (e.g. "final validation requires human input",
+    manual_review). Won't clear on its own.
+  - `infra` — git/lock/checkout/timeout wedge (e.g. stale `index.lock`,
+    "stale or behind base", "context deadline exceeded", `exit status 128`).
+    Often auto-recoverable or clearable by an operator action.
+  - `dependency` — waiting on an upstream node ("node blocked", "waiting on …").
+  - `other` — unclassified; read the raw `reason=`.
+  The category is only a hint (substring match on known wordings); always trust
+  `reason=`.
+- `consecutive_blocked_ticks=` is the persisted blocked-tick counter, so a
+  wedged-but-ticking supervisor is distinguishable from a healthy one.
+
+The blocked reason line is **deduplicated**: it is logged when the reason
+changes and then at most once every `K = 20` ticks while the reason is
+unchanged, so the log shows the cause without filling with an identical line
+every tick. When escalation activates or clears, a distinct line is emitted:
+
+```
+supervise: stack=<id> escalation activated after 3 consecutive blocked ticks (threshold=3)
+supervise: stack=<id> escalation cleared
+```
+
+`grep 'status=blocked' supervise.log` still works unchanged; the reason and
+escalation lines are additive.
+
 For a single manual tick (debugging / `-once` stepping), `reconcile` still
 works:
 
