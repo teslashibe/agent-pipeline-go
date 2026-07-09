@@ -93,6 +93,11 @@ type SupervisorCleanupPolicy struct {
 	OnStackComplete     string `json:"on_stack_complete" yaml:"on_stack_complete"`
 	IncludeRemote       bool   `json:"include_remote" yaml:"include_remote"`
 	FinalPRClosesIssues bool   `json:"final_pr_closes_issues" yaml:"final_pr_closes_issues"`
+	// SweepFollowUps gates the end-of-run follow-up sweep & cleanup phase (#219):
+	// verify_and_close (dedupe + re-verify deferred follow-ups against the merged
+	// feature branch and auto-close addressed ones), dedupe_only (consolidate
+	// duplicates but never re-verify/auto-close), or off (no sweep).
+	SweepFollowUps string `json:"sweep_follow_ups" yaml:"sweep_follow_ups"`
 }
 
 // SupervisorFinalReviewPolicy governs the final-validation reviewer. Provider
@@ -219,6 +224,30 @@ const (
 	SupervisorCleanupPrune              = "prune"
 )
 
+// Follow-up sweep values (policy.cleanup.sweep_follow_ups, #219).
+const (
+	SupervisorSweepFollowUpsVerifyAndClose = "verify_and_close"
+	SupervisorSweepFollowUpsDedupeOnly     = "dedupe_only"
+	SupervisorSweepFollowUpsOff            = "off"
+
+	DefaultSupervisorSweepFollowUps = SupervisorSweepFollowUpsVerifyAndClose
+)
+
+// NormalizeSweepFollowUps coerces a sweep_follow_ups value to a known token,
+// defaulting unknown/empty values to verify_and_close.
+func NormalizeSweepFollowUps(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case SupervisorSweepFollowUpsOff:
+		return SupervisorSweepFollowUpsOff
+	case SupervisorSweepFollowUpsDedupeOnly:
+		return SupervisorSweepFollowUpsDedupeOnly
+	case SupervisorSweepFollowUpsVerifyAndClose:
+		return SupervisorSweepFollowUpsVerifyAndClose
+	default:
+		return DefaultSupervisorSweepFollowUps
+	}
+}
+
 // DefaultSupervisorPolicy returns the fully-defaulted policy applied when no
 // file or env override is present.
 func DefaultSupervisorPolicy() SupervisorPolicy {
@@ -308,6 +337,9 @@ func (p *SupervisorPolicy) Normalize() {
 	if cleanupFresh && !p.cleanupFinalPRClosesIssuesSet {
 		p.Cleanup.FinalPRClosesIssues = true
 	}
+	// sweep_follow_ups defaults to verify_and_close and coerces unknown values
+	// back to the default so a typo never silently disables the sweep (#219).
+	p.Cleanup.SweepFollowUps = NormalizeSweepFollowUps(p.Cleanup.SweepFollowUps)
 	if strings.TrimSpace(p.FinalReview.Provider) == "" {
 		p.FinalReview.Provider = DefaultFinalReviewProvider
 	}
@@ -494,6 +526,9 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 		if b, err := strconv.ParseBool(v); err == nil {
 			p.Cleanup.IncludeRemote = b
 		}
+	}
+	if v := envTrim("AGENT_STACK_CLEANUP_SWEEP_FOLLOW_UPS"); v != "" {
+		p.Cleanup.SweepFollowUps = v
 	}
 	if v := envTrim("AGENT_STACK_FINAL_PR_CLOSES_ISSUES"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {

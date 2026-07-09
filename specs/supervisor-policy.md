@@ -44,6 +44,7 @@ cleanup:
   on_stack_complete: prune              # prune | none
   include_remote: false                 # include remote in cleanup
   final_pr_closes_issues: true          # final PR closes the linked issues
+  sweep_follow_ups: verify_and_close    # verify_and_close | dedupe_only | off
 final_review:
   provider: codex           # final-validation reviewer provider (default codex)
   model: ""                 # reviewer model override (optional)
@@ -76,6 +77,7 @@ providers:
 | `cleanup.on_stack_complete` | `prune` | |
 | `cleanup.include_remote` | `false` | |
 | `cleanup.final_pr_closes_issues` | `true` | |
+| `cleanup.sweep_follow_ups` | `verify_and_close` | end-of-run follow-up sweep (#219): `verify_and_close` \| `dedupe_only` \| `off` |
 | `final_review.provider` | `codex` | final-validation reviewer provider |
 | `final_review.model` / `final_review.timeout` | empty | optional reviewer overrides |
 | `final_review.failover` | empty | ordered failover providers (issue #173) |
@@ -86,6 +88,32 @@ providers:
 
 The `cleanup` block is **schema + defaults only** in this ticket; execution
 lands with the supervise-daemon ticket.
+
+## End-of-run follow-up sweep (issue #219)
+
+`cleanup.sweep_follow_ups` gates the automated end-of-run sweep & cleanup phase.
+When every core node has merged to the feature branch (ready for final
+validation), the supervisor runs the sweep **before** final validation opens the
+final PR, so the PR body can cite the verified-remaining backlog:
+
+- **`verify_and_close`** (default): dedupe re-filed duplicate follow-ups
+  (consolidate to the lowest-numbered issue, close the rest with a
+  `duplicate of #N` comment), then re-verify each surviving follow-up against the
+  **merged** code using the final-review provider and auto-close the ones already
+  addressed by a later iteration (citing the merged fix). Genuinely-open items
+  stay open. Uncertain re-verifies keep the follow-up open (never auto-close).
+- **`dedupe_only`**: consolidate duplicates but never re-verify or auto-close.
+- **`off`**: no sweep.
+
+The sweep is **fail-open** (a GitHub error escalates but never blocks stack
+completion) and **idempotent** (runs exactly once per stack, guarded by the
+persisted `stack.sweep` marker and an audit key). Its outcome is recorded as an
+`IssueStackSweepReport` on the stack (`closed_fixed` / `closed_dup` / `remaining`
+counts + the remaining list) and summarized in a `follow_up_sweep` audit event.
+The dedup key is the strengthened `FollowUpSweepSignature` — it normalizes the
+finding text (lowercasing, stripping punctuation, dropping issue refs, bare
+numbers and iteration tokens) so near-identical findings re-filed across review
+iterations collapse to one key.
 
 ## Multi-account credential pools (issue #203)
 
@@ -214,6 +242,7 @@ working and map onto policy fields:
 | `AGENT_STACK_CLEANUP_ON_STACK_COMPLETE` | `cleanup.on_stack_complete` |
 | `AGENT_STACK_CLEANUP_INCLUDE_REMOTE` | `cleanup.include_remote` |
 | `AGENT_STACK_FINAL_PR_CLOSES_ISSUES` | `cleanup.final_pr_closes_issues` |
+| `AGENT_STACK_CLEANUP_SWEEP_FOLLOW_UPS` | `cleanup.sweep_follow_ups` |
 
 ## Owning-path table
 

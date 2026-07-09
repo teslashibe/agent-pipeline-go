@@ -32,6 +32,9 @@ type (
 	IssueStackFinalPullRequest  = pipeline.IssueStackFinalPullRequest
 	IssueStackFinalValidation   = pipeline.IssueStackFinalValidation
 	IssueStackFollowUpIssue     = pipeline.IssueStackFollowUpIssue
+	IssueStackSweepReport       = pipeline.IssueStackSweepReport
+	IssueStackSweepClosure      = pipeline.IssueStackSweepClosure
+	IssueStackSweepFollowUp     = pipeline.IssueStackSweepFollowUp
 	IssueStackEscalationState   = pipeline.IssueStackEscalationState
 	SupervisorEscalationPolicy  = pipeline.SupervisorEscalationPolicy
 	SupervisorCleanupPolicy     = pipeline.SupervisorCleanupPolicy
@@ -88,6 +91,7 @@ const (
 	IssueStackAuditEscalation           = pipeline.IssueStackAuditEscalation
 	IssueStackAuditEscalationCleared    = pipeline.IssueStackAuditEscalationCleared
 	IssueStackAuditCleanup              = pipeline.IssueStackAuditCleanup
+	IssueStackAuditSweep                = pipeline.IssueStackAuditSweep
 	IssueStackAuditFinalValidation      = pipeline.IssueStackAuditFinalValidation
 	IssueStackAuditFollowUpIssue        = pipeline.IssueStackAuditFollowUpIssue
 	IssueStackAuditManualMergeRecovery  = pipeline.IssueStackAuditManualMergeRecovery
@@ -142,6 +146,10 @@ const (
 	IssueStackNodeRunning               = pipeline.IssueStackNodeRunning
 	SupervisorCleanupDeleteRemoteBranch = pipeline.SupervisorCleanupDeleteRemoteBranch
 	SupervisorCleanupPrune              = pipeline.SupervisorCleanupPrune
+
+	SupervisorSweepFollowUpsVerifyAndClose = pipeline.SupervisorSweepFollowUpsVerifyAndClose
+	SupervisorSweepFollowUpsDedupeOnly     = pipeline.SupervisorSweepFollowUpsDedupeOnly
+	SupervisorSweepFollowUpsOff            = pipeline.SupervisorSweepFollowUpsOff
 	IssueStackStatusBlocked             = pipeline.IssueStackStatusBlocked
 	IssueStackStatusCancelled           = pipeline.IssueStackStatusCancelled
 	IssueStackStatusCompleted           = pipeline.IssueStackStatusCompleted
@@ -257,6 +265,8 @@ var (
 	uniqueSortedStrings             = pipeline.UniqueSortedStrings
 	updateIssueStackStatus          = pipeline.UpdateIssueStackStatus
 	upsertIssueStackFollowUp        = pipeline.UpsertIssueStackFollowUp
+	followUpSweepSignature          = pipeline.FollowUpSweepSignature
+	normalizeSweepFollowUps         = pipeline.NormalizeSweepFollowUps
 	writeBullets                    = pipeline.WriteBullets
 	writeCheckboxes                 = pipeline.WriteCheckboxes
 	runFinalGitOutput               = pipeline.RunFinalGitOutput

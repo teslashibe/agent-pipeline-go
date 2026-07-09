@@ -191,6 +191,9 @@ func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, ti
 		RemoveWorktree:            strings.EqualFold(os.Getenv("AGENT_REMOVE_WORKTREE"), "true"),
 		AutoCommitProviderChanges: strings.EqualFold(os.Getenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES"), "true"),
 		DeferredACs:               strings.TrimSpace(os.Getenv("AGENT_STACK_DEFERRED_ACS")),
+		// End-of-run follow-up sweep re-verify (#219) reuses the final-review
+		// timeout class and provider precedence (resolved per-stack from policy).
+		FollowUpReVerifier: ProviderFollowUpReVerifier{RepoDir: repoDir, StageTimeout: timeouts.FinalReview},
 	}
 }
 

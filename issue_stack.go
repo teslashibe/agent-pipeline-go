@@ -68,6 +68,7 @@ const (
 	IssueStackAuditEscalation          = "escalation"
 	IssueStackAuditEscalationCleared   = "escalation_cleared"
 	IssueStackAuditCleanup             = "cleanup"
+	IssueStackAuditSweep               = "follow_up_sweep"
 )
 
 // IssueStackActorOperator is the audit actor stamped on operator-driven
@@ -128,6 +129,122 @@ type IssueStack struct {
 	// Escalation tracks blocked-tick counting and outward GitHub escalation
 	// state. It is persisted so deduplication survives process restarts.
 	Escalation *IssueStackEscalationState `json:"escalation,omitempty"`
+	// Sweep records the outcome of the end-of-run follow-up sweep (#219):
+	// duplicate/already-fixed follow-ups closed and the verified-remaining
+	// backlog. It is persisted so the final PR body and audit can cite it and
+	// so the sweep runs exactly once.
+	Sweep *IssueStackSweepReport `json:"sweep,omitempty"`
+}
+
+// IssueStackSweepReport is the outcome of the end-of-run follow-up sweep &
+// cleanup phase (#219): duplicates consolidated, already-fixed follow-ups
+// auto-closed against the merged feature branch, and the verified-remaining
+// backlog a human still needs to triage.
+type IssueStackSweepReport struct {
+	Mode        string                    `json:"mode,omitempty"`
+	RanAt       time.Time                 `json:"ran_at,omitempty"`
+	ClosedFixed []IssueStackSweepClosure  `json:"closed_fixed,omitempty"`
+	ClosedDup   []IssueStackSweepClosure  `json:"closed_dup,omitempty"`
+	Remaining   []IssueStackSweepFollowUp `json:"remaining,omitempty"`
+}
+
+// IssueStackSweepClosure records a follow-up issue the sweep closed, either as a
+// duplicate of a canonical issue or because the finding was verified as already
+// addressed in the merged code.
+type IssueStackSweepClosure struct {
+	IssueNumber    int    `json:"issue_number"`
+	Title          string `json:"title,omitempty"`
+	URL            string `json:"url,omitempty"`
+	Signature      string `json:"signature,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	CanonicalIssue int    `json:"canonical_issue,omitempty"`
+}
+
+// IssueStackSweepFollowUp is a follow-up that survived the sweep (a genuine,
+// verified-still-open item) and belongs in the human backlog / final PR summary.
+type IssueStackSweepFollowUp struct {
+	IssueNumber int    `json:"issue_number"`
+	Title       string `json:"title,omitempty"`
+	URL         string `json:"url,omitempty"`
+	Signature   string `json:"signature,omitempty"`
+}
+
+// ClosedFixedCount / ClosedDupCount / RemainingCount are the headline counts a
+// sweep report exposes for the audit line and Slack surface.
+func (r *IssueStackSweepReport) ClosedFixedCount() int {
+	if r == nil {
+		return 0
+	}
+	return len(r.ClosedFixed)
+}
+
+func (r *IssueStackSweepReport) ClosedDupCount() int {
+	if r == nil {
+		return 0
+	}
+	return len(r.ClosedDup)
+}
+
+func (r *IssueStackSweepReport) RemainingCount() int {
+	if r == nil {
+		return 0
+	}
+	return len(r.Remaining)
+}
+
+// FollowUpSweepSignature is the strengthened cross-iteration dedup key for a
+// follow-up issue. Unlike the per-issue reservation signature (which embeds the
+// source issue number so re-filed iterations of the SAME finding still hash
+// apart), it normalizes only the finding/AC text — lowercasing, stripping
+// punctuation, dropping iteration-specific tokens (issue refs, bare numbers,
+// "iteration N") and collapsing whitespace — so near-identical findings filed
+// across review iterations collapse to one key (#219). Empty title -> "".
+func FollowUpSweepSignature(title string) string {
+	normalized := normalizeFollowUpSweepText(title)
+	if normalized == "" {
+		return ""
+	}
+	sum := sha1.Sum([]byte(normalized))
+	return fmt.Sprintf("follow-up-sweep:%x", sum[:8])
+}
+
+// normalizeFollowUpSweepText aggressively normalizes finding text so that
+// re-filed iterations of the same finding (which differ only in an issue
+// reference, iteration counter, or punctuation) collapse to one signature.
+func normalizeFollowUpSweepText(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	// Drop a leading "final validation:" prefix the final-review follow-ups add.
+	value = strings.TrimSpace(strings.TrimPrefix(value, "final validation:"))
+	words := strings.Fields(value)
+	kept := make([]string, 0, len(words))
+	for _, w := range words {
+		w = strings.Trim(w, " \t\n\r.,;:!?()[]{}\"'`#-")
+		if w == "" {
+			continue
+		}
+		// Drop iteration-specific tokens: issue refs (#123, gh-123), bare
+		// numbers, and the word "iteration".
+		if w == "iteration" {
+			continue
+		}
+		if isAllDigits(w) {
+			continue
+		}
+		kept = append(kept, w)
+	}
+	return strings.Join(kept, " ")
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 type IssueStackSupervisorPolicy struct {
