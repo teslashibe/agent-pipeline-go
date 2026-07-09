@@ -24,6 +24,8 @@ func clearPolicyEnv(t *testing.T) {
 		"AGENT_STACK_FINAL_REVIEW_PROVIDER", "AGENT_STACK_FINAL_REVIEW_MODEL",
 		"AGENT_STACK_FINAL_REVIEW_TIMEOUT", "AGENT_STACK_FINAL_REVIEW_FAILOVER",
 		"AGENT_STACK_PROVIDERS_FAILOVER", "AGENT_STACK_ON_SESSION_LIMIT",
+		"AGENT_STACK_WORKER_START_TIMEOUT_SECONDS", "AGENT_STACK_WORKER_START_MAX_ATTEMPTS",
+		"AGENT_STACK_REBASE_REFIX_MAX_ATTEMPTS",
 	} {
 		t.Setenv(k, "")
 	}
@@ -69,6 +71,63 @@ func TestDefaultSupervisorPolicy(t *testing.T) {
 	}
 	if p.Providers.OnSessionLimit != DefaultOnSessionLimit {
 		t.Errorf("providers.on_session_limit default = %q, want %q", p.Providers.OnSessionLimit, DefaultOnSessionLimit)
+	}
+	// rebase_refix.max_attempts defaults to the bounded cap (#206).
+	if p.RebaseRefix.MaxAttempts != DefaultRebaseRefixMaxAttempts {
+		t.Errorf("rebase_refix.max_attempts default = %d, want %d", p.RebaseRefix.MaxAttempts, DefaultRebaseRefixMaxAttempts)
+	}
+}
+
+func TestSupervisorPolicyRebaseRefixFileAndEnv(t *testing.T) {
+	clearPolicyEnv(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.yaml")
+	if err := os.WriteFile(path, []byte("rebase_refix:\n  max_attempts: 5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ResolveSupervisorPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.RebaseRefix.MaxAttempts != 5 {
+		t.Fatalf("rebase_refix.max_attempts from file = %d, want 5", p.RebaseRefix.MaxAttempts)
+	}
+	// Env overlay wins over the file.
+	t.Setenv("AGENT_STACK_REBASE_REFIX_MAX_ATTEMPTS", "7")
+	p, err = ResolveSupervisorPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.RebaseRefix.MaxAttempts != 7 {
+		t.Fatalf("rebase_refix.max_attempts from env = %d, want 7", p.RebaseRefix.MaxAttempts)
+	}
+}
+
+// TestSupervisorPolicyWorkerStartTimeoutDefaultsAndEnv covers the #205 worker-start
+// timeout class: Normalize applies the generous default and its retry cap, and the
+// env overrides win over the default.
+func TestSupervisorPolicyWorkerStartTimeoutDefaultsAndEnv(t *testing.T) {
+	clearPolicyEnv(t)
+
+	p := DefaultSupervisorPolicy()
+	if p.Timeouts.WorkerStartSeconds != DefaultSupervisorWorkerStartSeconds {
+		t.Errorf("timeouts.worker_start_seconds default = %d, want %d", p.Timeouts.WorkerStartSeconds, DefaultSupervisorWorkerStartSeconds)
+	}
+	if p.Timeouts.WorkerStartMaxAttempts != DefaultSupervisorWorkerStartMaxAttempts {
+		t.Errorf("timeouts.worker_start_max_attempts default = %d, want %d", p.Timeouts.WorkerStartMaxAttempts, DefaultSupervisorWorkerStartMaxAttempts)
+	}
+
+	t.Setenv("AGENT_STACK_WORKER_START_TIMEOUT_SECONDS", "720")
+	t.Setenv("AGENT_STACK_WORKER_START_MAX_ATTEMPTS", "6")
+	resolved, err := ResolveSupervisorPolicy("")
+	if err != nil {
+		t.Fatalf("ResolveSupervisorPolicy: %v", err)
+	}
+	if resolved.Timeouts.WorkerStartSeconds != 720 {
+		t.Errorf("env worker_start_seconds = %d, want 720", resolved.Timeouts.WorkerStartSeconds)
+	}
+	if resolved.Timeouts.WorkerStartMaxAttempts != 6 {
+		t.Errorf("env worker_start_max_attempts = %d, want 6", resolved.Timeouts.WorkerStartMaxAttempts)
 	}
 }
 

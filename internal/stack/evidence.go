@@ -104,10 +104,11 @@ func parseIssueStackPREvidence(out string) (*IssueStackPREvidence, error) {
 	ev := &IssueStackPREvidence{
 		Number: raw.Number, URL: raw.URL, BaseBranch: raw.BaseRefName, HeadBranch: raw.HeadRefName,
 		State: raw.State, Merged: raw.MergedAt != nil || strings.EqualFold(raw.State, "merged"),
-		ReviewPresent: strings.TrimSpace(raw.ReviewDecision) != "",
-		ReviewAllMet:  strings.EqualFold(raw.ReviewDecision, "APPROVED"),
-		Approved:      strings.EqualFold(raw.ReviewDecision, "APPROVED"),
-		BranchFresh:   !strings.EqualFold(raw.MergeState, "BEHIND") && !strings.EqualFold(raw.MergeState, "DIRTY") && !strings.EqualFold(raw.MergeState, "UNKNOWN"),
+		ReviewPresent:    strings.TrimSpace(raw.ReviewDecision) != "",
+		ReviewAllMet:     strings.EqualFold(raw.ReviewDecision, "APPROVED"),
+		Approved:         strings.EqualFold(raw.ReviewDecision, "APPROVED"),
+		BranchFresh:      !strings.EqualFold(raw.MergeState, "BEHIND") && !strings.EqualFold(raw.MergeState, "DIRTY") && !strings.EqualFold(raw.MergeState, "UNKNOWN"),
+		MergeStateStatus: strings.ToUpper(strings.TrimSpace(raw.MergeState)),
 	}
 	if len(raw.Commits) > 0 {
 		ev.MergeSHA = raw.Commits[len(raw.Commits)-1].OID

@@ -16,10 +16,29 @@ type WorkerStarterConfig struct {
 }
 
 // StartWorker starts the detached worker for a pipeline ID.
+//
+// The launch is genuinely fire-and-launch: it forks/execs the detached
+// agent-mcp-worker and returns as soon as the child is running. All the slow
+// synchronous work (git worktree creation, fetch/ref setup on a large repo)
+// happens inside the spawned worker process, not here, so the caller's context
+// deadline never gates that setup.
+//
+// The child is deliberately NOT bound to ctx via exec.CommandContext: the worker
+// must outlive the supervisor tick / start-scoped context that launched it.
+// exec.CommandContext would kill the child when that context is later cancelled
+// (and its cancellation goroutine could even signal a reused PID after Release),
+// which is exactly how a slow-but-viable worker got permanently killed under the
+// short reconcile-tick deadline (#205). ctx is honored only to abort the launch
+// itself if it is already cancelled before fork/exec.
 func StartWorker(ctx context.Context, pipelineID string, resume bool, cfg WorkerStarterConfig) error {
 	pipelineID = strings.TrimSpace(pipelineID)
 	if pipelineID == "" {
 		return fmt.Errorf("start worker: pipeline ID is required")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("start worker: %w", err)
+		}
 	}
 	bin, err := WorkerBin(cfg.WorkerBin)
 	if err != nil {
@@ -29,7 +48,7 @@ func StartWorker(ctx context.Context, pipelineID string, resume bool, cfg Worker
 	if resume {
 		args = append(args, "-resume")
 	}
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := exec.Command(bin, args...)
 	if len(cfg.Env) > 0 {
 		cmd.Env = append(os.Environ(), cfg.Env...)
 	}

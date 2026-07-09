@@ -326,3 +326,104 @@ func (f *fakeReviewAgent) Run(_ context.Context, prompt string, _ string, _ ...c
 	}
 	return codegen.Result{Output: out, ExitCode: 0}, err
 }
+
+// fakeExitAgent returns a fixed exit code / output / error so runAgentStageOnce
+// can be driven with an opaque non-zero exit (the auth/quota case in #212).
+type fakeExitAgent struct {
+	output   string
+	exitCode int
+	err      error
+}
+
+func (f *fakeExitAgent) Name() string { return "fake-exit" }
+
+func (f *fakeExitAgent) Run(_ context.Context, _ string, _ string, _ ...codegen.RunOption) (codegen.Result, error) {
+	return codegen.Result{Output: f.output, ExitCode: f.exitCode}, f.err
+}
+
+// withProbeProviderAuth swaps the package-level auth-probe seam for the duration
+// of a test and restores it afterward.
+func withProbeProviderAuth(t *testing.T, fn func(context.Context, Provider) (*AuthStatus, error)) {
+	t.Helper()
+	orig := probeProviderAuth
+	probeProviderAuth = fn
+	t.Cleanup(func() { probeProviderAuth = orig })
+}
+
+// TestRunAgentStageOnceProbesAuthOnOpaqueExit covers AC1: an opaque non-zero
+// exit whose auth probe reports the CLI logged out classifies as
+// ErrProviderAuthExhausted (ClassProviderAuth) rather than a generic transient.
+func TestRunAgentStageOnceProbesAuthOnOpaqueExit(t *testing.T) {
+	withProbeProviderAuth(t, func(_ context.Context, p Provider) (*AuthStatus, error) {
+		return &AuthStatus{Provider: p, LoggedIn: false, Detail: "claude: not logged in"}, nil
+	})
+
+	cfg := PipelineConfig{Provider: ProviderClaude}
+	agent := &fakeExitAgent{output: "exit status 1", exitCode: 1}
+	_, err := runAgentStageOnce(context.Background(), cfg, agent, "code", t.TempDir(), "prompt")
+	if !errors.Is(err, ErrProviderAuthExhausted) {
+		t.Fatalf("err = %v, want ErrProviderAuthExhausted", err)
+	}
+	if ClassifyError(err) != ClassProviderAuth {
+		t.Fatalf("class = %v, want ClassProviderAuth", ClassifyError(err))
+	}
+	if ClassifyError(err).Retryable() {
+		t.Fatalf("ClassProviderAuth must be non-retryable")
+	}
+}
+
+// TestRunAgentStageOnceProbesAuthOnGenericError covers the err!=nil branch: a
+// generic (non-limit) error with a logged-out probe also classifies as
+// auth-exhausted.
+func TestRunAgentStageOnceProbesAuthOnGenericError(t *testing.T) {
+	withProbeProviderAuth(t, func(_ context.Context, p Provider) (*AuthStatus, error) {
+		return &AuthStatus{Provider: p, LoggedIn: false, Detail: "not authenticated"}, nil
+	})
+
+	cfg := PipelineConfig{Provider: ProviderClaude}
+	agent := &fakeExitAgent{output: "boom", exitCode: 0, err: errors.New("exit status 1")}
+	_, err := runAgentStageOnce(context.Background(), cfg, agent, "code", t.TempDir(), "prompt")
+	if !errors.Is(err, ErrProviderAuthExhausted) {
+		t.Fatalf("err = %v, want ErrProviderAuthExhausted", err)
+	}
+}
+
+// TestRunAgentStageOnceHealthyAuthStaysTransient is the control case: an opaque
+// exit-1 with a healthy (logged-in) probe stays a plain transient error so a
+// genuine blip still retries.
+func TestRunAgentStageOnceHealthyAuthStaysTransient(t *testing.T) {
+	withProbeProviderAuth(t, func(_ context.Context, p Provider) (*AuthStatus, error) {
+		return &AuthStatus{Provider: p, LoggedIn: true, Detail: "logged in"}, nil
+	})
+
+	cfg := PipelineConfig{Provider: ProviderClaude}
+	agent := &fakeExitAgent{output: "transient crash", exitCode: 1}
+	_, err := runAgentStageOnce(context.Background(), cfg, agent, "code", t.TempDir(), "prompt")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if errors.Is(err, ErrProviderAuthExhausted) {
+		t.Fatalf("healthy auth must not classify as auth-exhausted: %v", err)
+	}
+	if ClassifyError(err) != ClassTransient {
+		t.Fatalf("class = %v, want ClassTransient", ClassifyError(err))
+	}
+}
+
+// TestRunAgentStageOnceProbeErrorStaysTransient confirms a probe that itself
+// errors (auth check unavailable) does not over-claim auth exhaustion.
+func TestRunAgentStageOnceProbeErrorStaysTransient(t *testing.T) {
+	withProbeProviderAuth(t, func(_ context.Context, _ Provider) (*AuthStatus, error) {
+		return nil, errors.New("auth probe unavailable")
+	})
+
+	cfg := PipelineConfig{Provider: ProviderClaude}
+	agent := &fakeExitAgent{output: "exit status 1", exitCode: 1}
+	_, err := runAgentStageOnce(context.Background(), cfg, agent, "code", t.TempDir(), "prompt")
+	if errors.Is(err, ErrProviderAuthExhausted) {
+		t.Fatalf("probe error must not classify as auth-exhausted: %v", err)
+	}
+	if ClassifyError(err) != ClassTransient {
+		t.Fatalf("class = %v, want ClassTransient", ClassifyError(err))
+	}
+}

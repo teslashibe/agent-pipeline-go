@@ -21,6 +21,13 @@ const (
 	// which can take 5+ minutes for a large diff. It must never be sized to a
 	// reconcile tick or the review is SIGKILLed mid-run (#172).
 	DefaultIssueStackFinalReviewTimeout = 30 * time.Minute
+	// DefaultIssueStackWorkerStartTimeout bounds a single worker-start launch. It
+	// is generous (5m) so worktree creation / fetch-ref setup on a large repo is
+	// never killed by the short reconcile-tick deadline (#205).
+	DefaultIssueStackWorkerStartTimeout = 5 * time.Minute
+	// DefaultIssueStackWorkerStartMaxAttempts caps consecutive worker-start
+	// timeouts for a node before it escalates (#205).
+	DefaultIssueStackWorkerStartMaxAttempts = 3
 )
 
 type IssueStackStore interface {
@@ -80,6 +87,9 @@ type IssueStackService struct {
 	Timeout            time.Duration
 	StageTimeout       time.Duration
 	FinalReviewTimeout time.Duration
+	// WorkerStartTimeout bounds a single worker-start launch as its own class,
+	// detached from the reconcile-tick deadline (#205).
+	WorkerStartTimeout time.Duration
 }
 
 type IssueStackSubmitRequest struct {
@@ -443,6 +453,12 @@ type issueStackTimeouts struct {
 	Tick        time.Duration
 	Stage       time.Duration
 	FinalReview time.Duration
+	// WorkerStart bounds a single worker-start launch, detached from the tick
+	// deadline (#205).
+	WorkerStart time.Duration
+	// WorkerStartMaxAttempts caps consecutive worker-start timeouts for a node
+	// before escalation (#205).
+	WorkerStartMaxAttempts int
 }
 
 // timeouts resolves the per-class timeouts with a three-layer precedence:
@@ -451,7 +467,7 @@ type issueStackTimeouts struct {
 // defaults. Threading the persisted policy here is what makes
 // SupervisorPolicy.Timeouts a live override rather than dead config (#172).
 func (s IssueStackService) timeouts(stack *IssueStack) issueStackTimeouts {
-	t := issueStackTimeouts{Tick: s.Timeout, Stage: s.StageTimeout, FinalReview: s.FinalReviewTimeout}
+	t := issueStackTimeouts{Tick: s.Timeout, Stage: s.StageTimeout, FinalReview: s.FinalReviewTimeout, WorkerStart: s.WorkerStartTimeout}
 	if stack != nil {
 		pol := stack.Supervisor.Policy.Timeouts
 		if t.Tick <= 0 && pol.TickSeconds > 0 {
@@ -463,6 +479,12 @@ func (s IssueStackService) timeouts(stack *IssueStack) issueStackTimeouts {
 		if t.FinalReview <= 0 && pol.FinalReviewSeconds > 0 {
 			t.FinalReview = time.Duration(pol.FinalReviewSeconds) * time.Second
 		}
+		if t.WorkerStart <= 0 && pol.WorkerStartSeconds > 0 {
+			t.WorkerStart = time.Duration(pol.WorkerStartSeconds) * time.Second
+		}
+		if t.WorkerStartMaxAttempts <= 0 && pol.WorkerStartMaxAttempts > 0 {
+			t.WorkerStartMaxAttempts = pol.WorkerStartMaxAttempts
+		}
 	}
 	if t.Tick <= 0 {
 		t.Tick = DefaultIssueStackTimeout
@@ -472,6 +494,12 @@ func (s IssueStackService) timeouts(stack *IssueStack) issueStackTimeouts {
 	}
 	if t.FinalReview <= 0 {
 		t.FinalReview = DefaultIssueStackFinalReviewTimeout
+	}
+	if t.WorkerStart <= 0 {
+		t.WorkerStart = DefaultIssueStackWorkerStartTimeout
+	}
+	if t.WorkerStartMaxAttempts <= 0 {
+		t.WorkerStartMaxAttempts = DefaultIssueStackWorkerStartMaxAttempts
 	}
 	return t
 }
