@@ -236,6 +236,17 @@ child pipeline configs persist the auto-commit handoff fallback.
 Expected state: each node advances to a child PR merged into the feature branch;
 reconcile eventually opens final validation.
 
+Timeout classes: long operations are bounded independently of the reconcile tick
+(env wins over `supervisor.timeouts.*` policy): `AGENT_STACK_TIMEOUT_SECONDS`
+(tick, 5s), `AGENT_STACK_STAGE_TIMEOUT_SECONDS` (stage, 30m),
+`AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS` (final review, 30m), and
+`AGENT_STACK_WORKER_START_TIMEOUT_SECONDS` (worker start, 5m — covers git worktree
+creation on a large repo). A worker-start that times out no longer permanently
+stalls a node: the supervisor bumps `start_attempts` and retries on the next tick,
+escalating only after `AGENT_STACK_WORKER_START_MAX_ATTEMPTS` (default 3) with the
+reason `worker start timed out after N attempts`. If you see that message you no
+longer need to hand-start `agent-mcp-worker`; treat it as a genuine start fault.
+
 Recovery: if reconcile reports a blocked or `manual_review` node, inspect the
 state. For a code/fix handoff that was later committed and pushed, run
 `bin/agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>

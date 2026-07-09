@@ -110,6 +110,16 @@ type IssueStackSupervisor struct {
 	// from this deadline (detached from the tick-bounded ctx) so a tick-sized
 	// global timeout cannot SIGKILL a multi-minute review (#172).
 	FinalReviewTimeout time.Duration
+	// WorkerStartTimeout bounds a single worker-start launch as its own timeout
+	// class. Every StartWorker/StartPipeline call runs under workerStartContext
+	// derived from this deadline (detached from the tick-bounded ctx) so normal
+	// worktree creation on a large repo is never killed by a short reconcile tick
+	// (#205).
+	WorkerStartTimeout time.Duration
+	// WorkerStartMaxAttempts caps consecutive worker-start timeouts for a node
+	// before it escalates instead of re-failing under the same deadline forever
+	// (#205).
+	WorkerStartMaxAttempts int
 
 	// DeferredACs is the review.deferred_acs policy ("allow"|"block") threaded
 	// into every stack-node pipeline config so the stack supervisor surface honors
@@ -176,16 +186,18 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	}
 
 	s.recordDependencyBlockedAudit(stack, now)
-	s.refreshNodes(ctx, stack, &report, now)
+	s.refreshNodes(ctx, parentCtx, stack, &report, now)
 	if err := s.recoverManuallyMergedPRs(ctx, stack, &report, now); err != nil {
 		return IssueStackReconcileResult{}, err
 	}
 	s.unblockRecoveredDependents(stack, &report, now)
 	s.propagateBlockedDependents(stack, &report, now)
-	if err := s.recoverRuns(ctx, stack, &report, now); err != nil {
+	// parentCtx (not the tick-bounded ctx): worker-start launches derive their own
+	// worker-start timeout class and must not inherit the short tick deadline (#205).
+	if err := s.recoverRuns(ctx, parentCtx, stack, &report, now); err != nil {
 		return IssueStackReconcileResult{}, err
 	}
-	if err := s.runOperator(ctx, stack, &report, now); err != nil {
+	if err := s.runOperator(ctx, parentCtx, stack, &report, now); err != nil {
 		return IssueStackReconcileResult{}, err
 	}
 	if err := s.mergeReadyNodes(ctx, stack, &report, now); err != nil {
@@ -206,7 +218,7 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	s.propagateBlockedDependents(stack, &report, now)
 	updateIssueStackStatus(stack, now)
 	if stack.Status != IssueStackStatusCompleted && stack.Status != IssueStackStatusFailed && stack.Status != IssueStackStatusCancelled {
-		if err := s.startRunnable(ctx, stack, &report, now); err != nil {
+		if err := s.startRunnable(ctx, parentCtx, stack, &report, now); err != nil {
 			return IssueStackReconcileResult{}, err
 		}
 	}
@@ -232,6 +244,10 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 }
 
 func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID string) (IssueStackReconcileResult, error) {
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	ctx, cancel := s.boundedContext(ctx)
 	defer cancel()
 	if s.Store == nil {
@@ -255,7 +271,7 @@ func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID st
 	if !ok {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorNotFound, fmt.Sprintf("pipeline state for node %s not found", node.ID), nil)
 	}
-	if ok, reason, err := s.recoverVerifiedHandoff(ctx, stack, node, st, &report, now, true); err != nil {
+	if ok, reason, err := s.recoverVerifiedHandoff(ctx, parentCtx, stack, node, st, &report, now, true); err != nil {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "handoff recovery verification failed", err)
 	} else if !ok {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorValidationFailed, reason, nil)
@@ -310,6 +326,70 @@ func (s IssueStackSupervisor) finalReviewContext(ctx context.Context) (context.C
 	return context.WithTimeout(ctx, timeout)
 }
 
+// workerStartContext derives a context bounded by the worker-start timeout class.
+// Callers pass the parent context (operator cancellation / process shutdown but
+// NOT the reconcile tick deadline), so a worker launch inherits cancellation yet
+// the short tick deadline can never cut its worktree/fetch setup short (#205).
+func (s IssueStackSupervisor) workerStartContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := s.WorkerStartTimeout
+	if timeout <= 0 {
+		timeout = DefaultIssueStackWorkerStartTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+// startWorkerDetached launches (or resumes) a node's worker under the
+// worker-start timeout class derived from parentCtx, never the tick-bounded ctx,
+// so slow worktree/fetch setup on a large repo is not killed by a short reconcile
+// tick (#205). The child is detached from the context lifetime inside StartWorker,
+// so cancelling the derived context after this returns cannot kill the worker.
+func (s IssueStackSupervisor) startWorkerDetached(parentCtx context.Context, pipelineID string, resume bool) error {
+	if s.WorkerStarter == nil {
+		return errors.New("worker starter is required")
+	}
+	startCtx, cancel := s.workerStartContext(parentCtx)
+	defer cancel()
+	return s.WorkerStarter.StartWorker(startCtx, pipelineID, resume)
+}
+
+// workerStartMaxAttempts is the per-node worker-start retry cap: the supervisor
+// field wins, then the built-in default. Once a node's StartAttempts reaches it,
+// a persistent start timeout escalates instead of retrying forever (#205).
+func (s IssueStackSupervisor) workerStartMaxAttempts() int {
+	if s.WorkerStartMaxAttempts > 0 {
+		return s.WorkerStartMaxAttempts
+	}
+	return DefaultIssueStackWorkerStartMaxAttempts
+}
+
+// isWorkerStartTimeoutError reports whether a worker-start error is a transient
+// timeout (context deadline exceeded) rather than a deterministic fault such as a
+// missing worker binary — only the former is retried/self-healed (#205).
+func isWorkerStartTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	return isTransientStartTimeoutReason(err.Error())
+}
+
+// isTransientStartTimeoutReason classifies a stored blocking reason / error text
+// as a transient worker-start timeout so it is not surfaced verbatim to
+// dependents and does not permanently block (#205).
+func isTransientStartTimeoutReason(reason string) bool {
+	r := strings.ToLower(strings.TrimSpace(reason))
+	if r == "" {
+		return false
+	}
+	return strings.Contains(r, "context deadline exceeded") ||
+		(strings.Contains(r, "start worker") && strings.Contains(r, "deadline"))
+}
+
 func (s IssueStackSupervisor) ensureFeatureBranch(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	key := auditKey(IssueStackAuditBranchVerified, "", stack.FeatureBranch)
 	if s.BranchManager == nil {
@@ -361,7 +441,7 @@ func (s IssueStackSupervisor) recordDependencyBlockedAudit(stack *IssueStack, no
 	}
 }
 
-func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) {
+func (s IssueStackSupervisor) refreshNodes(ctx, parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) {
 	if s.PipelineStore == nil {
 		return
 	}
@@ -374,7 +454,7 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 		if !ok || st == nil {
 			continue
 		}
-		if recovered, _, err := s.recoverVerifiedHandoff(ctx, stack, node, st, report, now, false); err != nil {
+		if recovered, _, err := s.recoverVerifiedHandoff(ctx, parentCtx, stack, node, st, report, now, false); err != nil {
 			s.blockNode(stack, node.ID, err.Error(), report, now)
 			continue
 		} else if recovered {

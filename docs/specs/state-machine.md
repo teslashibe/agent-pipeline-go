@@ -187,6 +187,24 @@ override (env wins over policy, policy wins over the default):
 | tick | one reconcile tick (git/gh ops, state writes) | 5s | `AGENT_STACK_TIMEOUT_SECONDS` | `timeouts.tick_seconds` |
 | stage | a provider stage of a child node | 30m | `AGENT_STACK_STAGE_TIMEOUT_SECONDS` | `timeouts.stage_seconds` |
 | final review | the final-validation QA + review | 30m (clamped ≥ 30m) | `AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS` | `timeouts.final_review_seconds` |
+| worker start | one detached `agent-mcp-worker` launch (worktree creation, fetch/ref setup) | 5m | `AGENT_STACK_WORKER_START_TIMEOUT_SECONDS` | `timeouts.worker_start_seconds` |
+
+Every `WorkerStarter.StartWorker` / `StartPipeline` launch runs under
+`IssueStackSupervisor.workerStartContext`, derived from the **parent** context with
+the worker-start deadline — never the tick-bounded reconcile context — so normal
+worktree setup on a large repo is not killed by the short tick (#205). The launch
+is fire-and-launch: `gitops.StartWorker` forks/execs the detached worker and
+returns immediately; the child is intentionally *not* bound to the context
+lifetime (no `exec.CommandContext`), so cancelling the start context after the
+launch cannot kill an already-running worker.
+
+A runnable node whose start times out is **not** permanently blocked: its
+`StartAttempts` counter is bumped and it stays pending so the next tick retries
+under a fresh start budget (self-heal). Only once `StartAttempts` reaches
+`timeouts.worker_start_max_attempts` (env `AGENT_STACK_WORKER_START_MAX_ATTEMPTS`,
+default 3) does the node escalate via the normal escalation path with the distinct
+reason `worker start timed out after N attempts`. A transient start-timeout on a
+dependency is never copied verbatim into a dependent's `blocking_reason`.
 
 `IssueStackSupervisor.reconcileFinalValidation` runs final validation under a
 context derived from the **parent** context (operator cancellation / process

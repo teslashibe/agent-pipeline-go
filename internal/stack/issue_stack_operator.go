@@ -56,7 +56,7 @@ func (s IssueStackSupervisor) operatorInvoker() OperatorInvoker {
 
 // runOperator is the reconcile stage that hands still-blocked nodes to the
 // agent operator. It is a no-op unless policy.operator.mode is advise or act.
-func (s IssueStackSupervisor) runOperator(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+func (s IssueStackSupervisor) runOperator(ctx, parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	policy := stack.Supervisor.Policy.Operator
 	mode := strings.ToLower(strings.TrimSpace(policy.Mode))
 	if mode != SupervisorOperatorModeAdvise && mode != SupervisorOperatorModeAct {
@@ -117,7 +117,7 @@ func (s IssueStackSupervisor) runOperator(ctx context.Context, stack *IssueStack
 			s.escalate(stack, node, firstNonEmptyIntake("operator declined: "+decision.Justification, "operator declined"), report, now)
 			continue
 		}
-		if err := s.executeOperatorAction(ctx, stack, node, decision, report, now); err != nil {
+		if err := s.executeOperatorAction(ctx, parentCtx, stack, node, decision, report, now); err != nil {
 			s.escalate(stack, node, fmt.Sprintf("operator action %q failed: %v", decision.Action, err), report, now)
 			continue
 		}
@@ -232,7 +232,7 @@ func (s IssueStackSupervisor) recordOperatorAdvice(stack *IssueStack, node *Issu
 // executeOperatorAction dispatches a validated, in-authority decision to the
 // matching supervisor service method and, on success, stamps exactly one audit
 // event carrying actor=operator and the justification.
-func (s IssueStackSupervisor) executeOperatorAction(ctx context.Context, stack *IssueStack, node *IssueStackNode, decision *OperatorDecision, report *SupervisorReport, now time.Time) error {
+func (s IssueStackSupervisor) executeOperatorAction(ctx, parentCtx context.Context, stack *IssueStack, node *IssueStackNode, decision *OperatorDecision, report *SupervisorReport, now time.Time) error {
 	var resulting string
 	switch decision.Action {
 	case OperatorActionRecoverManualMerge:
@@ -256,19 +256,19 @@ func (s IssueStackSupervisor) executeOperatorAction(ctx context.Context, stack *
 		if strings.TrimSpace(node.PipelineID) == "" {
 			return errors.New("node has no pipeline to resume")
 		}
-		if err := s.WorkerStarter.StartWorker(ctx, node.PipelineID, true); err != nil {
+		if err := s.startWorkerDetached(parentCtx, node.PipelineID, true); err != nil {
 			return err
 		}
 		s.setNodeRunningAfterOperator(node, now)
 		resulting = IssueStackNodeRunning
 	case OperatorActionRefreshStaleBranch:
-		if err := s.executeOperatorRefreshStaleBranch(ctx, stack, node); err != nil {
+		if err := s.executeOperatorRefreshStaleBranch(ctx, parentCtx, stack, node); err != nil {
 			return err
 		}
 		s.setNodeRunningAfterOperator(node, now)
 		resulting = IssueStackNodeRunning
 	case OperatorActionRefreshChildPR:
-		if err := s.executeOperatorRefreshChildPR(ctx, node); err != nil {
+		if err := s.executeOperatorRefreshChildPR(ctx, parentCtx, node); err != nil {
 			return err
 		}
 		s.setNodeRunningAfterOperator(node, now)
@@ -356,7 +356,7 @@ func (s IssueStackSupervisor) executeOperatorManualMerge(ctx context.Context, st
 
 // executeOperatorRefreshStaleBranch re-creates the feature branch from base and
 // resumes the node's worker (the composed service method the plan calls for).
-func (s IssueStackSupervisor) executeOperatorRefreshStaleBranch(ctx context.Context, stack *IssueStack, node *IssueStackNode) error {
+func (s IssueStackSupervisor) executeOperatorRefreshStaleBranch(ctx, parentCtx context.Context, stack *IssueStack, node *IssueStackNode) error {
 	if s.BranchManager == nil {
 		return errors.New("branch manager is required to refresh stale branch")
 	}
@@ -364,7 +364,7 @@ func (s IssueStackSupervisor) executeOperatorRefreshStaleBranch(ctx context.Cont
 		return err
 	}
 	if s.WorkerStarter != nil && strings.TrimSpace(node.PipelineID) != "" {
-		if err := s.WorkerStarter.StartWorker(ctx, node.PipelineID, true); err != nil {
+		if err := s.startWorkerDetached(parentCtx, node.PipelineID, true); err != nil {
 			return err
 		}
 	}
@@ -376,7 +376,7 @@ func (s IssueStackSupervisor) executeOperatorRefreshStaleBranch(ctx context.Cont
 // node's worker (issue #178). It recovers a merely-behind PR; a genuine content
 // conflict (DIRTY/CONFLICTING) surfaces the error, which routes the case to
 // escalation so the operator can instead file a follow-up + escalate.
-func (s IssueStackSupervisor) executeOperatorRefreshChildPR(ctx context.Context, node *IssueStackNode) error {
+func (s IssueStackSupervisor) executeOperatorRefreshChildPR(ctx, parentCtx context.Context, node *IssueStackNode) error {
 	if s.GitHub == nil {
 		return errors.New("github client is required to refresh a child PR")
 	}
@@ -387,7 +387,7 @@ func (s IssueStackSupervisor) executeOperatorRefreshChildPR(ctx context.Context,
 		return err
 	}
 	if s.WorkerStarter != nil && strings.TrimSpace(node.PipelineID) != "" {
-		if err := s.WorkerStarter.StartWorker(ctx, node.PipelineID, true); err != nil {
+		if err := s.startWorkerDetached(parentCtx, node.PipelineID, true); err != nil {
 			return err
 		}
 	}

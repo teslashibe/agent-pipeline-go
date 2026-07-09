@@ -184,10 +184,9 @@ type IssueStackNode struct {
 	Error          string                    `json:"error,omitempty"`
 	BlockingReason string                    `json:"blocking_reason,omitempty"`
 	BlockedTicks   int                       `json:"blocked_ticks,omitempty"`
+	StartAttempts  int                       `json:"start_attempts,omitempty"`
 	// RebaseRefixAttempts counts how many times the supervisor has rebased-and-
-	// refixed this node's conflicting child PR. It persists across ticks so the
-	// bounded retry cap (policy.rebase_refix.max_attempts) can trip and escalate
-	// instead of looping (#206). Reset to zero when the node merges.
+	// refixed this node's conflicting child PR (#206). Reset to zero when merged.
 	RebaseRefixAttempts int        `json:"rebase_refix_attempts,omitempty"`
 	CreatedAt           time.Time  `json:"created_at"`
 	UpdatedAt           time.Time  `json:"updated_at"`

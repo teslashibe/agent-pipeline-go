@@ -332,6 +332,14 @@ func defaultServiceFactory(stateDir string) stackService {
 			svc.FinalReviewTimeout = time.Duration(secs) * time.Second
 		}
 	}
+	// AGENT_STACK_WORKER_START_TIMEOUT_SECONDS bounds a single worker-start launch
+	// as its own class, detached from the short reconcile tick so worktree creation
+	// on a large repo is not killed by the tick deadline (#205).
+	if v := strings.TrimSpace(os.Getenv("AGENT_STACK_WORKER_START_TIMEOUT_SECONDS")); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+			svc.WorkerStartTimeout = time.Duration(secs) * time.Second
+		}
+	}
 	return svc
 }
 
