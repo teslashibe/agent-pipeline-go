@@ -308,6 +308,15 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			fail("plan", "plan agent returned empty result")
 			return
 		}
+		// Bound the plan before it is persisted so every downstream stage
+		// (code/review/fix) and buildPRContent inject a value that stays under
+		// codex's 1 MiB input limit — and so a -resume reuses the bounded plan
+		// rather than re-feeding the oversized stream that wedged #210.
+		if bounded, truncated := boundPlan(plan); truncated {
+			log.Printf("pipeline %s: bounded oversized plan from %d to %d chars to fit codex input limit",
+				state.ID, len(plan), len(bounded))
+			plan = bounded
+		}
 		store.mu.Lock()
 		state.Plan = plan
 		store.mu.Unlock()

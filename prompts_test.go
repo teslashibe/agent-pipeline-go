@@ -136,3 +136,38 @@ func TestFormatIssueCommentsForPromptTruncatesOldestFirst(t *testing.T) {
 		})
 	}
 }
+
+// TestBoundPlan verifies an oversized plan is capped below planCharBudget with a
+// marker, while an under-budget plan passes through untouched (#210).
+func TestBoundPlan(t *testing.T) {
+	small := "user story: do the thing"
+	if got, truncated := boundPlan(small); truncated || got != small {
+		t.Fatalf("small plan should pass through: truncated=%v got=%q", truncated, got)
+	}
+
+	big := strings.Repeat("x", planCharBudget+5000)
+	got, truncated := boundPlan(big)
+	if !truncated {
+		t.Fatalf("oversized plan should be truncated")
+	}
+	if len([]rune(got)) > planCharBudget+len([]rune(fmt.Sprintf(planTruncateMarker, planCharBudget))) {
+		t.Fatalf("bounded plan exceeds budget+marker: %d runes", len([]rune(got)))
+	}
+	if len(got) >= codexInputCharLimit {
+		t.Fatalf("bounded plan must be under codex input limit, got %d", len(got))
+	}
+	if !strings.Contains(got, "truncated: plan exceeded") {
+		t.Fatalf("bounded plan missing truncation marker:\n%s", got[len(got)-200:])
+	}
+}
+
+// TestBuildCodePromptWithBoundedPlan proves the bounded plan injected into the
+// code prompt keeps the whole request under codex's 1 MiB input limit (#210).
+func TestBuildCodePromptWithBoundedPlan(t *testing.T) {
+	issue := &Issue{Number: 210, Title: "big plan", Body: "body"}
+	bounded, _ := boundPlan(strings.Repeat("y", planCharBudget+10000))
+	prompt := buildCodePrompt("owner/repo", issue, bounded)
+	if len(prompt) >= codexInputCharLimit {
+		t.Fatalf("code prompt with bounded plan exceeds codex limit: %d chars", len(prompt))
+	}
+}

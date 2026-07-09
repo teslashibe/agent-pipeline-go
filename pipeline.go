@@ -98,6 +98,20 @@ const (
 	reviewStrictRetryPrefixLimit = 200
 )
 
+const (
+	// codexInputCharLimit is codex's hard input ceiling (1 MiB). A request
+	// whose prompt exceeds this is rejected on EVERY attempt with
+	// "Input exceeds the maximum length of 1048576 characters. (code -32602)",
+	// so it is a deterministic (non-retryable) failure, not a transient (#210).
+	codexInputCharLimit = 1048576
+	// planCharBudget bounds the stored plan comfortably under codexInputCharLimit
+	// so the code/review/fix stages (which inject the plan verbatim) plus their
+	// surrounding prompt scaffolding still fit. 800k matches the manual workaround
+	// that unblocked the wedged nodes in #210.
+	planCharBudget     = 800000
+	planTruncateMarker = "\n\n[truncated: plan exceeded %d-char budget to fit codex 1 MiB input limit]"
+)
+
 type ReviewOutputDiagnostics struct {
 	FailureKind string                `json:"failure_kind,omitempty"`
 	Status      string                `json:"status,omitempty"`

@@ -174,6 +174,12 @@ func isDeterministicError(msg string) bool {
 		"unsupported provider",
 		"no such file",
 		"not found",
+		// Codex rejects an over-limit prompt on every attempt with
+		// "Input exceeds the maximum length of 1048576 characters. (code -32602)".
+		// It is deterministic, so classify it permanent rather than burning 5
+		// exponential-backoff cycles over hours (#210).
+		"input exceeds the maximum length",
+		"-32602",
 	} {
 		if strings.Contains(lower, needle) {
 			return true

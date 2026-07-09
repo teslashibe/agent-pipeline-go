@@ -315,10 +315,18 @@ func runAgentStageOnce(ctx context.Context, cfg PipelineConfig, agent codegen.Ag
 		if IsRateLimitError(cfg.Provider, res.Output, err.Error()) {
 			return sr, fmt.Errorf("%w: %s", ErrRateLimited, truncate(res.Output+" "+err.Error(), 300))
 		}
-		// Otherwise unclassified (opaque exit-1 / generic error): probe provider
-		// auth so an out-of-quota / logged-out CLI is reported as its own class
-		// instead of a self-healing transient (#212).
-		return sr, classifyProviderExit(ctx, cfg.Provider, res.Output, err)
+		// Otherwise unclassified (opaque exit-1 / generic error): fold the
+		// provider's output into the surfaced error so its real message (e.g.
+		// codex's "Input exceeds the maximum length ... code -32602") is present
+		// for classification and audit instead of being masked as a bare
+		// "exit code 1" (#210), then probe provider auth so an out-of-quota /
+		// logged-out CLI is reported as its own class rather than a
+		// self-healing transient (#212).
+		surfaced := err
+		if out != "" {
+			surfaced = fmt.Errorf("%w: %s", err, truncate(out, 500))
+		}
+		return sr, classifyProviderExit(ctx, cfg.Provider, res.Output, surfaced)
 	}
 	if res.ExitCode != 0 {
 		if IsSessionLimitError(res.Output) {

@@ -42,6 +42,15 @@ Classification precedence in the default `classifyError`:
 3. `IsRateLimitError` string heuristics → rate-limit.
 4. Auth string heuristics → auth.
 5. Deterministic (bad-config/validation) string heuristics → deterministic.
+   This also covers codex's hard input-length rejection — `"input exceeds the
+   maximum length"` / `-32602` — which recurs on every attempt when a stored
+   plan exceeds codex's 1,048,576-char input ceiling, so it fails fast instead of
+   burning 5 backoff cycles (#210). The plan itself is bounded to `planCharBudget`
+   (800k chars, comfortably under `codexInputCharLimit` = 1 MiB) before it is
+   persisted in `stage_runner.go`, so the code/review/fix stages never re-feed an
+   oversized plan (including across `-resume`). The provider's real output is
+   folded into the surfaced error in `runAgentStageOnce` so the length message is
+   present for both classification and the audit rather than masked as `exit 1`.
 6. Otherwise → transient.
 
 Only `rate-limit`, `session-limit`, `transient`, and `unknown` are retried
