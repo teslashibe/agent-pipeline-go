@@ -158,7 +158,15 @@ The final integration branch **is the `FeatureBranch`** — all child PRs merge 
 it. `GitIssueStackFinalBranchPreparer.PrepareFinalBranch`
 (`issue_stack_final_branch.go:13`) fetches `origin/<branch>`, checks it out,
 **refuses to proceed on a dirty worktree**, `git reset --hard`s to the remote SHA
-if local HEAD differs, and verifies HEAD matches the remote SHA.
+if local HEAD differs, and verifies HEAD matches the remote SHA. Each of its git
+subcommands runs under a dedicated timeout class (`DefaultIssueStackPrepareTimeout`,
+5m — detached from the tick bound) and retries transient failures (`signal: killed`,
+context-deadline, stale `index.lock`) with backoff, clearing a **stale**
+`index.lock` first when an `lsof` liveness probe finds no live git holding it
+(`gitops.ClearStaleIndexLock`, worktree-aware via `git rev-parse --absolute-git-dir`).
+A transient preparer failure that survives the retries is treated as **soft** while
+member nodes still run — the supervisor records an audit note and lets the next tick
+retry rather than flipping the whole stack to `blocked` (#207).
 `reconcileFinalValidation` gates on `IssueStackReadyForFinalValidation` (all nodes
 completed + merged into the feature branch) before delegating to the final
 validator. Final phases (`issue_stack.go:53-60`): `child_nodes → final_validation
