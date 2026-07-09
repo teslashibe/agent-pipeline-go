@@ -270,6 +270,40 @@ func FetchBranchRefs(ctx context.Context, dir, branch, base string) error {
 	return nil
 }
 
+// ResetHard runs `git reset --hard <ref>` in dir, discarding local changes and
+// moving HEAD to ref. Used by the supervisor's rebase-and-refix recovery to
+// reset a conflicting child worktree to the merged feature-branch head before
+// re-running the fix stage (#206).
+func ResetHard(ctx context.Context, dir, ref string) error {
+	if strings.TrimSpace(ref) == "" {
+		return fmt.Errorf("git reset --hard: ref is required")
+	}
+	if out, err := GitRun(ctx, dir, "reset", "--hard", ref); err != nil {
+		return fmt.Errorf("git reset --hard %s: %w: %s", ref, err, out)
+	}
+	return nil
+}
+
+// MergeTreeConflicts reports whether merging head into base produces a conflict,
+// using `git merge-tree --write-tree` as a non-destructive dry run (git 2.38+).
+// git merge-tree exits non-zero when the merge conflicts; a non-zero exit whose
+// output mentions a conflict is reported as a conflict rather than an error, so
+// callers get defense-in-depth classification independent of GitHub's
+// mergeStateStatus (#206).
+func MergeTreeConflicts(ctx context.Context, dir, base, head string) (bool, error) {
+	if strings.TrimSpace(base) == "" || strings.TrimSpace(head) == "" {
+		return false, fmt.Errorf("git merge-tree: base and head are required")
+	}
+	out, err := GitRun(ctx, dir, "merge-tree", "--write-tree", base, head)
+	if err != nil {
+		if strings.Contains(strings.ToLower(out), "conflict") {
+			return true, nil
+		}
+		return false, fmt.Errorf("git merge-tree %s %s: %w: %s", base, head, err, out)
+	}
+	return strings.Contains(strings.ToLower(out), "conflict"), nil
+}
+
 // WorktreeRef is one entry from `git worktree list --porcelain`.
 type WorktreeRef struct {
 	Path   string // absolute path to the worktree directory

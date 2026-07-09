@@ -428,21 +428,40 @@ agent operator, which returns one decision the supervisor validates against
 - `refresh_stale_branch` — re-create the **feature** branch from base and resume
   the worker. Note this recreates the *feature* branch only; it does **not** touch
   a child PR and cannot resolve a child-PR content conflict.
-- `refresh_child_pr` — update/rebase a stale-or-behind **child** PR by merging its
-  base branch into its head branch (GitHub "update branch"), then resume the
-  worker. Recovers a merely-behind PR; a genuine content conflict
-  (`DIRTY`/`CONFLICTING`) fails, which escalates the case.
+- `refresh_child_pr` — update/rebase a merely **behind** **child** PR by merging
+  its base branch into its head branch (GitHub "update branch"), then resume the
+  worker. Fast-forward only; it cannot resolve a genuine content conflict.
+- `rebase_and_refix` — recover a **conflicting** (`DIRTY`/`CONFLICTING`) child PR
+  (issue #206). The supervisor resets the node's worktree to the current
+  feature-branch head (`git reset --hard refs/remotes/origin/<feature>`) and
+  **re-runs the fix stage** so the agent *regenerates* its change on the merged
+  base, then pushes. This is regeneration via the agent, **not** a textual union
+  merge in the supervisor. Bounded by `supervisor.rebase_refix.max_attempts`
+  (default `3`, env `AGENT_STACK_REBASE_REFIX_MAX_ATTEMPTS`); once a node exceeds
+  the cap the case escalates with the distinct reason
+  `rebase-and-refix exhausted after N attempts` instead of looping.
 - `file_follow_up_issue` — file a follow-up issue and hand back to a human.
 
-Eligibility (issue #178): the operator step now also acts on a node that is still
-`running` but whose PR merge gate is blocked (`merge_state=blocked` with a
-non-dependency `blocking_reason` such as "branch is stale or behind base"). Such a
-node was previously invisible to the operator and could stall forever.
+Eligibility (issue #178): the operator step also acts on a node that is still
+`running` but whose PR merge gate is blocked with a non-dependency
+`blocking_reason` such as "branch is stale or behind base". The merge gate now
+records a refined `merge_state` so status reflects what is actually happening
+(issue #206): `behind` (fast-forwardable) vs `conflicting` (needs regeneration),
+falling back to the generic `blocked` for a non-freshness block (CI, review,
+approval). All three are operator cases.
 
-Routing a stale-or-conflicting child PR: a **mechanical** stale/behind block is
-recovered with `refresh_child_pr`. A **non-mechanical** content conflict (a real
-merge conflict, e.g. `#173`) cannot be auto-rebased — the operator routes it to
-`file_follow_up_issue` + `escalate` instead.
+Routing a stale-or-conflicting child PR: a **behind** block (fast-forwardable) is
+recovered with `refresh_child_pr`. A **conflicting** block — a genuine content
+conflict, common when two parallel nodes edit the same file(s) and one merges
+first (e.g. `#1593`/`#1594`) — routes to `rebase_and_refix`, which regenerates the
+node's change on the merged base and self-heals without a human step. A conflict
+that survives the retry cap escalates.
+
+> **DAG-authoring tip:** rebase-and-refix bounds same-file contention but does not
+> eliminate it — regeneration can re-conflict if a sibling keeps editing the same
+> files. When you know two nodes co-edit the same file(s), add a dependency edge
+> so they run **serialized** rather than in parallel (a separate, up-front
+> improvement; auto-detecting co-editors is a non-goal of #206).
 
 ## Running Child Pipelines
 
