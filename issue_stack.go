@@ -50,6 +50,9 @@ const (
 	IssueStackAuditStart               = "start"
 	IssueStackAuditResume              = "resume"
 	IssueStackAuditStaleRecovery       = "stale_recovery"
+	IssueStackAuditColdRestart         = "cold_restart"
+	IssueStackAuditChildPRRefresh      = "child_pr_refresh"
+	IssueStackAuditMigrationRenumber   = "migration_renumber"
 	IssueStackAuditBlock               = "block"
 	IssueStackAuditMergeGate           = "merge_gate"
 	IssueStackAuditMerge               = "merge"
@@ -304,13 +307,17 @@ type IssueStackNode struct {
 	StartAttempts  int                       `json:"start_attempts,omitempty"`
 	// RebaseRefixAttempts counts how many times the supervisor has rebased-and-
 	// refixed this node's conflicting child PR (#206). Reset to zero when merged.
-	RebaseRefixAttempts int        `json:"rebase_refix_attempts,omitempty"`
-	CreatedAt           time.Time  `json:"created_at"`
-	UpdatedAt           time.Time  `json:"updated_at"`
-	StartedAt           *time.Time `json:"started_at,omitempty"`
-	CompletedAt         *time.Time `json:"completed_at,omitempty"`
-	FinalFollowUp       bool       `json:"final_follow_up,omitempty"`
-	FinalFindingID      string     `json:"final_finding_id,omitempty"`
+	RebaseRefixAttempts int `json:"rebase_refix_attempts,omitempty"`
+	// ColdRestarts counts bounded cold-restarts the supervisor has performed
+	// after a transient pipeline failure (codex exit 1, etc.) before escalating
+	// to human input (#209 AC1).
+	ColdRestarts   int        `json:"cold_restarts,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	StartedAt      *time.Time `json:"started_at,omitempty"`
+	CompletedAt    *time.Time `json:"completed_at,omitempty"`
+	FinalFollowUp  bool       `json:"final_follow_up,omitempty"`
+	FinalFindingID string     `json:"final_finding_id,omitempty"`
 }
 
 type IssueStackFinalValidation struct {

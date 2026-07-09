@@ -249,6 +249,13 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	if err := s.recoverRuns(ctx, parentCtx, stack, &report, now); err != nil {
 		return s.reconcileError(stack, report, err)
 	}
+	// Refresh stale/behind child PRs directly from the supervisor before handing
+	// off to the operator plane (which is a no-op unless operator mode is set), so
+	// a node stuck merge_state=behind/conflicting recovers even in operator=off
+	// runs (#209 AC3).
+	if err := s.refreshStuckChildPRs(ctx, parentCtx, stack, &report, now); err != nil {
+		return s.reconcileError(stack, report, err)
+	}
 	if err := s.runOperator(ctx, parentCtx, stack, &report, now); err != nil {
 		return s.reconcileError(stack, report, err)
 	}
@@ -626,7 +633,15 @@ func (s IssueStackSupervisor) refreshNodes(ctx, parentCtx context.Context, stack
 			stack.AppendAudit(IssueStackAuditNodeStatusChange, node.ID, "", node.Status, "blocked node refreshed from running child pipeline", now)
 		case pipelineNeedsManualReview(st):
 			s.blockNode(stack, node.ID, "manual-review/provider-output failure requires human input", report, now)
-		case st.Status == PipelineStatusFailed || st.Status == PipelineStatusCancelled:
+		case st.Status == PipelineStatusFailed:
+			// A transiently-failed node auto-resumes under a bounded budget instead of
+			// blocking until a human runs -resume (#209 AC1). Only a deterministic /
+			// budget-exhausted failure falls through to a block.
+			if s.coldRestartNode(parentCtx, stack, node, st, report, now) {
+				continue
+			}
+			s.blockNode(stack, node.ID, firstNonEmptyIntake(st.Error, "pipeline failed"), report, now)
+		case st.Status == PipelineStatusCancelled:
 			s.blockNode(stack, node.ID, firstNonEmptyIntake(st.Error, st.Status, "pipeline failed"), report, now)
 		}
 	}
