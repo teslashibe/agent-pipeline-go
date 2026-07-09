@@ -376,8 +376,27 @@ func CommitAndPush(ctx context.Context, dir, message string) error {
 // var so tests can fake all git side effects with no subprocess or network.
 var GitRun = realGitRun
 
+// defaultGitRunTimeout bounds a routine git subcommand when the caller does not
+// declare its own timeout class.
+const defaultGitRunTimeout = 60 * time.Second
+
 func realGitRun(ctx context.Context, dir string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	return realGitRunTimeout(ctx, dir, defaultGitRunTimeout, args...)
+}
+
+// GitRunTimeout runs git in dir under an explicit timeout rather than the
+// default 60s bound. Callers with a dedicated timeout class (e.g. the final
+// branch preparer's multi-minute fetch/checkout) use this so a routine op is
+// not SIGKILLed by a tick-sized deadline under load (#207, #172). A non-positive
+// timeout falls back to the default bound. It is an overridable func var so
+// tests can fake it alongside GitRun with no subprocess.
+var GitRunTimeout = realGitRunTimeout
+
+func realGitRunTimeout(ctx context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
+	if timeout <= 0 {
+		timeout = defaultGitRunTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir

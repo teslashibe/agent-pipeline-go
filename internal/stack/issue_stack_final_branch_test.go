@@ -2,9 +2,57 @@ package stack
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
+
+// TestGitIssueStackFinalBranchPreparerRetriesTransientKill proves a `signal:
+// killed` on a git subcommand is retried (after a stale-lock cleanup pass)
+// rather than failing hard (#207, AC 1/AC 2).
+func TestGitIssueStackFinalBranchPreparerRetriesTransientKill(t *testing.T) {
+	const sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	restoreBackoff := issueStackPrepareRetryBackoff
+	issueStackPrepareRetryBackoff = func(int) {}
+	restoreRun := gitops.GitRun
+	restoreTimeout := gitops.GitRunTimeout
+	// ClearStaleIndexLock resolves the git dir via GitRun; point it at a dir with
+	// no lock so the cleanup pass is a harmless no-op during the retry.
+	gitops.GitRun = func(_ context.Context, _ string, _ ...string) (string, error) { return t.TempDir(), nil }
+	defer func() {
+		gitops.GitRun = restoreRun
+		gitops.GitRunTimeout = restoreTimeout
+		issueStackPrepareRetryBackoff = restoreBackoff
+	}()
+
+	killedOnce := false
+	gitops.GitRunTimeout = func(_ context.Context, _ string, _ time.Duration, args ...string) (string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.HasPrefix(joined, "status --short"):
+			if !killedOnce {
+				killedOnce = true
+				return "", errors.New("git status --short: signal: killed")
+			}
+			return "", nil
+		case strings.HasPrefix(joined, "rev-parse --verify"):
+			return sha + "\n", nil
+		default:
+			return "", nil
+		}
+	}
+
+	preparer := GitIssueStackFinalBranchPreparer{RepoDir: "/tmp/repo"}
+	if err := preparer.PrepareFinalBranch(context.Background(), "feature/stack"); err != nil {
+		t.Fatalf("PrepareFinalBranch: %v", err)
+	}
+	if !killedOnce {
+		t.Fatal("expected a transient kill to be exercised")
+	}
+}
 
 func TestGitIssueStackFinalBranchPreparerResetsStaleLocalBranch(t *testing.T) {
 	restore := stubGitRun(t, []gitCall{
