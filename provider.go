@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	codegen "github.com/teslashibe/codegen-go"
 )
@@ -44,7 +45,26 @@ var ErrRateLimited = errors.New("agent: rate limited")
 // a failover to another provider rather than the short rate-limit backoff (#200).
 var ErrSessionLimited = errors.New("agent: session/usage limit")
 
+// ErrProviderAuthExhausted marks an opaque non-zero provider exit that a live
+// auth probe has attributed to the provider CLI being logged out or out of
+// quota. Unlike ErrRateLimited/ErrSessionLimited it is terminal: retrying will
+// not self-heal, and an operator must re-authenticate (or the stage must fail
+// over) before the node can make progress. Classifying it distinctly keeps the
+// retry budget from being silently burned on a non-recoverable condition and
+// lets the pipeline surface an actionable re-auth escalation (#212).
+var ErrProviderAuthExhausted = errors.New("agent: provider auth/quota exhausted")
+
 var ErrReviewVerdictInvalid = errors.New("agent: invalid review verdict")
+
+// providerAuthProbeTimeout bounds the auth-status subprocess so an opaque
+// exit-1 classification never blocks a stage for long. The probe runs at most
+// once per failing attempt and only when the failure is otherwise unclassified.
+const providerAuthProbeTimeout = 20 * time.Second
+
+// probeProviderAuth is the overridable auth-probe seam. It defaults to the real
+// ProviderAuthStatus subprocess check; tests inject a fake to drive
+// classifyProviderExit deterministically without spawning a CLI.
+var probeProviderAuth = ProviderAuthStatus
 
 func BuildAgent(p Provider, model string, mode StageMode) (codegen.Agent, []codegen.RunOption, error) {
 	provider := normalizeProvider(p)
@@ -295,7 +315,10 @@ func runAgentStageOnce(ctx context.Context, cfg PipelineConfig, agent codegen.Ag
 		if IsRateLimitError(cfg.Provider, res.Output, err.Error()) {
 			return sr, fmt.Errorf("%w: %s", ErrRateLimited, truncate(res.Output+" "+err.Error(), 300))
 		}
-		return sr, err
+		// Otherwise unclassified (opaque exit-1 / generic error): probe provider
+		// auth so an out-of-quota / logged-out CLI is reported as its own class
+		// instead of a self-healing transient (#212).
+		return sr, classifyProviderExit(ctx, cfg.Provider, res.Output, err)
 	}
 	if res.ExitCode != 0 {
 		if IsSessionLimitError(res.Output) {
@@ -304,9 +327,40 @@ func runAgentStageOnce(ctx context.Context, cfg PipelineConfig, agent codegen.Ag
 		if IsRateLimitError(cfg.Provider, res.Output) {
 			return sr, fmt.Errorf("%w: %s", ErrRateLimited, truncate(res.Output, 300))
 		}
-		return sr, fmt.Errorf("%s exited %d: %s", agent.Name(), res.ExitCode, truncate(res.Output, 500))
+		genericErr := fmt.Errorf("%s exited %d: %s", agent.Name(), res.ExitCode, truncate(res.Output, 500))
+		return sr, classifyProviderExit(ctx, cfg.Provider, res.Output, genericErr)
 	}
 	return sr, nil
+}
+
+// classifyProviderExit inspects an otherwise-unclassified non-zero provider
+// exit and, when a bounded auth probe reports the provider CLI is not logged in,
+// wraps the original error as ErrProviderAuthExhausted so it classifies as
+// ClassProviderAuth (terminal) rather than a retryable transient. Session/rate
+// limits are already handled by the callers, so this only runs on a generic
+// exit; it probes at most once per attempt and, on any probe ambiguity (probe
+// error, healthy login, or an unknown provider), leaves the original error
+// untouched so a genuine transient still retries (#212).
+func classifyProviderExit(ctx context.Context, provider Provider, output string, origErr error) error {
+	if origErr == nil {
+		return nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, providerAuthProbeTimeout)
+	defer cancel()
+	status, err := probeProviderAuth(probeCtx, provider)
+	if err != nil || status == nil {
+		// Probe itself failed or is unavailable: don't over-claim auth
+		// exhaustion; keep the original (retryable) error.
+		return origErr
+	}
+	if status.LoggedIn {
+		return origErr
+	}
+	detail := strings.TrimSpace(status.Detail)
+	if detail == "" {
+		detail = truncate(output, 300)
+	}
+	return fmt.Errorf("%w: %s: %s: %w", ErrProviderAuthExhausted, normalizeProvider(provider), truncate(detail, 300), origErr)
 }
 
 func IsRateLimitError(_ Provider, outputs ...string) bool {
