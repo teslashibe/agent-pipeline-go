@@ -427,3 +427,33 @@ func TestRunAgentStageOnceProbeErrorStaysTransient(t *testing.T) {
 		t.Fatalf("class = %v, want ClassTransient", ClassifyError(err))
 	}
 }
+
+// TestRunAgentStageOnceSurfacesCodexLengthError covers AC3 + AC2 (#210): when
+// codex rejects an oversized prompt with its length-limit message on stderr (the
+// err path), that message is folded into the surfaced error so it classifies as
+// deterministic and is no longer masked as a bare "exit code 1".
+func TestRunAgentStageOnceSurfacesCodexLengthError(t *testing.T) {
+	withProbeProviderAuth(t, func(_ context.Context, p Provider) (*AuthStatus, error) {
+		return &AuthStatus{Provider: p, LoggedIn: true, Detail: "logged in"}, nil
+	})
+
+	cfg := PipelineConfig{Provider: ProviderCodex}
+	agent := &fakeExitAgent{
+		output:   "Error: turn/start: turn/start failed: Input exceeds the maximum length of 1048576 characters. (code -32602)",
+		exitCode: 0,
+		err:      errors.New("exit status 1"),
+	}
+	_, err := runAgentStageOnce(context.Background(), cfg, agent, "code", t.TempDir(), "prompt")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "Input exceeds the maximum length") {
+		t.Fatalf("surfaced error must retain codex length message, got: %v", err)
+	}
+	if ClassifyError(err) != ClassDeterministic {
+		t.Fatalf("class = %v, want ClassDeterministic (non-retryable)", ClassifyError(err))
+	}
+	if ClassifyError(err).Retryable() {
+		t.Fatalf("codex length-limit error must be non-retryable")
+	}
+}

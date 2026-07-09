@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 const (
@@ -207,9 +209,26 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		}
 		return s.result(stack, report, "feature branch verification failed"), nil
 	}
-	if err := s.prepareFinalBranch(ctx, stack, now); err != nil {
+	// parentCtx (not the tick-bounded ctx): the preparer's fetch/checkout derive
+	// their own dedicated timeout class and must not inherit the short tick
+	// deadline that SIGKILLs git under load (#207, ties into #172).
+	if err := s.prepareFinalBranch(parentCtx, stack, now); err != nil {
 		if errors.Is(err, ErrIssueStackVersionConflict) {
 			return s.conflictSkip(stack, report), nil
+		}
+		// A transient preparer failure (signal: killed / deadline / stale
+		// index.lock that survived retries) is treated as soft while member nodes
+		// are still progressing: record it and let the next tick retry with a
+		// fresh lock-cleanup pass instead of flipping the whole stack blocked
+		// (#207, AC 5). A persistent transient failure still eventually blocks once
+		// no member is running to justify the reprieve.
+		if gitops.IsTransientGitError(err) && issueStackHasRunningNodes(stack) {
+			stack.AppendAudit(IssueStackAuditFinalValidation, "", "", "",
+				"final branch preparation hit a transient git error; retrying next tick while members run: "+err.Error(), now)
+			if werr := s.persistSideEffect(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
+				return s.conflictSkip(stack, report), nil
+			}
+			return s.result(stack, report, "final branch preparation deferred (transient)"), nil
 		}
 		s.persistBlocked(stack, "", err.Error(), now)
 		if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
@@ -499,11 +518,31 @@ func (s IssueStackSupervisor) ensureFeatureBranch(ctx context.Context, stack *Is
 	return nil
 }
 
+// issueStackHasRunningNodes reports whether any member node is still running, so
+// a transient final-branch-preparer failure can be deferred rather than flipping
+// a stack whose members are healthy to blocked (#207, AC 5).
+func issueStackHasRunningNodes(stack *IssueStack) bool {
+	if stack == nil {
+		return false
+	}
+	for _, node := range stack.Nodes {
+		if node.Status == IssueStackNodeRunning {
+			return true
+		}
+	}
+	return false
+}
+
 func (s IssueStackSupervisor) prepareFinalBranch(ctx context.Context, stack *IssueStack, now time.Time) error {
 	if s.FinalBranchPreparer == nil {
 		return nil
 	}
-	if err := s.FinalBranchPreparer.PrepareFinalBranch(ctx, stack.FeatureBranch); err != nil {
+	// Detach from the tick deadline onto the final-review timeout class so the
+	// preparer's git has room to fetch/checkout under load without being
+	// SIGKILLed by a tick-sized bound (#207, AC 4).
+	prepareCtx, cancel := s.finalReviewContext(ctx)
+	defer cancel()
+	if err := s.FinalBranchPreparer.PrepareFinalBranch(prepareCtx, stack.FeatureBranch); err != nil {
 		return err
 	}
 	s.auditOnce(stack, IssueStackAuditBranchVerified, "", auditKey(IssueStackAuditBranchVerified, "", stack.FeatureBranch, "final"), "final validation branch prepared from origin/"+stack.FeatureBranch, now)

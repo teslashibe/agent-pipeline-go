@@ -242,6 +242,7 @@ var (
 	ValidateIssueStack                = pipeline.ValidateIssueStack
 	WorkerAlive                       = pipeline.WorkerAlive
 	FetchBranchRefs                   = pipeline.FetchBranchRefs
+	ParseProviderAccountsEnv          = pipeline.ParseProviderAccountsEnv
 
 	// unexported core helpers mapped to the names the moved code uses
 	applyFinalValidationPhase       = pipeline.ApplyFinalValidationPhase

@@ -271,6 +271,18 @@ Resume a paused or interrupted worker:
 bin/agent-mcp-worker -pipeline <pipeline-id> -resume
 ```
 
+`-resume` is idempotent and safe even for a worker that failed *before* it wrote
+any run-state (e.g. a node blocked with `start worker: context deadline
+exceeded`, where only `<pipeline-id>.config.json` exists and no run-state
+`<pipeline-id>.json`). In that case `-resume` automatically **cold-starts** from
+the config instead of erroring with `pipeline not found`. The old manual
+workaround — running a *fresh* `agent-mcp-worker -pipeline <id>` (no `-resume`)
+— is no longer required. `agent-stack recover` and the operator `resume_worker`
+action likewise detect a missing run-state and perform the fresh start
+automatically, so the advertised recovery path works regardless of on-disk
+state. Run `agent-stack reconcile` afterward to flip the node
+`blocked -> running` (issue #208).
+
 Cancel a stack run through `agent-stack cancel`. For a bare single-issue worker, terminate the persisted worker PID from the state file when operating manually. The MCP cancel tool is an optional adapter, not required for the primary workflow.
 
 ## Slack-Triggered Pipeline
@@ -389,6 +401,24 @@ supervise: tick 42 stack=<id> blocked category=infra consecutive_blocked_ticks=6
   - `infra` — git/lock/checkout/timeout wedge (e.g. stale `index.lock`,
     "stale or behind base", "context deadline exceeded", `exit status 128`).
     Often auto-recoverable or clearable by an operator action.
+
+    **Stale `index.lock` auto-recovery (#207).** The final branch preparer now
+    self-heals the common wedge where a git subcommand is SIGKILLed under load and
+    leaves a 0-byte `index.lock` behind. Each of the preparer's git ops
+    (`fetch`/`checkout`/`checkout -B`/`status --short`/`reset --hard`/rev-parse)
+    runs under a dedicated timeout class (`DefaultIssueStackPrepareTimeout`, 5m —
+    not the tick-sized bound) and, on a transient error (`signal: killed`,
+    context-deadline, or `Unable to create '…index.lock': File exists`), clears a
+    **stale** `index.lock` and retries with backoff. The lock is only removed when
+    an `lsof` liveness probe finds **no live git process** holding it, so an active
+    git op is never disturbed. When `RepoDir` is itself a worktree the lock is
+    resolved via `git rev-parse --absolute-git-dir` to
+    `<main>/.git/worktrees/<name>/index.lock`. A transient preparer failure that
+    survives the retries is treated as **soft** while member nodes are still
+    running: the stack is not flipped to `blocked`; the tick records an audit note
+    and the next tick retries. Manual `rm <repo>/.git/worktrees/<name>/index.lock`
+    (after confirming no live git owns it) remains the fallback if a lock is
+    genuinely wedged.
   - `dependency` — waiting on an upstream node ("node blocked", "waiting on …").
   - `other` — unclassified; read the raw `reason=`.
   The category is only a hint (substring match on known wordings); always trust

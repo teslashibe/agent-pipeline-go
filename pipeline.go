@@ -50,6 +50,11 @@ type PipelineState struct {
 	// Additive/omitempty so existing state files load unchanged.
 	LastObservedHead string `json:"last_observed_head,omitempty"`
 
+	// AccountPools surfaces the per-account credential-pool cooldown state for a
+	// status view. It records account *names* and reset windows only — never a
+	// token (#203).
+	AccountPools []AccountCooldownStatus `json:"account_pools,omitempty"`
+
 	Slack            SlackThreadRef                   `json:"slack,omitempty"`
 	Checks           *PipelineCheckSummary            `json:"checks,omitempty"`
 	Approval         *PipelineApprovalState           `json:"approval,omitempty"`
@@ -96,6 +101,20 @@ const (
 	// into the strict-retry prompt so the retry does not re-ingest a long prose
 	// dump from the failed attempt.
 	reviewStrictRetryPrefixLimit = 200
+)
+
+const (
+	// codexInputCharLimit is codex's hard input ceiling (1 MiB). A request
+	// whose prompt exceeds this is rejected on EVERY attempt with
+	// "Input exceeds the maximum length of 1048576 characters. (code -32602)",
+	// so it is a deterministic (non-retryable) failure, not a transient (#210).
+	codexInputCharLimit = 1048576
+	// planCharBudget bounds the stored plan comfortably under codexInputCharLimit
+	// so the code/review/fix stages (which inject the plan verbatim) plus their
+	// surrounding prompt scaffolding still fit. 800k matches the manual workaround
+	// that unblocked the wedged nodes in #210.
+	planCharBudget     = 800000
+	planTruncateMarker = "\n\n[truncated: plan exceeded %d-char budget to fit codex 1 MiB input limit]"
 )
 
 type ReviewOutputDiagnostics struct {
@@ -199,6 +218,10 @@ type pipelineEntry struct {
 	state   *PipelineState
 	cancel  context.CancelFunc
 	current *stageCancel // pointer so the goroutine can update it
+	// accounts holds the per-provider credential pool (cooldowns, rotation
+	// cursor) for this run so a limited account stays skipped across stages
+	// until its window resets (#203). Lazily built from the run config.
+	accounts *AccountPool
 	// done is closed when runPipelineAsync actually returns, giving waiters a
 	// happens-before edge on the goroutine's exit rather than a proxy on the
 	// observable terminal state transition. All goroutine writes (including the
