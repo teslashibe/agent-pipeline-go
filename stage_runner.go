@@ -562,13 +562,17 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 func runStage(ctx context.Context, cfg PipelineConfig, store *pipelineStore, pid, stage, workDir, prompt string) (*StageResult, error) {
 	candidates := stageProviderCandidates(cfg)
 	failover := strings.EqualFold(strings.TrimSpace(cfg.OnSessionLimit), SupervisorOnSessionLimitFailover)
+	pool := accountPoolForPipeline(store, pid, cfg)
 
 	var res *StageResult
 	var err error
 	for i, candidate := range candidates {
 		attemptCfg := cfg
 		attemptCfg.Provider = candidate
-		res, err = runStageOnProvider(ctx, attemptCfg, store, pid, stage, workDir, prompt)
+		// Same-provider account rotation is exhausted first (#203): a limited
+		// account rotates to the next non-cooling account of the same provider
+		// before the cross-provider failover below (#200 ordering, AC 3).
+		res, err = runStageOnProviderPool(ctx, attemptCfg, candidate, store, pid, stage, workDir, prompt, pool)
 		if err == nil {
 			return res, nil
 		}
@@ -580,9 +584,10 @@ func runStage(ctx context.Context, cfg PipelineConfig, store *pipelineStore, pid
 		if class != ClassRateLimit && class != ClassSessionLimit && class != ClassProviderAuth {
 			return res, err
 		}
-		// Rate/session-limited or provider-auth-exhausted: fail over only when
-		// enabled and a next candidate remains; otherwise surface so the caller
-		// pauses (sleep mode / re-auth escalation).
+		// Rate/session-limited or provider-auth-exhausted (whole account pool
+		// cooling, if any): fail over only when enabled and a next candidate
+		// remains; otherwise surface so the caller pauses (sleep mode / re-auth
+		// escalation).
 		if failover && i < len(candidates)-1 {
 			recordProviderFailoverEvent(store, pid, stage, candidate, candidates[i+1], err)
 			log.Printf("pipeline %s: stage %s provider %s hit %s; failing over to %s",
@@ -592,6 +597,126 @@ func runStage(ctx context.Context, cfg PipelineConfig, store *pipelineStore, pid
 		return res, err
 	}
 	return res, err
+}
+
+// runStageOnProviderPool runs a stage on one provider, rotating across that
+// provider's credential-account pool on a session/rate/provider-auth limit
+// before giving up. When the provider has no configured pool it degrades to a
+// single runStageOnProvider call (backward compatible). It returns the last
+// error when every account is cooling down, so runStage's caller can fall
+// through to cross-provider failover or the pause path (AC 3).
+func runStageOnProviderPool(ctx context.Context, cfg PipelineConfig, provider Provider, store *pipelineStore, pid, stage, workDir, prompt string, pool *AccountPool) (*StageResult, error) {
+	accounts := pool.Accounts(provider)
+	if len(accounts) == 0 {
+		// No account pool for this provider: unchanged single-credential path.
+		return runStageOnProvider(ctx, cfg, store, pid, stage, workDir, prompt)
+	}
+
+	var res *StageResult
+	var err error
+	for {
+		account, ok := pool.NextEligibleAccount(provider, time.Now())
+		if !ok {
+			// Whole pool is cooling down. Surface the limit so runStage falls
+			// through to cross-provider failover (#200) or the caller pauses.
+			if err == nil {
+				err = fmt.Errorf("%w: all %d accounts for provider %s are cooling down", ErrSessionLimited, len(accounts), provider)
+			}
+			return res, err
+		}
+		attemptCfg := cfg
+		attemptCfg.Account = account
+		res, err = runStageOnProvider(ctx, attemptCfg, store, pid, stage, workDir, prompt)
+		if err == nil {
+			recordAccountServedEvent(store, pid, stage, provider, account, pool)
+			return res, nil
+		}
+		class := ClassifyError(err)
+		// Deterministic/generic-auth failures never rotate — they will recur on
+		// any account and must surface immediately (AC 5).
+		if class != ClassRateLimit && class != ClassSessionLimit && class != ClassProviderAuth {
+			return res, err
+		}
+		// Session/rate/provider-auth limit on this account: cool it down and try
+		// the next eligible account of the same provider (AC 1/AC 2).
+		pool.MarkLimited(provider, account, err, time.Now())
+		next, hasNext := pool.PeekNextEligible(provider, time.Now())
+		to := ""
+		if hasNext {
+			to = next
+		}
+		recordAccountRotationEvent(store, pid, stage, provider, account, to, err, pool)
+		log.Printf("pipeline %s: stage %s provider %s account %s hit %s; rotating account",
+			pid, stage, provider, account, class)
+	}
+}
+
+// accountPoolForPipeline returns the run's per-provider credential pool, lazily
+// building it on the store entry from the run config so cooldowns persist across
+// stages. With no store entry it returns a fresh (unshared) pool.
+func accountPoolForPipeline(store *pipelineStore, pid string, cfg PipelineConfig) *AccountPool {
+	if store == nil {
+		return NewAccountPool(cfg.ProviderAccounts, cfg.AccountRotation)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	entry := store.pipes[pid]
+	if entry == nil {
+		return NewAccountPool(cfg.ProviderAccounts, cfg.AccountRotation)
+	}
+	if entry.accounts == nil {
+		entry.accounts = NewAccountPool(cfg.ProviderAccounts, cfg.AccountRotation)
+	}
+	return entry.accounts
+}
+
+// recordAccountRotationEvent appends a pipeline.account_rotation audit event
+// naming the limited account and the account rotated to (both by name, never a
+// token) plus the failure class, and refreshes the per-account cooldown status
+// on the state. Best-effort: a nil store/state is a no-op.
+func recordAccountRotationEvent(store *pipelineStore, pid, stage string, provider Provider, from, to string, cause error, pool *AccountPool) {
+	if store == nil {
+		return
+	}
+	store.mu.RLock()
+	entry := store.pipes[pid]
+	store.mu.RUnlock()
+	if entry == nil || entry.state == nil {
+		return
+	}
+	msg := fmt.Sprintf("stage %s provider %s account %s hit %s; rotating to account %s",
+		stage, provider, from, ClassifyError(cause), to)
+	if to == "" {
+		msg = fmt.Sprintf("stage %s provider %s account %s hit %s; no eligible account remaining in pool",
+			stage, provider, from, ClassifyError(cause))
+	}
+	store.mu.Lock()
+	recordPipelineEvent(entry.state, PipelineEventAccountRotation, msg, time.Now())
+	if pool != nil {
+		entry.state.AccountPools = pool.Snapshot(time.Now())
+	}
+	store.mu.Unlock()
+}
+
+// recordAccountServedEvent records which account (by name) served a successful
+// stage and refreshes the per-account cooldown status for the status view (#203).
+func recordAccountServedEvent(store *pipelineStore, pid, stage string, provider Provider, account string, pool *AccountPool) {
+	if store == nil {
+		return
+	}
+	store.mu.RLock()
+	entry := store.pipes[pid]
+	store.mu.RUnlock()
+	if entry == nil || entry.state == nil {
+		return
+	}
+	msg := fmt.Sprintf("stage %s served by provider %s account %s", stage, provider, account)
+	store.mu.Lock()
+	recordPipelineEvent(entry.state, PipelineEventAccountServed, msg, time.Now())
+	if pool != nil {
+		entry.state.AccountPools = pool.Snapshot(time.Now())
+	}
+	store.mu.Unlock()
 }
 
 // runStageOnProvider runs one provider's stage invocation with the stage

@@ -50,6 +50,11 @@ type PipelineState struct {
 	// Additive/omitempty so existing state files load unchanged.
 	LastObservedHead string `json:"last_observed_head,omitempty"`
 
+	// AccountPools surfaces the per-account credential-pool cooldown state for a
+	// status view. It records account *names* and reset windows only — never a
+	// token (#203).
+	AccountPools []AccountCooldownStatus `json:"account_pools,omitempty"`
+
 	Slack            SlackThreadRef                   `json:"slack,omitempty"`
 	Checks           *PipelineCheckSummary            `json:"checks,omitempty"`
 	Approval         *PipelineApprovalState           `json:"approval,omitempty"`
@@ -199,6 +204,10 @@ type pipelineEntry struct {
 	state   *PipelineState
 	cancel  context.CancelFunc
 	current *stageCancel // pointer so the goroutine can update it
+	// accounts holds the per-provider credential pool (cooldowns, rotation
+	// cursor) for this run so a limited account stays skipped across stages
+	// until its window resets (#203). Lazily built from the run config.
+	accounts *AccountPool
 	// done is closed when runPipelineAsync actually returns, giving waiters a
 	// happens-before edge on the goroutine's exit rather than a proxy on the
 	// observable terminal state transition. All goroutine writes (including the

@@ -26,6 +26,7 @@ func clearPolicyEnv(t *testing.T) {
 		"AGENT_STACK_PROVIDERS_FAILOVER", "AGENT_STACK_ON_SESSION_LIMIT",
 		"AGENT_STACK_WORKER_START_TIMEOUT_SECONDS", "AGENT_STACK_WORKER_START_MAX_ATTEMPTS",
 		"AGENT_STACK_REBASE_REFIX_MAX_ATTEMPTS",
+		"AGENT_STACK_PROVIDER_ACCOUNTS", "AGENT_STACK_ACCOUNT_ROTATION",
 	} {
 		t.Setenv(k, "")
 	}
@@ -166,6 +167,55 @@ providers:
 	}
 	if p.Providers.OnSessionLimit != SupervisorOnSessionLimitSleep {
 		t.Fatalf("env on_session_limit = %q, want sleep", p.Providers.OnSessionLimit)
+	}
+}
+
+// TestSupervisorPolicyProviderAccountsFileAndEnv covers AC 5: the account pool
+// config parses/defaults from a policy file and env overrides win.
+func TestSupervisorPolicyProviderAccountsFileAndEnv(t *testing.T) {
+	clearPolicyEnv(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.yaml")
+	yaml := `
+providers:
+  accounts:
+    claude: [claude-a, claude-b, claude-b]
+    codex: [codex-a]
+    gemini: []
+  account_rotation: least_recently_limited
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ResolveSupervisorPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.Providers.Accounts["claude"]; len(got) != 2 || got[0] != "claude-a" || got[1] != "claude-b" {
+		t.Fatalf("claude accounts = %#v, want deduped [claude-a claude-b]", got)
+	}
+	if _, ok := p.Providers.Accounts["gemini"]; ok {
+		t.Fatalf("empty gemini pool should be dropped, got %#v", p.Providers.Accounts)
+	}
+	if p.Providers.AccountRotation != AccountRotationLRU {
+		t.Fatalf("account_rotation = %q, want least_recently_limited", p.Providers.AccountRotation)
+	}
+
+	// Env overlay wins over the file.
+	t.Setenv("AGENT_STACK_PROVIDER_ACCOUNTS", "claude=x,y;codex=z")
+	t.Setenv("AGENT_STACK_ACCOUNT_ROTATION", "round_robin")
+	p, err = ResolveSupervisorPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.Providers.Accounts["claude"]; len(got) != 2 || got[0] != "x" || got[1] != "y" {
+		t.Fatalf("env claude accounts = %#v, want [x y]", got)
+	}
+	if got := p.Providers.Accounts["codex"]; len(got) != 1 || got[0] != "z" {
+		t.Fatalf("env codex accounts = %#v, want [z]", got)
+	}
+	if p.Providers.AccountRotation != AccountRotationRoundRobin {
+		t.Fatalf("env account_rotation = %q, want round_robin", p.Providers.AccountRotation)
 	}
 }
 

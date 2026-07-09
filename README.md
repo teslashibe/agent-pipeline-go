@@ -182,6 +182,12 @@ One provider drives all four stages of a node; only the **model** and **effort**
 | `AGENT_STACK_MERGE_FINAL_PR` | `merge.final_pr` | `supervisor` · `human` | `human` |
 | `AGENT_STACK_FINAL_REVIEW_PROVIDER` / `_MODEL` | `final_review.provider` / `.model` | provider name | `codex` / none |
 | `AGENT_STACK_FINAL_REVIEW_FAILOVER` | `final_review.failover` | CSV of providers | none |
+| `AGENT_STACK_PROVIDERS_FAILOVER` | `providers.failover` | CSV of providers | none |
+| `AGENT_STACK_ON_SESSION_LIMIT` | `providers.on_session_limit` | `sleep` · `failover` | `sleep` |
+| `AGENT_STACK_PROVIDER_ACCOUNTS` | `providers.accounts` (credential pools) | `claude=a,b;codex=c` | none |
+| `AGENT_STACK_ACCOUNT_ROTATION` | `providers.account_rotation` | `round_robin` · `least_recently_limited` | `round_robin` |
+
+**Multi-account credential pools (#203).** `providers.accounts` configures a pool of pre-authenticated account *names* per provider; on a session/rate limit a stage rotates to the next non-cooling account of the **same** provider before cross-provider failover (#200). Account names resolve to secret refs only — `AGENT_<PROVIDER>_ACCOUNT_<NAME>` (e.g. `AGENT_CLAUDE_ACCOUNT_CLAUDE_A` → `CLAUDE_CODE_OAUTH_TOKEN`); tokens are never committed, logged, or written to state (masked in audit). A limited account is skipped until its cooldown/`resets_at` passes.
 
 For fully unattended child merges, set `merge.child_prs: supervisor` (or `AGENT_STACK_MERGE_CHILD_PRS=supervisor`). The final PR stays human-gated regardless.
 
