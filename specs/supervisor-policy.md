@@ -49,6 +49,13 @@ final_review:
   model: ""                 # reviewer model override (optional)
   timeout: ""               # reviewer stage timeout, e.g. 20m (optional)
   failover: []              # ordered providers tried on a rate-limit failure
+providers:
+  failover: []              # ordered providers the coding stages fail over to (#200)
+  on_session_limit: sleep   # sleep (reset-aware wait) | failover
+  accounts:                 # per-provider credential-account pools (#203)
+    claude: [claude-a, claude-b]
+    codex: [codex-a]
+  account_rotation: round_robin   # round_robin | least_recently_limited
 ```
 
 ## Defaults
@@ -72,9 +79,37 @@ final_review:
 | `final_review.provider` | `codex` | final-validation reviewer provider |
 | `final_review.model` / `final_review.timeout` | empty | optional reviewer overrides |
 | `final_review.failover` | empty | ordered failover providers (issue #173) |
+| `providers.failover` | empty | ordered stage-level provider failover chain (#200) |
+| `providers.on_session_limit` | `sleep` | `sleep` (reset-aware wait) or `failover` (#200) |
+| `providers.accounts` | empty | per-provider credential-account pools, account names only (#203) |
+| `providers.account_rotation` | `round_robin` | `round_robin` or `least_recently_limited` (#203) |
 
 The `cleanup` block is **schema + defaults only** in this ticket; execution
 lands with the supervise-daemon ticket.
+
+## Multi-account credential pools (issue #203)
+
+The `providers.accounts` block configures a pool of pre-authenticated accounts
+per provider so a session/rate-limited account rotates to the next account of the
+**same** provider before cross-provider failover (#200). Account names resolve to
+secret references only (never inline tokens).
+
+- **Config.** `providers.accounts` maps a provider to an ordered list of account
+  *names*; `providers.account_rotation` selects `round_robin` (default) or
+  `least_recently_limited`. These populate `PipelineConfig.ProviderAccounts` /
+  `AccountRotation` in `pipelineConfigForNode`.
+- **Env overrides.** `AGENT_STACK_PROVIDER_ACCOUNTS` (`claude=a,b;codex=c`) and
+  `AGENT_STACK_ACCOUNT_ROTATION` win over the file, mirroring
+  `AGENT_STACK_PROVIDERS_FAILOVER` / `AGENT_STACK_ON_SESSION_LIMIT`.
+- **Secret refs + masking.** Each account resolves from
+  `AGENT_<PROVIDER>_ACCOUNT_<NAME>` into the child CLI's credential var; a missing
+  secret is a hard error and tokens are masked everywhere (audit/logs/state).
+- **Ordering.** Same-provider account rotation is exhausted first, then
+  cross-provider failover (#200), then reset-aware sleep/pause. Deterministic/auth
+  failures never rotate.
+
+See [`docs/specs/provider.md`](../docs/specs/provider.md#multi-account-credential-pools-203)
+for the injection and cooldown mechanics.
 
 ## Final-review plane (issue #173)
 

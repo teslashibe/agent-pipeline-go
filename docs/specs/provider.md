@@ -86,6 +86,8 @@ feed `modelForStage`/`effortForStage` at runtime.
 | `AGENT_STACK_MAX_REVIEW_ITERATIONS` | `MaxReviewIterations` (via `parsePositiveInt`) |
 | `AGENT_STACK_PROVIDERS_FAILOVER` | `ProviderFailover` (comma-split chain) |
 | `AGENT_STACK_ON_SESSION_LIMIT` | `OnSessionLimit` (`sleep` \| `failover`) |
+| `AGENT_STACK_PROVIDER_ACCOUNTS` | `ProviderAccounts` (`claude=a,b;codex=c`) |
+| `AGENT_STACK_ACCOUNT_ROTATION` | `AccountRotation` (`round_robin` \| `least_recently_limited`) |
 
 This propagation landed in commits `dfa7746` / `c083b9f` (tests at
 `issue_stack_supervisor_test.go:1054+`). Other `AGENT_STACK_*` vars are unrelated
@@ -110,6 +112,37 @@ Session detection runs first because the rate-limit heuristic already matches
 retryable; they differ in the wait strategy and in whether a stage fails over to
 another provider — see
 [`retry-strategy.md`](./retry-strategy.md#stage-level-provider-failover) (#200).
+
+## Multi-account credential pools (#203)
+
+An operator can configure a pool of pre-authenticated accounts **per provider**
+so that when one account hits a session/rate limit the stage rotates to the next
+non-cooling account of the **same** provider before falling through to
+cross-provider failover (#200). Ordering: **same-provider account rotation is
+exhausted first**, then cross-provider failover, then the reset-aware sleep/pause.
+
+- **Config.** `providers.accounts` maps a provider to an ordered list of account
+  *names* (never inline tokens); `providers.account_rotation` selects
+  `round_robin` (default) or `least_recently_limited`. These map onto
+  `PipelineConfig.ProviderAccounts` / `AccountRotation`.
+- **Secret refs only.** Each account name resolves at run time via
+  `resolveAccountCredential` from an env secret reference by convention —
+  `AGENT_<PROVIDER>_ACCOUNT_<NAME>` — into the child CLI's credential var
+  (`CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY`, `GEMINI_API_KEY`). A missing secret
+  is a hard error; inline tokens are never accepted.
+- **Injection.** `runProviderStage` sets the resolved credential var for that
+  single invocation and restores the prior value on return. Only the account
+  *name* is stamped onto `StageResult`/audit events — the token is masked
+  (`maskToken`) and never written to state, logs, or audit events.
+- **Cooldown.** On a session/rate/provider-auth limit the account's `resets_at`
+  is derived from the CLI reset hint (`parseSessionLimitReset`) or a default
+  cooldown (`DefaultAccountCooldown`, 15m). A cooled account is skipped until its
+  window passes, then re-eligible.
+- **Observability.** `pipeline.account_rotation` / `pipeline.account_served`
+  events name the account; `PipelineState.AccountPools` surfaces per-account
+  cooldown state for a status view.
+- **Deterministic/auth failures never rotate** — they surface immediately, same
+  as the provider-failover contract.
 
 ## CI invariant
 
