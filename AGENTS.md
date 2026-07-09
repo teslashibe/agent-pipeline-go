@@ -6,8 +6,9 @@ Guidance for autonomous agents working in this repo.
 
 A provider-agnostic autonomous dev pipeline (plan → code → review/fix → PR) that
 drives Claude Code, Codex, Gemini, or OpenCode through the `codegen-go` `Agent`
-interface. The primary path is Git/GitHub + the `agent-stack` CLI + the Cursor
-skill. The MCP server (`cmd/agent-mcp`) is an **optional, removable adapter**
+interface. The primary path is Git/GitHub + the `agent-stack` CLI + the project
+skills (`.claude/skills/` for Claude Code, `.cursor/skills/` for Cursor; Codex
+uses this `AGENTS.md`). The MCP server (`cmd/agent-mcp`) is an **optional, removable adapter**
 around the same core library, not the primary entrypoint — see
 [`docs/mcp-audit.md`](./docs/mcp-audit.md) for the per-tool audit and isolation
 boundary.
@@ -29,15 +30,41 @@ boundary.
   `EPIC.md` in the same directory remain historical traceability, not the source
   of truth for current work.
 - The single-issue pipeline remains valid for isolated issues.
-- The v1.2.0 stack runner exists under `cmd/agent-stack` and is the preferred
-  path for related issues, issue DAGs, feature-branch stacks, final validation,
-  and release handoff.
+- The `agent-stack` CLI (`cmd/agent-stack`) is the preferred path for related
+  issues, issue DAGs, feature-branch stacks, final validation, and release
+  handoff. Core operator commands:
+  - `submit` (register an issue/DAG + feature branch) / `extend` (append nodes
+    to a **running** stack without stopping it) / `reconcile` (one supervisor
+    tick) / `status` / `recover`.
+  - **`supervise`** — the primary long-running operator path: runs the reconcile
+    loop as a daemon (jittered ticks, heartbeat, GitHub escalation, graceful
+    shutdown) until the stack is terminal.
+  - `cleanup`, `preflight`, `final-validate`, `accept-residual`, `cancel`,
+    `validate-branch`.
+- **SupervisorPolicy** governs autonomy: merge authority (`merge.child_prs`
+  supervisor|human — the final PR to base is always human), `review.max_iterations`
+  / `review.deferred_acs`, `escalation.*`, `cleanup.*`, `operator.*`
+  (advise|act|off), `final_review.*` (provider + failover chain), and
+  `rebase_refix.max_attempts` (auto rebase-and-refix of DIRTY child PRs — opt-in).
+  Set it via `-policy <file.yaml>` at submit or `AGENT_STACK_*` env overrides
+  (env wins). See [`specs/supervisor-policy.md`](./docs/specs/supervisor-policy.md).
+- **Provider & model/effort** are per-run: `-provider claude|codex|gemini|opencode`
+  (stack runs default `codex`, flat/MCP default `claude`); per-stage models via
+  `AGENT_STACK_{PLAN,CODE,REVIEW,FIX}_MODEL` and effort via `AGENT_STACK_EFFORT` /
+  per-stage. On session/rate limits the pipeline sleeps, fails over providers
+  (`final_review.failover`, `providers.on_session_limit`), and rotates
+  multi-account pools (`providers.accounts`).
 - For an on-demand final gate, `agent-stack validate-branch` (and the
   `agent_branch_validate` MCP tool) runs an adversarial, read-only validation of
   a feature branch against a list of GitHub issues and returns a
   `PASS`/`PASS WITH RISKS`/`FAIL` report before merge/tag/release.
-- For live pipeline operation, read the project Cursor skill at
-  [`.cursor/skills/agent-pipeline-supervisor/SKILL.md`](./.cursor/skills/agent-pipeline-supervisor/SKILL.md).
+- For live pipeline operation, read the project skills. They are mirrored so
+  Claude Code auto-loads them from
+  [`.claude/skills/`](./.claude/skills) and Cursor from
+  [`.cursor/skills/`](./.cursor/skills): `agent-pipeline-supervisor` (run/supervise),
+  `agent-operator-runbook` (blocked-node recovery), `monitor-pipeline`
+  (watch a run), `pr-main-audit` (final-branch audit). Codex reads this
+  `AGENTS.md` directly — no separate Codex skill is needed.
 - The roadmap planning workflow
   ([`docs/roadmap-agent.md`](./docs/roadmap-agent.md)) is a deliberate,
   manually-invoked planning surface that is explicitly **outside** the automatic
@@ -62,9 +89,13 @@ boundary.
 ## Conventions
 
 - Module: `github.com/teslashibe/agent-pipeline-go`, Go 1.25.x.
-- Library package name: `pipeline`. Binaries include `cmd/agent-mcp`,
-  `cmd/agent-mcp-worker`, `cmd/agent-stack`, `cmd/agent-slack-server`, and
-  read-only dashboard/QA lanes.
+- Library package name: `pipeline` (repo root). Extracted seams:
+  `internal/gitops` (git/gh/worktree/PR side effects), `internal/stack`
+  (issue-DAG supervisor + final validation), `internal/slack` (deferred
+  transport). One-way deps: those packages import the core `pipeline` package,
+  never the reverse (enforced by boundary tests). Binaries: `cmd/agent-stack`
+  (primary), `cmd/agent-mcp-worker`, `cmd/agent-mcp`, `cmd/agent-dashboard`,
+  `cmd/agent-slack-server`.
 - The deferred Slack HTTP transport lives in `internal/slack` (`package slack`)
   and is consumed only by `cmd/agent-slack-server`. The dependency is one-way:
   `internal/slack` imports the core `pipeline` package; the core must never
