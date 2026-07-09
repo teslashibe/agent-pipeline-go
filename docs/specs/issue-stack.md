@@ -104,7 +104,12 @@ One tick runs to convergence, in order (`issue_stack_supervisor.go:119-170`):
    methods, stamping one `actor=operator` audit per action. Outside authority,
    over budget, or on decline the case escalates (see
    [`specs/supervisor-policy.md`](../../specs/supervisor-policy.md)).
-9. `mergeReadyNodes` — merge-gate + merge child PRs into the feature branch.
+9. `mergeReadyNodes` — merge-gate + merge child PRs into the feature branch. A
+   branch-freshness block is classified into `merge_state` `behind`
+   (fast-forwardable → `refresh_child_pr`) vs `conflicting` (DIRTY → the operator
+   `rebase_and_refix` action resets the node's worktree to the feature-branch head
+   and re-runs the fix stage so the agent regenerates its change on the merged
+   base; bounded by `rebase_refix.max_attempts`, then escalates) (#206).
 10. Follow-up issue creation (`PlanHardeningTickets` → `createFollowUpIssues`).
 11. `updateIssueStackStatus`, then `startRunnable`.
 12. `reconcileFinalValidation`.

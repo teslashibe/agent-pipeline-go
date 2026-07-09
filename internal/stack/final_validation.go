@@ -51,6 +51,11 @@ type IssueStackFinalValidationService struct {
 	Store          IssueStackStore
 	RepoDir        string
 	StageTimeout   time.Duration
+	// WriteGuard, when set by the supervisor for the current tick, routes final
+	// state persists through the shared optimistic-concurrency guard so a
+	// mid-review `agent-stack extend` is not clobbered (#211). Nil in standalone
+	// use falls back to an unconditional WriteState.
+	WriteGuard *stackWriteGuard
 }
 
 func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
@@ -371,6 +376,9 @@ func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack
 func (s IssueStackFinalValidationService) persistFinalState(stack *IssueStack) error {
 	if s.Store == nil {
 		return nil
+	}
+	if s.WriteGuard != nil {
+		return s.WriteGuard.write(s.Store, stack)
 	}
 	return s.Store.WriteState(stack)
 }

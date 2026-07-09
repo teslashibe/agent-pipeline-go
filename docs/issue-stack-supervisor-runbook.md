@@ -42,6 +42,25 @@ agent-stack submit \
 agent-stack extend \
   -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> \
   -issue owner/name#3 -depends owner/name#3:owner/name#1
+#
+# Concurrency (extend during a LIVE supervisor): stack writes are versioned with
+# optimistic concurrency (compare-and-swap + a per-stack advisory file lock).
+# `extend` and the supervisor's reconcile loop can no longer silently clobber
+# each other (#211): a stale writer fails loudly with a `stack_conflict` error
+# instead of dropping the appended node. `extend` retries a few times on
+# conflict; the supervisor skips its own stale write and re-reads fresh next
+# tick (you may see a one-line "concurrent modification detected" note in its
+# logs — this is expected and harmless).
+#
+# SAFE PROCEDURE (recommended until you have confirmed CAS behavior in your
+# environment, e.g. on NFS where advisory locks can be unreliable):
+#   1. Stop the supervisor for this stack (SIGTERM the supervise process).
+#   2. Run `agent-stack extend ...`.
+#   3. Verify the node count with `agent-stack status -stack-id <id>`
+#      (confirm the new node is present and pending).
+#   4. Resume `agent-stack supervise ...`.
+# Extending while the supervisor is live is now safe by design, but stopping it
+# first gives a quiet window and an unambiguous status check.
 
 # 2. Supervise: run the reconcile loop in-process until terminal (PRIMARY PATH).
 #    supervise replaces the old `while true; reconcile; sleep 30` bash loop. It
@@ -347,6 +366,49 @@ the in-flight tick finish and write valid, resumable state.
 Flags: `-interval` (base tick, default 30s), `-jitter` (max added jitter,
 default 5s), `-max-ticks` (bound the run; 0 = until terminal or signal).
 
+#### Reading `supervise.log`
+
+Every tick emits the stable, parse-friendly status line:
+
+```
+supervise: tick 42 stack=<id> status=blocked
+```
+
+When `status=blocked`, `supervise` additionally logs the cause so you no longer
+need a manual `reconcile`/`status` to see why a stack is wedged:
+
+```
+supervise: tick 42 stack=<id> blocked category=infra consecutive_blocked_ticks=6 reason="Unable to create 'index.lock': File exists ... exit status 128"
+```
+
+- `reason=` is the stack's `blocking_reason` (falling back to the first blocked
+  node's reason), logged verbatim so it is never lossy.
+- `category=` is a hint bucket derived from the reason:
+  - `human-gate` — needs a human (e.g. "final validation requires human input",
+    manual_review). Won't clear on its own.
+  - `infra` — git/lock/checkout/timeout wedge (e.g. stale `index.lock`,
+    "stale or behind base", "context deadline exceeded", `exit status 128`).
+    Often auto-recoverable or clearable by an operator action.
+  - `dependency` — waiting on an upstream node ("node blocked", "waiting on …").
+  - `other` — unclassified; read the raw `reason=`.
+  The category is only a hint (substring match on known wordings); always trust
+  `reason=`.
+- `consecutive_blocked_ticks=` is the persisted blocked-tick counter, so a
+  wedged-but-ticking supervisor is distinguishable from a healthy one.
+
+The blocked reason line is **deduplicated**: it is logged when the reason
+changes and then at most once every `K = 20` ticks while the reason is
+unchanged, so the log shows the cause without filling with an identical line
+every tick. When escalation activates or clears, a distinct line is emitted:
+
+```
+supervise: stack=<id> escalation activated after 3 consecutive blocked ticks (threshold=3)
+supervise: stack=<id> escalation cleared
+```
+
+`grep 'status=blocked' supervise.log` still works unchanged; the reason and
+escalation lines are additive.
+
 For a single manual tick (debugging / `-once` stepping), `reconcile` still
 works:
 
@@ -373,6 +435,28 @@ Set these on the stack's `supervisor` policy to control `supervise` behavior:
 Cleanup failures are fail-open: they log, post an escalation comment, and never
 change stack status.
 
+### Timeout classes & worker-start recovery (#172, #205)
+
+Long-running operations are bounded by their own timeout class so a tick-sized
+global timeout never SIGKILLs multi-minute work. Sizes are set on the stack's
+`supervisor.timeouts` policy (or the matching env var; env wins over policy):
+
+- `timeouts.tick_seconds` / `AGENT_STACK_TIMEOUT_SECONDS` (default 5s) — one reconcile tick.
+- `timeouts.stage_seconds` / `AGENT_STACK_STAGE_TIMEOUT_SECONDS` (default 30m) — a provider stage.
+- `timeouts.final_review_seconds` / `AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS` (default 30m, clamped ≥ 30m) — final validation.
+- `timeouts.worker_start_seconds` / `AGENT_STACK_WORKER_START_TIMEOUT_SECONDS` (default 5m) — a single detached `agent-mcp-worker` launch (git worktree creation + fetch/ref setup on a large repo).
+
+Every worker-start / `StartPipeline` launch runs under the **worker-start** class,
+detached from the short reconcile tick, so worktree setup on a large repo is never
+killed by the tick deadline. If a runnable node's start times out it is **not**
+permanently blocked: the supervisor bumps its `start_attempts` and retries on the
+next tick (self-heal — a slow git op no longer forces you to hand-start
+`agent-mcp-worker -pipeline <id>`). Only after
+`timeouts.worker_start_max_attempts` (env `AGENT_STACK_WORKER_START_MAX_ATTEMPTS`,
+default 3) does the node escalate with the distinct reason
+`worker start timed out after N attempts`. A transient start-timeout on one node
+is never surfaced verbatim on its dependents' `blocking_reason`.
+
 ### Agent-operator recovery actions
 
 When `supervisor.operator.mode=act`, the supervisor packages a stuck node for the
@@ -385,21 +469,40 @@ agent operator, which returns one decision the supervisor validates against
 - `refresh_stale_branch` — re-create the **feature** branch from base and resume
   the worker. Note this recreates the *feature* branch only; it does **not** touch
   a child PR and cannot resolve a child-PR content conflict.
-- `refresh_child_pr` — update/rebase a stale-or-behind **child** PR by merging its
-  base branch into its head branch (GitHub "update branch"), then resume the
-  worker. Recovers a merely-behind PR; a genuine content conflict
-  (`DIRTY`/`CONFLICTING`) fails, which escalates the case.
+- `refresh_child_pr` — update/rebase a merely **behind** **child** PR by merging
+  its base branch into its head branch (GitHub "update branch"), then resume the
+  worker. Fast-forward only; it cannot resolve a genuine content conflict.
+- `rebase_and_refix` — recover a **conflicting** (`DIRTY`/`CONFLICTING`) child PR
+  (issue #206). The supervisor resets the node's worktree to the current
+  feature-branch head (`git reset --hard refs/remotes/origin/<feature>`) and
+  **re-runs the fix stage** so the agent *regenerates* its change on the merged
+  base, then pushes. This is regeneration via the agent, **not** a textual union
+  merge in the supervisor. Bounded by `supervisor.rebase_refix.max_attempts`
+  (default `3`, env `AGENT_STACK_REBASE_REFIX_MAX_ATTEMPTS`); once a node exceeds
+  the cap the case escalates with the distinct reason
+  `rebase-and-refix exhausted after N attempts` instead of looping.
 - `file_follow_up_issue` — file a follow-up issue and hand back to a human.
 
-Eligibility (issue #178): the operator step now also acts on a node that is still
-`running` but whose PR merge gate is blocked (`merge_state=blocked` with a
-non-dependency `blocking_reason` such as "branch is stale or behind base"). Such a
-node was previously invisible to the operator and could stall forever.
+Eligibility (issue #178): the operator step also acts on a node that is still
+`running` but whose PR merge gate is blocked with a non-dependency
+`blocking_reason` such as "branch is stale or behind base". The merge gate now
+records a refined `merge_state` so status reflects what is actually happening
+(issue #206): `behind` (fast-forwardable) vs `conflicting` (needs regeneration),
+falling back to the generic `blocked` for a non-freshness block (CI, review,
+approval). All three are operator cases.
 
-Routing a stale-or-conflicting child PR: a **mechanical** stale/behind block is
-recovered with `refresh_child_pr`. A **non-mechanical** content conflict (a real
-merge conflict, e.g. `#173`) cannot be auto-rebased — the operator routes it to
-`file_follow_up_issue` + `escalate` instead.
+Routing a stale-or-conflicting child PR: a **behind** block (fast-forwardable) is
+recovered with `refresh_child_pr`. A **conflicting** block — a genuine content
+conflict, common when two parallel nodes edit the same file(s) and one merges
+first (e.g. `#1593`/`#1594`) — routes to `rebase_and_refix`, which regenerates the
+node's change on the merged base and self-heals without a human step. A conflict
+that survives the retry cap escalates.
+
+> **DAG-authoring tip:** rebase-and-refix bounds same-file contention but does not
+> eliminate it — regeneration can re-conflict if a sibling keeps editing the same
+> files. When you know two nodes co-edit the same file(s), add a dependency edge
+> so they run **serialized** rather than in parallel (a separate, up-front
+> improvement; auto-detecting co-editors is a non-goal of #206).
 
 ## Running Child Pipelines
 

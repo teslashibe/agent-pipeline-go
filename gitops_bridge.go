@@ -32,6 +32,8 @@ var (
 	GitStatusShort         = gitops.GitStatusShort
 	GitRevParse            = gitops.GitRevParse
 	FetchBranchRefs        = gitops.FetchBranchRefs
+	ResetHard              = gitops.ResetHard
+	MergeTreeConflicts     = gitops.MergeTreeConflicts
 	LocalBranchExists      = gitops.LocalBranchExists
 	HasLocalChanges        = gitops.HasLocalChanges
 	CommitAndPush          = gitops.CommitAndPush

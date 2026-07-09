@@ -26,6 +26,8 @@ func TestClassifyErrorBoundaries(t *testing.T) {
 		{"verdict sentinel deterministic", fmt.Errorf("x: %w", ErrReviewVerdictInvalid), ClassDeterministic},
 		{"auth not logged in", errors.New("claude: not logged in"), ClassAuth},
 		{"auth 401", errors.New("request failed: 401 unauthorized"), ClassAuth},
+		{"provider-auth sentinel", fmt.Errorf("wrap: %w", ErrProviderAuthExhausted), ClassProviderAuth},
+		{"provider-auth sentinel with quota wording stays provider-auth", fmt.Errorf("%w: claude: out of quota, usage limit reached", ErrProviderAuthExhausted), ClassProviderAuth},
 		{"deterministic bad config", errors.New("invalid config: missing repo"), ClassDeterministic},
 		{"unknown transient", errors.New("connection reset by peer"), ClassTransient},
 	}
@@ -46,6 +48,7 @@ func TestErrorClassRetryable(t *testing.T) {
 		ClassUnknown:       true,
 		ClassDeterministic: false,
 		ClassAuth:          false,
+		ClassProviderAuth:  false,
 	}
 	for class, want := range retryable {
 		if got := class.Retryable(); got != want {
@@ -57,6 +60,12 @@ func TestErrorClassRetryable(t *testing.T) {
 func TestClassSessionLimitString(t *testing.T) {
 	if got := ClassSessionLimit.String(); got != "session-limit" {
 		t.Fatalf("ClassSessionLimit.String() = %q, want session-limit", got)
+	}
+}
+
+func TestClassProviderAuthString(t *testing.T) {
+	if got := ClassProviderAuth.String(); got != "provider-auth" {
+		t.Fatalf("ClassProviderAuth.String() = %q, want provider-auth", got)
 	}
 }
 

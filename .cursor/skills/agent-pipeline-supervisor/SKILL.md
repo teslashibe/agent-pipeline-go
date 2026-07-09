@@ -236,6 +236,17 @@ child pipeline configs persist the auto-commit handoff fallback.
 Expected state: each node advances to a child PR merged into the feature branch;
 reconcile eventually opens final validation.
 
+Timeout classes: long operations are bounded independently of the reconcile tick
+(env wins over `supervisor.timeouts.*` policy): `AGENT_STACK_TIMEOUT_SECONDS`
+(tick, 5s), `AGENT_STACK_STAGE_TIMEOUT_SECONDS` (stage, 30m),
+`AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS` (final review, 30m), and
+`AGENT_STACK_WORKER_START_TIMEOUT_SECONDS` (worker start, 5m — covers git worktree
+creation on a large repo). A worker-start that times out no longer permanently
+stalls a node: the supervisor bumps `start_attempts` and retries on the next tick,
+escalating only after `AGENT_STACK_WORKER_START_MAX_ATTEMPTS` (default 3) with the
+reason `worker start timed out after N attempts`. If you see that message you no
+longer need to hand-start `agent-mcp-worker`; treat it as a genuine start fault.
+
 Recovery: if reconcile reports a blocked or `manual_review` node, inspect the
 state. For a code/fix handoff that was later committed and pushed, run
 `bin/agent-stack recover -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
@@ -243,6 +254,18 @@ state. For a code/fix handoff that was later committed and pushed, run
 and an ahead branch before clearing the stale block and resuming the worker. For
 provider-output `manual_review`, follow Manual-Review Recovery. `cancel -stack-id
 <id> -reason "<why>"` cancels a stack.
+
+Conflicting child PR (issue #206): when two parallel nodes edit the same file(s)
+and one merges first, the other child PR goes `DIRTY`. The merge gate classifies
+the node's `merge_state` as `behind` (fast-forwardable) vs `conflicting` (needs
+regeneration). In `operator.mode=act` a `conflicting` node self-heals via the
+`rebase_and_refix` action: the supervisor resets the node's worktree to the
+feature-branch head and re-runs the fix stage so the agent regenerates its change
+on the merged base, then pushes — no human step. It is bounded by
+`supervisor.rebase_refix.max_attempts` (default `3`); past the cap it escalates
+with `rebase-and-refix exhausted after N attempts`. Prefer preventing the
+conflict: when authoring the DAG, add a dependency edge between nodes you know
+co-edit the same file(s) so they run serialized instead of in parallel.
 
 ## Manual-Review Recovery
 

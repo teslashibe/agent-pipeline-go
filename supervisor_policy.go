@@ -22,6 +22,11 @@ type SupervisorPolicy struct {
 	Cleanup    SupervisorCleanupPolicy    `json:"cleanup" yaml:"cleanup"`
 	Timeouts   SupervisorTimeoutPolicy    `json:"timeouts" yaml:"timeouts"`
 
+	// RebaseRefix bounds the rebase-and-refix recovery for a conflicting child
+	// PR: once a node exceeds MaxAttempts rebase-and-refix cycles the case
+	// escalates with a distinct reason instead of looping (#206).
+	RebaseRefix SupervisorRebaseRefixPolicy `json:"rebase_refix" yaml:"rebase_refix"`
+
 	// FinalReview declares the provider, model, and timeout for the
 	// final-validation reviewer plus an ordered failover list so a
 	// quota-limited provider fails over mid-attempt instead of stalling the
@@ -112,6 +117,15 @@ type SupervisorProvidersPolicy struct {
 	OnSessionLimit string   `json:"on_session_limit,omitempty" yaml:"on_session_limit,omitempty"`
 }
 
+// SupervisorRebaseRefixPolicy bounds the rebase-and-refix recovery for a
+// conflicting child PR (#206). MaxAttempts caps how many times the supervisor
+// regenerates a node's change on the merged feature-branch head before
+// escalating; the default (3) keeps a genuinely unresolvable conflict from
+// looping.
+type SupervisorRebaseRefixPolicy struct {
+	MaxAttempts int `json:"max_attempts,omitempty" yaml:"max_attempts,omitempty"`
+}
+
 // SupervisorTimeoutPolicy declares the three per-operation timeout classes so an
 // operator can size long-running work independently of the reconcile tick.
 // TickSeconds bounds a single reconcile tick; StageSeconds bounds a provider
@@ -121,14 +135,28 @@ type SupervisorTimeoutPolicy struct {
 	TickSeconds        int `json:"tick_seconds,omitempty" yaml:"tick_seconds,omitempty"`
 	StageSeconds       int `json:"stage_seconds,omitempty" yaml:"stage_seconds,omitempty"`
 	FinalReviewSeconds int `json:"final_review_seconds,omitempty" yaml:"final_review_seconds,omitempty"`
+	// WorkerStartSeconds bounds a single worker-start launch as its own class,
+	// detached from the short reconcile-tick deadline so normal worktree creation
+	// on a large repo is never SIGKILLed by a tick-sized bound (#205). Default is
+	// generous (5m) to cover fetch/ref setup under I/O contention.
+	WorkerStartSeconds int `json:"worker_start_seconds,omitempty" yaml:"worker_start_seconds,omitempty"`
+	// WorkerStartMaxAttempts caps consecutive worker-start timeouts for a node
+	// before it escalates via the normal escalation path with a distinct reason,
+	// instead of re-failing under the same deadline forever (#205).
+	WorkerStartMaxAttempts int `json:"worker_start_max_attempts,omitempty" yaml:"worker_start_max_attempts,omitempty"`
 }
 
 // Timeout-class defaults (seconds). Tick is deliberately short (polled); the
-// final-review default is 30 minutes.
+// final-review default is 30 minutes; worker-start is 5 minutes so a large-repo
+// worktree/fetch setup is not killed by a tick-sized bound (#205).
 const (
 	DefaultSupervisorTickSeconds        = 5
 	DefaultSupervisorStageSeconds       = 30 * 60
 	DefaultSupervisorFinalReviewSeconds = 30 * 60
+	DefaultSupervisorWorkerStartSeconds = 5 * 60
+	// DefaultSupervisorWorkerStartMaxAttempts is the retry cap for worker-start
+	// timeouts before a node escalates (#205).
+	DefaultSupervisorWorkerStartMaxAttempts = 3
 )
 
 // Merge authority values.
@@ -159,6 +187,10 @@ const (
 	DefaultOperatorActionsPerNode  = 3
 	DefaultOperatorActionsPerStack = 10
 )
+
+// DefaultRebaseRefixMaxAttempts bounds rebase-and-refix cycles for a conflicting
+// child PR before the case escalates (#206).
+const DefaultRebaseRefixMaxAttempts = 3
 
 // DefaultFinalReviewProvider is the reviewer used when neither the policy nor
 // an env override names one.
@@ -231,6 +263,9 @@ func (p *SupervisorPolicy) Normalize() {
 	if p.Operator.ActionsPerStack <= 0 {
 		p.Operator.ActionsPerStack = DefaultOperatorActionsPerStack
 	}
+	if p.RebaseRefix.MaxAttempts <= 0 {
+		p.RebaseRefix.MaxAttempts = DefaultRebaseRefixMaxAttempts
+	}
 	// A fresh cleanup block (both mode fields empty) has never been persisted,
 	// so we apply the full defaults including FinalPRClosesIssues=true. Once
 	// the block is non-empty (i.e. round-tripped through stack state) Normalize
@@ -246,6 +281,14 @@ func (p *SupervisorPolicy) Normalize() {
 	// 30-minute default so a tick-sized policy value can never SIGKILL a review.
 	if p.Timeouts.FinalReviewSeconds < DefaultSupervisorFinalReviewSeconds {
 		p.Timeouts.FinalReviewSeconds = DefaultSupervisorFinalReviewSeconds
+	}
+	// Worker-start defaults generously (unlike final review it is not clamped, so
+	// an operator can tune it down for a small repo). Zero/unset -> the default.
+	if p.Timeouts.WorkerStartSeconds <= 0 {
+		p.Timeouts.WorkerStartSeconds = DefaultSupervisorWorkerStartSeconds
+	}
+	if p.Timeouts.WorkerStartMaxAttempts <= 0 {
+		p.Timeouts.WorkerStartMaxAttempts = DefaultSupervisorWorkerStartMaxAttempts
 	}
 	cleanupFresh := strings.TrimSpace(p.Cleanup.OnNodeMerge) == "" &&
 		strings.TrimSpace(p.Cleanup.OnStackComplete) == ""
@@ -370,6 +413,11 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 			p.Operator.ActionsPerStack = n
 		}
 	}
+	if v := envTrim("AGENT_STACK_REBASE_REFIX_MAX_ATTEMPTS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.RebaseRefix.MaxAttempts = n
+		}
+	}
 	if v := envTrim("AGENT_STACK_OPERATOR_PROVIDER"); v != "" {
 		p.Operator.Provider = v
 	}
@@ -392,6 +440,16 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 	if v := envTrim("AGENT_STACK_FINAL_REVIEW_TIMEOUT_SECONDS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			p.Timeouts.FinalReviewSeconds = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_WORKER_START_TIMEOUT_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.Timeouts.WorkerStartSeconds = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_WORKER_START_MAX_ATTEMPTS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.Timeouts.WorkerStartMaxAttempts = n
 		}
 	}
 	if v := envTrim("AGENT_STACK_CLEANUP_ON_NODE_MERGE"); v != "" {

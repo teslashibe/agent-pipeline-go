@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -67,6 +68,12 @@ type IssueStackPREvidence struct {
 	BranchFresh             bool
 	Approved                bool
 	ChangedFiles            []string
+	// MergeStateStatus is the raw GitHub mergeStateStatus (e.g. BEHIND, DIRTY,
+	// CLEAN, UNKNOWN). It is the classification input the recovery family uses to
+	// route a stuck child PR to "behind" (fast-forward) vs "conflicting"
+	// (rebase-and-refix) recovery (#206). BranchFresh is the derived boolean;
+	// MergeStateStatus preserves the distinction the boolean flattens away.
+	MergeStateStatus string
 }
 
 type IssueStackMergeEvidence struct {
@@ -104,6 +111,16 @@ type IssueStackSupervisor struct {
 	// from this deadline (detached from the tick-bounded ctx) so a tick-sized
 	// global timeout cannot SIGKILL a multi-minute review (#172).
 	FinalReviewTimeout time.Duration
+	// WorkerStartTimeout bounds a single worker-start launch as its own timeout
+	// class. Every StartWorker/StartPipeline call runs under workerStartContext
+	// derived from this deadline (detached from the tick-bounded ctx) so normal
+	// worktree creation on a large repo is never killed by a short reconcile tick
+	// (#205).
+	WorkerStartTimeout time.Duration
+	// WorkerStartMaxAttempts caps consecutive worker-start timeouts for a node
+	// before it escalates instead of re-failing under the same deadline forever
+	// (#205).
+	WorkerStartMaxAttempts int
 
 	// DeferredACs is the review.deferred_acs policy ("allow"|"block") threaded
 	// into every stack-node pipeline config so the stack supervisor surface honors
@@ -116,6 +133,16 @@ type IssueStackSupervisor struct {
 	// CleanupRunner runs the cleanup engine. Overridable so tests inject a fake;
 	// defaults to Cleanup.
 	CleanupRunner func(context.Context, CleanupOptions) (CleanupResult, error)
+
+	// writeGuard threads the per-tick optimistic-concurrency expectation through
+	// every state write the tick makes (persistSideEffect, blocked persists, the
+	// final write, and the shared final validator). It is set at the top of
+	// Reconcile/FixHandoff after the tick's read; when nil (unset, or the store
+	// lacks CAS) writes fall back to unconditional WriteState. Sharing one
+	// pointer across the supervisor's value copies means all writers in a tick
+	// observe one running version, so a foreign `extend` write conflicts loudly
+	// instead of being clobbered (#211).
+	writeGuard *stackWriteGuard
 }
 
 type pipelineStateWriter interface {
@@ -142,6 +169,11 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	if stack.Status == IssueStackStatusCancelled {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
 	}
+	// Optimistic concurrency: every write this tick makes is compared against the
+	// version read here. A concurrent `agent-stack extend` (or cancel/accept)
+	// that lands mid-tick bumps the on-disk version, so the tick's stale write
+	// conflicts and is skipped instead of clobbering the appended node (#211).
+	s.writeGuard = &stackWriteGuard{expected: stack.Version}
 	validationCopy := *stack
 	validationCopy.Nodes = append([]IssueStackNode(nil), stack.Nodes...)
 	validationCopy.Edges = append([]IssueStackEdge(nil), stack.Edges...)
@@ -160,36 +192,50 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 
 	if err := s.ensureFeatureBranch(ctx, stack, &report, now); err != nil {
 		s.persistBlocked(stack, "", err.Error(), now)
-		_ = s.Store.WriteState(stack)
+		if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		return s.result(stack, report, "feature branch verification failed"), nil
 	}
 	if err := s.prepareFinalBranch(ctx, stack, now); err != nil {
+		if errors.Is(err, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		s.persistBlocked(stack, "", err.Error(), now)
-		_ = s.Store.WriteState(stack)
+		if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		return s.result(stack, report, "final branch preparation failed"), nil
 	}
 
 	s.recordDependencyBlockedAudit(stack, now)
-	s.refreshNodes(ctx, stack, &report, now)
+	s.refreshNodes(ctx, parentCtx, stack, &report, now)
 	if err := s.recoverManuallyMergedPRs(ctx, stack, &report, now); err != nil {
-		return IssueStackReconcileResult{}, err
+		return s.reconcileError(stack, report, err)
 	}
 	s.unblockRecoveredDependents(stack, &report, now)
 	s.propagateBlockedDependents(stack, &report, now)
-	if err := s.recoverRuns(ctx, stack, &report, now); err != nil {
-		return IssueStackReconcileResult{}, err
+	// parentCtx (not the tick-bounded ctx): worker-start launches derive their own
+	// worker-start timeout class and must not inherit the short tick deadline (#205).
+	if err := s.recoverRuns(ctx, parentCtx, stack, &report, now); err != nil {
+		return s.reconcileError(stack, report, err)
 	}
-	if err := s.runOperator(ctx, stack, &report, now); err != nil {
-		return IssueStackReconcileResult{}, err
+	if err := s.runOperator(ctx, parentCtx, stack, &report, now); err != nil {
+		return s.reconcileError(stack, report, err)
 	}
 	if err := s.mergeReadyNodes(ctx, stack, &report, now); err != nil {
-		return IssueStackReconcileResult{}, err
+		return s.reconcileError(stack, report, err)
 	}
 	report.HardeningTickets = append(
 		PlanHardeningTickets(report.Failures, SupervisorConfig{Repo: stack.Repo, HardeningThreshold: s.hardeningThreshold(), Now: now}),
 		s.finalValidationFollowUpPlans(stack, now)...,
 	)
 	if err := s.createFollowUpIssues(ctx, stack, report.HardeningTickets, &report, now); err != nil {
+		// A concurrent extend/cancel that conflicted the follow-up persist must
+		// not be swallowed: skip the tick and re-read fresh next tick (#211).
+		if errors.Is(err, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		// Follow-up issue creation is a best-effort side effect. A GitHub
 		// failure here must not abort the tick or drop recovered node state
 		// (e.g. a node just marked complete after a manual-validation merge).
@@ -200,14 +246,17 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	s.propagateBlockedDependents(stack, &report, now)
 	updateIssueStackStatus(stack, now)
 	if stack.Status != IssueStackStatusCompleted && stack.Status != IssueStackStatusFailed && stack.Status != IssueStackStatusCancelled {
-		if err := s.startRunnable(ctx, stack, &report, now); err != nil {
-			return IssueStackReconcileResult{}, err
+		if err := s.startRunnable(ctx, parentCtx, stack, &report, now); err != nil {
+			return s.reconcileError(stack, report, err)
 		}
 	}
 	updateIssueStackStatus(stack, now)
 	// parentCtx (not the tick-bounded ctx): final validation derives its own
 	// final-review timeout class and must not inherit the tick deadline.
 	if err := s.reconcileFinalValidation(parentCtx, stack, &report, now); err != nil {
+		if errors.Is(err, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		s.persistBlocked(stack, "", err.Error(), now)
 	}
 	// Outward escalation + fail-open cleanup run after the final status for this
@@ -219,13 +268,50 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	// can observe progress without parsing logs.
 	stack.LastReconcileAt = &now
 	sortIssueStackState(stack)
-	if err := s.Store.WriteState(stack); err != nil {
+	if err := s.writeGuarded(stack); err != nil {
+		if errors.Is(err, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: write state failed", err)
 	}
 	return s.result(stack, report, "active reconcile completed"), nil
 }
 
+// writeGuarded persists stack through the per-tick write guard (optimistic
+// concurrency). When no guard is set — or the store lacks CAS — it falls back to
+// an unconditional WriteState so existing callers and bare fakes are unaffected.
+func (s IssueStackSupervisor) writeGuarded(stack *IssueStack) error {
+	if s.writeGuard == nil {
+		return s.Store.WriteState(stack)
+	}
+	return s.writeGuard.write(s.Store, stack)
+}
+
+// reconcileError maps a helper error to a reconcile outcome: a version conflict
+// (a concurrent extend/cancel) is a benign skip so the loop re-reads next tick;
+// anything else is a hard error.
+func (s IssueStackSupervisor) reconcileError(stack *IssueStack, report SupervisorReport, err error) (IssueStackReconcileResult, error) {
+	if errors.Is(err, ErrIssueStackVersionConflict) {
+		return s.conflictSkip(stack, report), nil
+	}
+	return IssueStackReconcileResult{}, err
+}
+
+// conflictSkip records that this tick declined to write because the on-disk
+// stack changed underneath it (most often an out-of-band `agent-stack extend`),
+// and returns a benign result. The tick's side effects (worker starts, merges,
+// follow-up issues) are audit-guarded and idempotently re-derived next tick from
+// the fresh state, so skipping the write drops no real progress (#211).
+func (s IssueStackSupervisor) conflictSkip(stack *IssueStack, report SupervisorReport) IssueStackReconcileResult {
+	fmt.Fprintf(os.Stderr, "issue-stack supervisor: skipping write for stack %q: on-disk state changed underneath this tick (concurrent extend/cancel); re-reading fresh next tick\n", stack.StackID)
+	return s.result(stack, report, "skipped write: concurrent modification detected; state re-read on next reconcile")
+}
+
 func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID string) (IssueStackReconcileResult, error) {
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	ctx, cancel := s.boundedContext(ctx)
 	defer cancel()
 	if s.Store == nil {
@@ -238,6 +324,9 @@ func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID st
 	if stack.Status == IssueStackStatusCancelled {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorCancelled, fmt.Sprintf("issue stack %q is cancelled", stack.StackID), nil)
 	}
+	// Guard the write against a concurrent extend/cancel that landed while this
+	// handoff recovery ran (#211).
+	s.writeGuard = &stackWriteGuard{expected: stack.Version}
 	sortIssueStackState(stack)
 	now := s.now()
 	report := SupervisorReport{GeneratedAt: now, Repo: stack.Repo, DryRun: false, CurrentOwner: "stack_supervisor"}
@@ -249,7 +338,7 @@ func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID st
 	if !ok {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorNotFound, fmt.Sprintf("pipeline state for node %s not found", node.ID), nil)
 	}
-	if ok, reason, err := s.recoverVerifiedHandoff(ctx, stack, node, st, &report, now, true); err != nil {
+	if ok, reason, err := s.recoverVerifiedHandoff(ctx, parentCtx, stack, node, st, &report, now, true); err != nil {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "handoff recovery verification failed", err)
 	} else if !ok {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorValidationFailed, reason, nil)
@@ -257,7 +346,10 @@ func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID st
 	updateIssueStackStatus(stack, now)
 	stack.LastReconcileAt = &now
 	sortIssueStackState(stack)
-	if err := s.Store.WriteState(stack); err != nil {
+	if err := s.writeGuarded(stack); err != nil {
+		if errors.Is(err, ErrIssueStackVersionConflict) {
+			return s.conflictSkip(stack, report), nil
+		}
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: write state failed", err)
 	}
 	return s.result(stack, report, "handoff recovery completed"), nil
@@ -278,6 +370,17 @@ func (s IssueStackSupervisor) reconcileFinalValidation(ctx context.Context, stac
 	validator := s.FinalValidator
 	if validator == nil {
 		return errors.New("issue stack supervisor: final validator is required")
+	}
+	// Share the tick's write guard with the default validator so its mid-review
+	// persists honor the same optimistic-concurrency expectation. Final
+	// validation runs a multi-minute review during which an out-of-band extend is
+	// most likely to land; without the shared guard the validator would clobber
+	// it (this is the exact window in the reported race, #211).
+	if s.writeGuard != nil {
+		if fv, ok := validator.(IssueStackFinalValidationService); ok {
+			fv.WriteGuard = s.writeGuard
+			validator = fv
+		}
 	}
 	// Run final validation under its own timeout class. ctx here is the parent
 	// context (operator cancellation / process shutdown) without the reconcile
@@ -302,6 +405,70 @@ func (s IssueStackSupervisor) finalReviewContext(ctx context.Context) (context.C
 		timeout = DefaultIssueStackFinalReviewTimeout
 	}
 	return context.WithTimeout(ctx, timeout)
+}
+
+// workerStartContext derives a context bounded by the worker-start timeout class.
+// Callers pass the parent context (operator cancellation / process shutdown but
+// NOT the reconcile tick deadline), so a worker launch inherits cancellation yet
+// the short tick deadline can never cut its worktree/fetch setup short (#205).
+func (s IssueStackSupervisor) workerStartContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := s.WorkerStartTimeout
+	if timeout <= 0 {
+		timeout = DefaultIssueStackWorkerStartTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+// startWorkerDetached launches (or resumes) a node's worker under the
+// worker-start timeout class derived from parentCtx, never the tick-bounded ctx,
+// so slow worktree/fetch setup on a large repo is not killed by a short reconcile
+// tick (#205). The child is detached from the context lifetime inside StartWorker,
+// so cancelling the derived context after this returns cannot kill the worker.
+func (s IssueStackSupervisor) startWorkerDetached(parentCtx context.Context, pipelineID string, resume bool) error {
+	if s.WorkerStarter == nil {
+		return errors.New("worker starter is required")
+	}
+	startCtx, cancel := s.workerStartContext(parentCtx)
+	defer cancel()
+	return s.WorkerStarter.StartWorker(startCtx, pipelineID, resume)
+}
+
+// workerStartMaxAttempts is the per-node worker-start retry cap: the supervisor
+// field wins, then the built-in default. Once a node's StartAttempts reaches it,
+// a persistent start timeout escalates instead of retrying forever (#205).
+func (s IssueStackSupervisor) workerStartMaxAttempts() int {
+	if s.WorkerStartMaxAttempts > 0 {
+		return s.WorkerStartMaxAttempts
+	}
+	return DefaultIssueStackWorkerStartMaxAttempts
+}
+
+// isWorkerStartTimeoutError reports whether a worker-start error is a transient
+// timeout (context deadline exceeded) rather than a deterministic fault such as a
+// missing worker binary — only the former is retried/self-healed (#205).
+func isWorkerStartTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	return isTransientStartTimeoutReason(err.Error())
+}
+
+// isTransientStartTimeoutReason classifies a stored blocking reason / error text
+// as a transient worker-start timeout so it is not surfaced verbatim to
+// dependents and does not permanently block (#205).
+func isTransientStartTimeoutReason(reason string) bool {
+	r := strings.ToLower(strings.TrimSpace(reason))
+	if r == "" {
+		return false
+	}
+	return strings.Contains(r, "context deadline exceeded") ||
+		(strings.Contains(r, "start worker") && strings.Contains(r, "deadline"))
 }
 
 func (s IssueStackSupervisor) ensureFeatureBranch(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
@@ -355,7 +522,7 @@ func (s IssueStackSupervisor) recordDependencyBlockedAudit(stack *IssueStack, no
 	}
 }
 
-func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) {
+func (s IssueStackSupervisor) refreshNodes(ctx, parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) {
 	if s.PipelineStore == nil {
 		return
 	}
@@ -368,7 +535,7 @@ func (s IssueStackSupervisor) refreshNodes(ctx context.Context, stack *IssueStac
 		if !ok || st == nil {
 			continue
 		}
-		if recovered, _, err := s.recoverVerifiedHandoff(ctx, stack, node, st, report, now, false); err != nil {
+		if recovered, _, err := s.recoverVerifiedHandoff(ctx, parentCtx, stack, node, st, report, now, false); err != nil {
 			s.blockNode(stack, node.ID, err.Error(), report, now)
 			continue
 		} else if recovered {

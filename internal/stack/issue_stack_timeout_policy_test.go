@@ -15,9 +15,11 @@ func TestTimeoutsPolicyPrecedence(t *testing.T) {
 		t.Parallel()
 		stack := &IssueStack{}
 		stack.Supervisor.Policy.Timeouts = SupervisorTimeoutPolicy{
-			TickSeconds:        7,
-			StageSeconds:       600,
-			FinalReviewSeconds: 45 * 60,
+			TickSeconds:            7,
+			StageSeconds:           600,
+			FinalReviewSeconds:     45 * 60,
+			WorkerStartSeconds:     420,
+			WorkerStartMaxAttempts: 5,
 		}
 		svc := IssueStackService{}
 		got := svc.timeouts(stack)
@@ -29,6 +31,23 @@ func TestTimeoutsPolicyPrecedence(t *testing.T) {
 		}
 		if got.FinalReview != 45*time.Minute {
 			t.Fatalf("final review = %s, want 45m from policy", got.FinalReview)
+		}
+		if got.WorkerStart != 420*time.Second {
+			t.Fatalf("worker start = %s, want 420s from policy", got.WorkerStart)
+		}
+		if got.WorkerStartMaxAttempts != 5 {
+			t.Fatalf("worker start max attempts = %d, want 5 from policy", got.WorkerStartMaxAttempts)
+		}
+	})
+
+	t.Run("worker-start service field wins over policy", func(t *testing.T) {
+		t.Parallel()
+		stack := &IssueStack{}
+		stack.Supervisor.Policy.Timeouts = SupervisorTimeoutPolicy{WorkerStartSeconds: 420}
+		svc := IssueStackService{WorkerStartTimeout: 9 * time.Minute}
+		got := svc.timeouts(stack)
+		if got.WorkerStart != 9*time.Minute {
+			t.Fatalf("worker start = %s, want 9m from service field", got.WorkerStart)
 		}
 	})
 
@@ -48,6 +67,12 @@ func TestTimeoutsPolicyPrecedence(t *testing.T) {
 		got := IssueStackService{}.timeouts(&IssueStack{})
 		if got.Tick != DefaultIssueStackTimeout || got.Stage != DefaultIssueStackStageTimeout || got.FinalReview != DefaultIssueStackFinalReviewTimeout {
 			t.Fatalf("defaults not applied: %+v", got)
+		}
+		if got.WorkerStart != DefaultIssueStackWorkerStartTimeout {
+			t.Fatalf("worker start default = %s, want %s", got.WorkerStart, DefaultIssueStackWorkerStartTimeout)
+		}
+		if got.WorkerStartMaxAttempts != DefaultIssueStackWorkerStartMaxAttempts {
+			t.Fatalf("worker start max attempts default = %d, want %d", got.WorkerStartMaxAttempts, DefaultIssueStackWorkerStartMaxAttempts)
 		}
 	})
 }
