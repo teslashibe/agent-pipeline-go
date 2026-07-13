@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -414,12 +415,48 @@ func markNodeRunning(t *testing.T, stack *IssueStack, nodeID, pipelineID string,
 }
 
 type memoryIssueStackStore struct {
-	state  *IssueStack
-	writes []*IssueStack
+	state                 *IssueStack
+	writes                []*IssueStack
+	recordConflictSkipErr error
+	ownerMu               sync.Mutex
+	owners                map[string]bool
 	// onCAS, when set, fires at the start of WriteStateCAS before the version
 	// compare. Tests use it to simulate a concurrent writer (an `agent-stack
 	// extend`) landing between a tick's read and its write (#211).
 	onCAS func(*memoryIssueStackStore)
+}
+
+func (s *memoryIssueStackStore) TryAcquireExclusive(id, purpose string) (func(), error) {
+	key := strings.TrimSpace(id) + ":" + strings.TrimSpace(purpose)
+	s.ownerMu.Lock()
+	defer s.ownerMu.Unlock()
+	if s.owners == nil {
+		s.owners = make(map[string]bool)
+	}
+	if s.owners[key] {
+		return func() {}, fmt.Errorf("%w: %s", ErrIssueStackLockHeld, key)
+	}
+	s.owners[key] = true
+	return func() {
+		s.ownerMu.Lock()
+		delete(s.owners, key)
+		s.ownerMu.Unlock()
+	}, nil
+}
+
+func (s *memoryIssueStackStore) RecordConflictSkip(id string, at time.Time, body string) (*IssueStack, error) {
+	if s.recordConflictSkipErr != nil {
+		return nil, s.recordConflictSkipErr
+	}
+	if s.state == nil || s.state.StackID != id {
+		return nil, fmt.Errorf("stack %q not found", id)
+	}
+	s.state.ConflictSkips++
+	s.state.LastConflictSkipAt = &at
+	s.state.Version++
+	s.state.AppendAudit(IssueStackAuditConflictSkip, "", "", s.state.Status, body, at)
+	s.writes = append(s.writes, cloneIssueStack(s.state))
+	return cloneIssueStack(s.state), nil
 }
 
 func newMemoryIssueStackStore(state *IssueStack) *memoryIssueStackStore {

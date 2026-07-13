@@ -2,13 +2,106 @@ package stack
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	pipeline "github.com/teslashibe/agent-pipeline-go"
 )
+
+type blockingPipelineStarter struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	calls   int
+}
+
+func (b *blockingPipelineStarter) StartPipeline(_ context.Context, _ PipelineConfig) (string, error) {
+	b.mu.Lock()
+	b.calls++
+	b.mu.Unlock()
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return "pipe-exclusive", nil
+}
+
+func (b *blockingPipelineStarter) callCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.calls
+}
+
+func TestIssueStackSupervisorReconcileExclusivePreventsDuplicateWorkerStart(t *testing.T) {
+	now := time.Date(2026, 7, 13, 21, 0, 0, 0, time.UTC)
+	state := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(state)
+	blocking := &blockingPipelineStarter{started: make(chan struct{}), release: make(chan struct{})}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+	supervisor.Starter = blocking
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := supervisor.Reconcile(context.Background(), state.StackID)
+		firstDone <- err
+	}()
+	<-blocking.started
+
+	_, err := supervisor.Reconcile(context.Background(), state.StackID)
+	if !errors.Is(err, ErrIssueStackLockHeld) || IssueStackErrorCodeFor(err) != IssueStackErrorConflict {
+		t.Fatalf("overlapping reconcile error = %v code=%s, want lock-held stack_conflict", err, IssueStackErrorCodeFor(err))
+	}
+	if got := blocking.callCount(); got != 1 {
+		t.Fatalf("worker starts while first tick owns lock = %d, want 1", got)
+	}
+	close(blocking.release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+}
+
+func TestIssueStackSupervisorReconcileExclusivePreventsDuplicateMerge(t *testing.T) {
+	now := time.Date(2026, 7, 13, 21, 5, 0, 0, time.UTC)
+	state := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, state, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(state)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	gh := &fakeIssueStackGitHub{
+		prs:    map[int]*IssueStackPREvidence{10: issueStackPassingPR(10, state.FeatureBranch)},
+		merges: map[int]*IssueStackMergeEvidence{10: {Merged: true, SHA: "merge-10", PRNumber: 10}},
+		onGetPREvidence: func() {
+			once.Do(func() {
+				close(started)
+				<-release
+			})
+		},
+	}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": completedPipelineState("pipe-88", 88, 10, now),
+	}}, &fakePipelineStarter{}, gh, now)
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := supervisor.Reconcile(context.Background(), state.StackID)
+		firstDone <- err
+	}()
+	<-started
+	if _, err := supervisor.Reconcile(context.Background(), state.StackID); !errors.Is(err, ErrIssueStackLockHeld) {
+		t.Fatalf("overlapping merge reconcile error = %v, want ErrIssueStackLockHeld", err)
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+	if len(gh.mergeCalls) != 1 {
+		t.Fatalf("merge calls = %v, want exactly one", gh.mergeCalls)
+	}
+}
 
 func TestIssueStackSupervisorHappyPathTargetsFeatureBranchAndStartsDependentAfterMerge(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)

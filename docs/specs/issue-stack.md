@@ -122,6 +122,21 @@ therefore safe to run repeatedly (per `AGENTS.md`), and
 `IssueStackErrorHint` advertises "re-run with the same -stack-id to retry
 idempotently."
 
+**Exclusive tick ownership:** every production reconcile entry point
+(`reconcile`, `final-validate`, and each `supervise` tick) takes the same
+non-blocking per-stack `reconcile` flock before its initial supervisor read and
+holds it through every side effect and the final write. An overlapping tick
+fails immediately with `stack_conflict`, before a worker start or merge can run;
+different stacks remain independent. The daemon's longer-lived `supervise` lock
+is separate and still prevents two daemons from owning one stack.
+
+`extend` intentionally does not take the reconcile lock. It writes through the
+CAS/state-write lock while supervise stays live. If it lands during a tick, the
+tick may encounter one stale-write conflict, atomically re-read the winning
+state, increment `conflict_skips`, stamp `last_conflict_skip_at`, and append a
+`conflict_skip` audit event. The next tick starts from that fresh state, so no
+operator shutdown window is required.
+
 ## Supervisor responsibilities
 
 `IssueStackSupervisor` (`issue_stack_supervisor.go:66`) wires collaborators behind
@@ -190,7 +205,9 @@ review) each carry a default, a `SupervisorPolicy.Timeouts` override, and an
 
 ## Store / persistence separation
 
-`IssueStackStore { WriteState; ReadState }` isolates persistence.
+`IssueStackStore { WriteState; ReadState }` isolates persistence; the disk store
+also supplies optional exclusive-ownership and conflict-skip extensions used by
+the production supervisor.
 `IssueStackDiskStore` (`issue_stack_store.go:30`) writes one JSON file per stack
 via atomic temp-file + `os.Rename`; `IssueStackStateDir()` resolves
 `AGENT_ISSUE_STACK_STATE_DIR` → `AGENT_STATE_DIR/stacks` → `~/.agent-pipeline/stacks`.
@@ -231,7 +248,9 @@ contract after each successful tick: `heartbeat_at`, a monotonically increasing
 that persisted cadence to report the heartbeat age and marks it stale only when
 `age > (2 * interval) + jitter`. Manual `reconcile` does not update these
 supervise-specific fields. `conflict_skips` and `soft_continues` are durable
-resilience counters; their taxonomy may be extended by later hardening work.
+resilience counters. A conflict skip also exposes `last_conflict_skip_at` and a
+`conflict_skip` audit record, so both `status` and audit consumers can identify
+when the fresh-read path ran.
 
 ### Escalation (`supervisor.escalation`, `IssueStack.Escalation`)
 

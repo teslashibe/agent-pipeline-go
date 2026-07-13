@@ -52,3 +52,36 @@ func TestIssueStackDiskStoreWriteStateCAS(t *testing.T) {
 		t.Fatalf("on-disk version after rejected stale write = %#v, want version 2", after)
 	}
 }
+
+func TestIssueStackDiskStoreRecordConflictSkipUsesFreshState(t *testing.T) {
+	dir := t.TempDir()
+	store := NewIssueStackDiskStoreAt(dir)
+	now := time.Date(2026, 7, 13, 21, 0, 0, 0, time.UTC)
+	state := &IssueStack{StackID: "stack-conflict", Repo: "owner/repo", Status: IssueStackStatusRunning, Version: 4, CreatedAt: now, UpdatedAt: now}
+	if err := store.WriteState(state); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+
+	// This node represents the fresh extend snapshot the stale reconcile must
+	// preserve while adding its conflict marker.
+	fresh, _ := store.ReadState(state.StackID)
+	fresh.Nodes = append(fresh.Nodes, IssueStackNode{ID: "owner/repo#242", Status: IssueStackNodePending})
+	if err := store.WriteStateCAS(fresh, 4); err != nil {
+		t.Fatalf("WriteStateCAS extend: %v", err)
+	}
+
+	at := now.Add(time.Minute)
+	recorded, err := store.RecordConflictSkip(state.StackID, at, "stale reconcile skipped")
+	if err != nil {
+		t.Fatalf("RecordConflictSkip: %v", err)
+	}
+	if recorded.Version != 6 || recorded.ConflictSkips != 1 || recorded.LastConflictSkipAt == nil || !recorded.LastConflictSkipAt.Equal(at) {
+		t.Fatalf("recorded conflict state = %#v", recorded)
+	}
+	if len(recorded.Nodes) != 1 || recorded.Nodes[0].ID != "owner/repo#242" {
+		t.Fatalf("fresh extended nodes were not preserved: %#v", recorded.Nodes)
+	}
+	if got := recorded.AuditEvents[len(recorded.AuditEvents)-1]; got.Action != IssueStackAuditConflictSkip || got.Body != "stale reconcile skipped" {
+		t.Fatalf("conflict audit = %#v", got)
+	}
+}

@@ -102,6 +102,7 @@ const (
 	IssueStackAuditOperator             = pipeline.IssueStackAuditOperator
 	IssueStackAuditOperatorAdvice       = pipeline.IssueStackAuditOperatorAdvice
 	IssueStackAuditOperatorExtend       = pipeline.IssueStackAuditOperatorExtend
+	IssueStackAuditConflictSkip         = pipeline.IssueStackAuditConflictSkip
 	IssueStackAuditEscalate             = pipeline.IssueStackAuditEscalate
 	IssueStackActorOperator             = pipeline.IssueStackActorOperator
 	OperatorActionRecoverManualMerge    = pipeline.OperatorActionRecoverManualMerge
@@ -209,6 +210,7 @@ var (
 	ErrRateLimited                    = pipeline.ErrRateLimited
 	ErrSessionLimited                 = pipeline.ErrSessionLimited
 	ErrIssueStackVersionConflict      = pipeline.ErrIssueStackVersionConflict
+	ErrIssueStackLockHeld             = pipeline.ErrIssueStackLockHeld
 	ErrProviderAuthExhausted          = pipeline.ErrProviderAuthExhausted
 	EvaluatePRMergeGate               = pipeline.EvaluatePRMergeGate
 	EvaluateQARuntimeGate             = pipeline.EvaluateQARuntimeGate

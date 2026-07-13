@@ -53,6 +53,20 @@ type versionedIssueStackStore interface {
 	WriteStateCAS(state *IssueStack, expectedVersion int) error
 }
 
+// exclusiveIssueStackStore is the optional per-stack ownership extension used
+// by production disk stores. Reconcile acquires the stable "reconcile" purpose
+// before its first read and holds it through all side effects and the final
+// write. Bare test stores may omit it.
+type exclusiveIssueStackStore interface {
+	TryAcquireExclusive(id, purpose string) (func(), error)
+}
+
+// conflictSkipIssueStackStore atomically annotates the fresh persisted state
+// after a reconcile CAS conflict, preserving the operator mutation that won.
+type conflictSkipIssueStackStore interface {
+	RecordConflictSkip(id string, at time.Time, body string) (*IssueStack, error)
+}
+
 // stackWriteGuard threads a single "expected on-disk version" through every
 // write a supervisor tick makes. It starts at the version read at tick start and
 // advances by one after each successful compare-and-swap write, so repeated
@@ -438,7 +452,7 @@ func (s IssueStackService) mutateWithRetry(ctx context.Context, stackID string, 
 		}
 		return stack, nil
 	}
-	return nil, NewIssueStackError(IssueStackErrorConflict, fmt.Sprintf("issue stack %q kept changing underneath this write after %d attempts; re-read with `agent-stack status` and retry (stop the supervisor before extend for a quiet window)", strings.TrimSpace(stackID), issueStackWriteMaxAttempts), lastConflict)
+	return nil, NewIssueStackError(IssueStackErrorConflict, fmt.Sprintf("issue stack %q kept changing underneath this write after %d attempts; re-read with `agent-stack status` and retry; extend remains supported while supervise is running", strings.TrimSpace(stackID), issueStackWriteMaxAttempts), lastConflict)
 }
 
 // writeStateCAS writes via the store's compare-and-swap path when available,

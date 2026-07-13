@@ -186,7 +186,7 @@ func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, 
 	store := pipeline.NewIssueStackDiskStoreAt(*stateDir)
 	unlock, err := store.TryAcquireExclusive(id, "supervise")
 	if err != nil {
-		fmt.Fprintf(stderr, "supervise: %v\n", err)
+		writeError(stderr, pipeline.IssueStackErrorConflict, "supervise already owns stack "+fmt.Sprintf("%q", id)+"; let the current daemon exit before starting another")
 		return 2
 	}
 	defer unlock()
@@ -247,7 +247,10 @@ func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, 
 			state.SupervisePID = supervisePID()
 			state.SuperviseIntervalSeconds = (*interval).Seconds()
 			state.SuperviseJitterSeconds = (*jitter).Seconds()
-			if strings.HasPrefix(result.Message, "skipped write: concurrent modification") {
+			if strings.HasPrefix(result.Message, "skipped write: concurrent modification") &&
+				(result.State == nil || result.State.LastConflictSkipAt == nil) {
+				// Compatibility for injected/legacy services. The production reconcile
+				// path records the counter, timestamp, and audit atomically itself.
 				state.ConflictSkips++
 			}
 		})
