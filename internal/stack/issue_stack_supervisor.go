@@ -547,8 +547,15 @@ func isTransientGHOpsError(err error) bool {
 }
 
 func (s IssueStackSupervisor) recordStackInfraDefer(stack *IssueStack, operation string, transient SupervisorInfraError, err error, report *SupervisorReport, now time.Time) bool {
-	if stack.SoftDefer == nil || stack.SoftDefer.Operation != operation || stack.SoftDefer.Class != transient.Class {
+	// Consecutive means no successful retry of this operation has happened;
+	// changing from (say) a GitHub 503 to a killed git process must not let an
+	// unhealthy operation evade the cap. Keep the latest class/hint for the
+	// eventual actionable block, but reset only when the operation changes.
+	if stack.SoftDefer == nil || stack.SoftDefer.Operation != operation {
 		stack.SoftDefer = &IssueStackSoftDeferState{Operation: operation, Class: transient.Class, Hint: transient.Hint}
+	} else {
+		stack.SoftDefer.Class = transient.Class
+		stack.SoftDefer.Hint = transient.Hint
 	}
 	stack.SoftDefer.Consecutive++
 	stack.SoftContinues++

@@ -596,8 +596,12 @@ func (s IssueStackSupervisor) recordTransientGHOpsDefer(stack *IssueStack, node 
 	maxAttempts := DefaultIssueStackGHOpsMaxDeferAttempts
 	if node.GHOpsDeferAttempts >= maxAttempts {
 		reason := fmt.Sprintf("infra: %s failed after %d consecutive soft-defers (class=%s): %v; remediation: %s", op, node.GHOpsDeferAttempts, transient.Class, err, transient.Hint)
-		s.recordMergeGate(stack, node, false, reason, report, now)
-		stack.AppendAudit(IssueStackAuditEscalation, node.ID, "", node.Status, "category=infra "+reason, now)
+		// A merge-gate result alone leaves the node running, so the stack never
+		// becomes blocked and the normal escalation state machine cannot fire.
+		// Use the durable node-block path used by other capped retries instead.
+		s.blockNode(stack, node.ID, reason, report, now)
+		s.escalate(stack, node, reason, report, now)
+		stack.AppendAudit(IssueStackAuditEscalation, node.ID, "", stack.Status, "category=infra "+reason, now)
 		return false
 	}
 	reason := fmt.Sprintf("%s deferred (class=%s, transient attempt %d/%d): %v", op, transient.Class, node.GHOpsDeferAttempts, maxAttempts, err)

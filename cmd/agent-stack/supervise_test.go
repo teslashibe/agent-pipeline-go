@@ -228,7 +228,11 @@ func TestSuperviseSoftContinuesTransientTaxonomyAndCaps(t *testing.T) {
 	}
 	errs := make([]error, superviseSoftDeferMax)
 	for i := range errs {
-		errs[i] = errors.New("HTTP 503 Service Unavailable")
+		if i%2 == 0 {
+			errs[i] = errors.New("HTTP 503 Service Unavailable")
+		} else {
+			errs[i] = errors.New("worker: signal: killed")
+		}
 	}
 	var stdout, stderr bytes.Buffer
 	code := runSupervise(context.Background(), []string{"-state-dir", dir, "-stack-id", "stack-cap", "-max-ticks", fmt.Sprint(superviseSoftDeferMax)}, &stdout, &stderr, func(string) stackService { return &sequenceStackService{errors: errs} })

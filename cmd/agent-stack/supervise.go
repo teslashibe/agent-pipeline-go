@@ -241,8 +241,14 @@ func runSuperviseWorker(ctx context.Context, args []string, stdout, stderr io.Wr
 			if transient, ok := pipeline.ClassifySupervisorInfraError(err); ok {
 				persisted, persistErr := updateSuperviseState(store, id, nil, func(state *pipeline.IssueStack) {
 					state.SoftContinues++
-					if state.SoftDefer == nil || state.SoftDefer.Operation != "supervise reconcile" || state.SoftDefer.Class != transient.Class {
+					// A class change is still another consecutive failed reconcile.
+					// Reset only after a successful reconcile, not when a 5xx becomes
+					// a killed process (or vice versa).
+					if state.SoftDefer == nil || state.SoftDefer.Operation != "supervise reconcile" {
 						state.SoftDefer = &pipeline.IssueStackSoftDeferState{Operation: "supervise reconcile", Class: transient.Class, Hint: transient.Hint}
+					} else {
+						state.SoftDefer.Class = transient.Class
+						state.SoftDefer.Hint = transient.Hint
 					}
 					state.SoftDefer.Consecutive++
 					if state.SoftDefer.Consecutive >= superviseSoftDeferMax {

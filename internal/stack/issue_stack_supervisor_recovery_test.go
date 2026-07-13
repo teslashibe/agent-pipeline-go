@@ -21,6 +21,11 @@ func TestIssueStackSupervisorFeatureBranchInfraDefersAreCapped(t *testing.T) {
 	supervisor.BranchManager = branch
 
 	for attempt := 1; attempt <= DefaultIssueStackGHOpsMaxDeferAttempts; attempt++ {
+		if attempt%2 == 0 {
+			branch.err = errors.New("git fetch: signal: killed")
+		} else {
+			branch.err = errors.New("HTTP 503 Service Unavailable")
+		}
 		result, err := supervisor.Reconcile(context.Background(), stack.StackID)
 		if err != nil {
 			t.Fatalf("attempt %d: %v", attempt, err)
@@ -107,9 +112,12 @@ func TestIssueStackSupervisorEvidenceAndMergeDefersAreOperationScoped(t *testing
 	node := &stack.Nodes[0]
 	report := &SupervisorReport{}
 	supervisor := IssueStackSupervisor{}
-	err := errors.New("HTTP 502 Bad Gateway")
+	errs := []error{
+		errors.New("HTTP 502 Bad Gateway"),
+		errors.New("git fetch: signal: killed"),
+	}
 
-	if !supervisor.recordTransientGHOpsDefer(stack, node, "merge", err, report, now) {
+	if !supervisor.recordTransientGHOpsDefer(stack, node, "merge", errs[0], report, now) {
 		t.Fatal("first merge transient unexpectedly reached cap")
 	}
 	// A successful evidence operation must not erase a merge-operation streak.
@@ -118,13 +126,19 @@ func TestIssueStackSupervisorEvidenceAndMergeDefersAreOperationScoped(t *testing
 		t.Fatalf("unrelated success reset merge streak: %#v", node)
 	}
 	for attempt := 2; attempt <= DefaultIssueStackGHOpsMaxDeferAttempts; attempt++ {
-		keepGoing := supervisor.recordTransientGHOpsDefer(stack, node, "merge", err, report, now)
+		keepGoing := supervisor.recordTransientGHOpsDefer(stack, node, "merge", errs[(attempt-1)%len(errs)], report, now)
 		if (attempt < DefaultIssueStackGHOpsMaxDeferAttempts) != keepGoing {
 			t.Fatalf("attempt %d keepGoing=%v", attempt, keepGoing)
 		}
 	}
 	if !strings.Contains(node.BlockingReason, "class=http-5xx") || !strings.Contains(node.BlockingReason, "remediation:") {
 		t.Fatalf("capped merge reason = %q", node.BlockingReason)
+	}
+	if node.Status != IssueStackNodeBlocked || stack.Status != IssueStackStatusBlocked {
+		t.Fatalf("capped merge was not durably blocked: node=%s stack=%s", node.Status, stack.Status)
+	}
+	if len(report.Decisions) == 0 || report.Decisions[len(report.Decisions)-1].Action != "escalate" {
+		t.Fatalf("capped merge did not enter escalation path: %#v", report.Decisions)
 	}
 	supervisor.resetTransientGHOpsDefer(node, "merge")
 	if node.GHOpsDeferAttempts != 0 || node.GHOpsDeferOperation != "" {
