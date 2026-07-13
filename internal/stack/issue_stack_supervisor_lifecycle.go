@@ -393,7 +393,13 @@ func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNod
 	}
 	if ev != nil {
 		in.BaseBranch = ev.BaseBranch
-		in.CIStatus = firstNonEmptyIntake(ev.CIStatus, in.CIStatus)
+		// Prefer pipeline-local check results when evidence CI is unknown/omitted
+		// (minimal gh pr view projection no longer fetches statusCheckRollup).
+		if evCI := strings.TrimSpace(ev.CIStatus); evCI != "" && !strings.EqualFold(evCI, "unknown") {
+			in.CIStatus = evCI
+		} else if in.CIStatus == "" {
+			in.CIStatus = firstNonEmptyIntake(ev.CIStatus, "unknown")
+		}
 		in.LocalVerificationStatus = firstNonEmptyIntake(ev.LocalVerificationStatus, in.LocalVerificationStatus)
 		in.BranchFresh = ev.BranchFresh
 		if ev.LinkedIssue > 0 {
@@ -1156,6 +1162,9 @@ func (s IssueStackSupervisor) finalValidationFollowUpPlans(stack *IssueStack, no
 		if !ok || st == nil {
 			continue
 		}
+		if !pipelineStateReadyForFollowUps(st) {
+			continue
+		}
 		repo := firstNonEmptyIntake(st.Repo, node.Repo, stack.Repo)
 		if st.Review != nil && !st.Review.AllMet {
 			for i, issue := range st.Review.BlockingIssues {
@@ -1200,6 +1209,18 @@ func (s IssueStackSupervisor) finalValidationFollowUpPlans(stack *IssueStack, no
 		}
 	}
 	return plans
+}
+
+func pipelineStateReadyForFollowUps(st *PipelineState) bool {
+	if st == nil {
+		return false
+	}
+	switch st.Status {
+	case PipelineStatusCompleted, PipelineStatusFailed, PipelineStatusManualReview:
+		return true
+	default:
+		return false
+	}
 }
 
 func finalValidationSignature(repo string, issue int, pipelineID, source, title, discriminator string) string {

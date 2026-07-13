@@ -32,8 +32,11 @@ func (g GitHubEvidenceClient) GetPullRequestEvidence(ctx context.Context, repo s
 	if strings.TrimSpace(repo) == "" || number <= 0 {
 		return nil, errors.New("gh: repo and PR number are required")
 	}
+	// Keep the JSON projection minimal. commits/files/statusCheckRollup on large
+	// PRs routinely exceed reconcile tick deadlines (context deadline exceeded),
+	// leaving stacks stuck with MERGED PRs that never flip node.merged=true.
 	out, err := g.Run(ctx, "pr", "view", fmt.Sprintf("%d", number), "-R", repo,
-		"--json", "number,url,state,mergedAt,headRefName,baseRefName,reviewDecision,mergeStateStatus,commits,files,closingIssuesReferences,statusCheckRollup")
+		"--json", "number,url,state,mergedAt,headRefName,baseRefName,reviewDecision,mergeStateStatus,closingIssuesReferences")
 	if err != nil {
 		return nil, err
 	}
@@ -121,14 +124,16 @@ func parseIssueStackPREvidence(out string) (*IssueStackPREvidence, error) {
 			ev.ChangedFiles = append(ev.ChangedFiles, file.Path)
 		}
 	}
+	// Empty rollup means CI was omitted from the projection (or truly absent) —
+	// never invent "passed". Downstream merge gates treat unknown/empty as skip.
 	if len(raw.StatusCheckRollup) == 0 {
-		ev.CIStatus = "passed"
+		ev.CIStatus = "unknown"
 	}
 	for _, check := range raw.StatusCheckRollup {
 		conclusion := strings.ToLower(strings.TrimSpace(firstNonEmptyIntake(check.Conclusion, check.Status)))
 		switch conclusion {
 		case "", "success", "passed", "completed", "neutral", "skipped":
-			if ev.CIStatus == "" {
+			if ev.CIStatus == "" || ev.CIStatus == "unknown" {
 				ev.CIStatus = "passed"
 			}
 		default:
@@ -137,7 +142,7 @@ func parseIssueStackPREvidence(out string) (*IssueStackPREvidence, error) {
 		}
 	}
 	if ev.CIStatus == "" {
-		ev.CIStatus = "passed"
+		ev.CIStatus = "unknown"
 	}
 	return ev, nil
 }
