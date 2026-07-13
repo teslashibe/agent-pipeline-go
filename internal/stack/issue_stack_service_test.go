@@ -574,6 +574,31 @@ func TestIssueStackSupervisorReconcileSkipsWriteOnConcurrentExtend(t *testing.T)
 	}
 }
 
+// A conflict skip is only successful when its fresh-state marker is durable:
+// otherwise status and audit would falsely omit a real skipped tick.
+func TestIssueStackSupervisorConflictSkipPersistenceFailureIsReturned(t *testing.T) {
+	now := time.Date(2026, 7, 13, 23, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	store.recordConflictSkipErr = errors.New("disk full")
+	store.onCAS = func(s *memoryIssueStackStore) {
+		s.state.Version++
+		s.onCAS = nil
+	}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+
+	_, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err == nil {
+		t.Fatal("Reconcile succeeded despite conflict-skip persistence failure")
+	}
+	if !strings.Contains(err.Error(), "record conflict skip") || !errors.Is(err, store.recordConflictSkipErr) {
+		t.Fatalf("Reconcile error = %v, want wrapped conflict-skip persistence error", err)
+	}
+	if store.state.ConflictSkips != 0 || store.state.LastConflictSkipAt != nil {
+		t.Fatalf("failed persistence must not claim a recorded skip: %#v", store.state)
+	}
+}
+
 // AC 2: extend rejects duplicate node IDs and cycle-creating edges.
 func TestIssueStackServiceExtendRejectsDuplicatesAndCycles(t *testing.T) {
 	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)

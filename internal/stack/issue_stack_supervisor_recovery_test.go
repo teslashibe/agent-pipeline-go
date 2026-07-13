@@ -415,10 +415,11 @@ func markNodeRunning(t *testing.T, stack *IssueStack, nodeID, pipelineID string,
 }
 
 type memoryIssueStackStore struct {
-	state   *IssueStack
-	writes  []*IssueStack
-	ownerMu sync.Mutex
-	owners  map[string]bool
+	state                 *IssueStack
+	writes                []*IssueStack
+	recordConflictSkipErr error
+	ownerMu               sync.Mutex
+	owners                map[string]bool
 	// onCAS, when set, fires at the start of WriteStateCAS before the version
 	// compare. Tests use it to simulate a concurrent writer (an `agent-stack
 	// extend`) landing between a tick's read and its write (#211).
@@ -444,6 +445,9 @@ func (s *memoryIssueStackStore) TryAcquireExclusive(id, purpose string) (func(),
 }
 
 func (s *memoryIssueStackStore) RecordConflictSkip(id string, at time.Time, body string) (*IssueStack, error) {
+	if s.recordConflictSkipErr != nil {
+		return nil, s.recordConflictSkipErr
+	}
 	if s.state == nil || s.state.StackID != id {
 		return nil, fmt.Errorf("stack %q not found", id)
 	}
