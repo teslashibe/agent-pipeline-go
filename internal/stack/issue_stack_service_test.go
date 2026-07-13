@@ -54,6 +54,86 @@ func TestIssueStackServiceSubmitPersistsSupervisorPolicy(t *testing.T) {
 	}
 }
 
+func TestIssueStackStatusReportsHeartbeatLiveness(t *testing.T) {
+	now := time.Date(2026, 7, 13, 20, 0, 0, 0, time.UTC)
+	heartbeat := now.Add(-65 * time.Second)
+	store := NewIssueStackDiskStoreAt(t.TempDir())
+	state := &IssueStack{
+		StackID: "stack-live", Repo: "owner/repo", BaseBranch: "main",
+		FeatureBranch: "feature/live", Status: IssueStackStatusRunning,
+		CreatedAt: now.Add(-time.Hour), UpdatedAt: now,
+		HeartbeatAt: &heartbeat, HeartbeatTick: 7, SupervisePID: 4242,
+		SuperviseIntervalSeconds: 30, SuperviseJitterSeconds: 5,
+	}
+	if err := store.WriteState(state); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
+
+	result, err := service.Status(context.Background(), state.StackID)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if result.HeartbeatAgeSeconds == nil || *result.HeartbeatAgeSeconds != 65 {
+		t.Fatalf("heartbeat age = %v, want 65", result.HeartbeatAgeSeconds)
+	}
+	if result.HeartbeatStaleAfterSeconds == nil || *result.HeartbeatStaleAfterSeconds != 65 {
+		t.Fatalf("stale threshold = %v, want 65", result.HeartbeatStaleAfterSeconds)
+	}
+	if result.HeartbeatStale == nil || *result.HeartbeatStale {
+		t.Fatalf("heartbeat stale at exact threshold = %v, want false", result.HeartbeatStale)
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("Marshal status: %v", err)
+	}
+	for _, field := range []string{"heartbeat_age_seconds", "heartbeat_stale_after_seconds", "heartbeat_stale", "heartbeat_tick", "supervise_pid", "conflict_skips", "soft_continues"} {
+		if !strings.Contains(string(data), `"`+field+`"`) {
+			t.Fatalf("status JSON missing %q: %s", field, data)
+		}
+	}
+
+	now = now.Add(time.Nanosecond)
+	result, err = service.Status(context.Background(), state.StackID)
+	if err != nil {
+		t.Fatalf("Status stale: %v", err)
+	}
+	if result.HeartbeatStale == nil || !*result.HeartbeatStale {
+		t.Fatalf("heartbeat stale over threshold = %v, want true", result.HeartbeatStale)
+	}
+}
+
+func TestIssueStackStatusHeartbeatUnknownAndFutureClock(t *testing.T) {
+	now := time.Date(2026, 7, 13, 20, 0, 0, 0, time.UTC)
+	store := NewIssueStackDiskStoreAt(t.TempDir())
+	state := &IssueStack{StackID: "stack-old", Repo: "owner/repo", Status: IssueStackStatusPending, CreatedAt: now, UpdatedAt: now}
+	if err := store.WriteState(state); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
+	result, err := service.Status(context.Background(), state.StackID)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if result.HeartbeatAgeSeconds != nil || result.HeartbeatStale != nil {
+		t.Fatalf("old stack liveness = %#v, want unknown", result)
+	}
+
+	future := now.Add(time.Minute)
+	state.HeartbeatAt = &future
+	state.SuperviseIntervalSeconds = 30
+	if err := store.WriteState(state); err != nil {
+		t.Fatalf("WriteState future: %v", err)
+	}
+	result, err = service.Status(context.Background(), state.StackID)
+	if err != nil {
+		t.Fatalf("Status future: %v", err)
+	}
+	if result.HeartbeatAgeSeconds == nil || *result.HeartbeatAgeSeconds != 0 || result.HeartbeatStale == nil || *result.HeartbeatStale {
+		t.Fatalf("future heartbeat liveness = %#v, want age 0 and fresh", result)
+	}
+}
+
 func TestIssueStackServiceSubmitPersistsAutoCommitProviderChanges(t *testing.T) {
 	t.Setenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES", "true")
 	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)

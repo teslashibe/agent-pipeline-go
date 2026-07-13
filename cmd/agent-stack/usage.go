@@ -128,6 +128,11 @@ EXAMPLE:
 
 const statusUsage = `agent-stack status — read-only stack status.
 
+The JSON result reports heartbeat_age_seconds, heartbeat_stale_after_seconds,
+and heartbeat_stale when supervise has published a heartbeat and cadence. The
+stale threshold is (2 * interval) + jitter; missing values mean supervise has
+not published enough evidence to determine liveness.
+
 FLAGS:
   -state-dir  stack state directory
   -stack-id   stack ID (may also be given positionally: agent-stack status <id>)

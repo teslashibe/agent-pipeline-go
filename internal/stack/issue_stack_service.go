@@ -140,8 +140,11 @@ type IssueStackExtendResult struct {
 }
 
 type IssueStackStatusResult struct {
-	OK    bool        `json:"ok"`
-	State *IssueStack `json:"state"`
+	OK                         bool        `json:"ok"`
+	State                      *IssueStack `json:"state"`
+	HeartbeatAgeSeconds        *float64    `json:"heartbeat_age_seconds"`
+	HeartbeatStaleAfterSeconds *float64    `json:"heartbeat_stale_after_seconds"`
+	HeartbeatStale             *bool       `json:"heartbeat_stale"`
 }
 
 type IssueStackCancelResult struct {
@@ -323,7 +326,21 @@ func (s IssueStackService) Status(ctx context.Context, stackID string) (IssueSta
 	if err != nil {
 		return IssueStackStatusResult{}, err
 	}
-	return IssueStackStatusResult{OK: true, State: stack}, nil
+	result := IssueStackStatusResult{OK: true, State: stack}
+	if stack.HeartbeatAt != nil && stack.SuperviseIntervalSeconds > 0 {
+		age := s.now().Sub(*stack.HeartbeatAt).Seconds()
+		if age < 0 {
+			// Wall clocks can step backward. A future heartbeat is fresh, and
+			// reporting zero avoids surprising negative ages in poll scripts.
+			age = 0
+		}
+		staleAfter := 2*stack.SuperviseIntervalSeconds + stack.SuperviseJitterSeconds
+		stale := age > staleAfter
+		result.HeartbeatAgeSeconds = &age
+		result.HeartbeatStaleAfterSeconds = &staleAfter
+		result.HeartbeatStale = &stale
+	}
+	return result, nil
 }
 
 func (s IssueStackService) Cancel(ctx context.Context, stackID, reason string) (IssueStackCancelResult, error) {

@@ -224,7 +224,14 @@ and `Store.WriteState` (atomic temp + rename) completes before exit, leaving val
 resumable state. The sleep/clock/rand seams (`superviseSleep`, `superviseRand`) are
 overridable for a fake-clock harness test.
 
-Each tick stamps `IssueStack.LastReconcileAt` (heartbeat) before `WriteState`.
+Every reconcile tick stamps the compatibility field `last_reconcile_at`. The
+lock-owning `supervise` process additionally publishes the stronger liveness
+contract after each successful tick: `heartbeat_at`, a monotonically increasing
+`heartbeat_tick`, `supervise_pid`, and its effective interval/jitter. Status uses
+that persisted cadence to report the heartbeat age and marks it stale only when
+`age > (2 * interval) + jitter`. Manual `reconcile` does not update these
+supervise-specific fields. `conflict_skips` and `soft_continues` are durable
+resilience counters; their taxonomy may be extended by later hardening work.
 
 ### Escalation (`supervisor.escalation`, `IssueStack.Escalation`)
 

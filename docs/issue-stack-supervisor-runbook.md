@@ -367,8 +367,9 @@ bin/agent-stack supervise \
 
 `supervise` runs the reconcile tick in-process on a jittered interval until the
 stack reaches a terminal status, then exits with a status-mapped exit code
-(0 completed, 1 failed, 2 blocked, 3 cancelled). It stamps a `last_reconcile_at`
-heartbeat in stack state each tick, and — driven by the stack's
+(0 completed, 1 failed, 2 blocked, 3 cancelled). It stamps a
+`last_reconcile_at` reconcile timestamp plus a supervise-specific heartbeat in
+stack state, and — driven by the stack's
 `supervisor.escalation` / `supervisor.cleanup` policy — escalates outward to
 GitHub on a persistent block and runs fail-open cleanup. A blocked stack is not
 terminal for `supervise`: it keeps ticking (and escalating) so a manual fix is
@@ -377,6 +378,37 @@ the in-flight tick finish and write valid, resumable state.
 
 Flags: `-interval` (base tick, default 30s), `-jitter` (max added jitter,
 default 5s), `-max-ticks` (bound the run; 0 = until terminal or signal).
+
+#### Supervisor liveness contract
+
+Use `agent-stack status`, not `pgrep` alone, to decide whether supervise is
+alive. After the exclusive supervise lock is acquired, state records the
+lock-holder's `supervise_pid` and effective `supervise_interval_seconds` /
+`supervise_jitter_seconds`. After every successful supervise tick it records
+`heartbeat_at` and increments `heartbeat_tick`. The status result adds:
+
+```json
+{
+  "heartbeat_age_seconds": 12.4,
+  "heartbeat_stale_after_seconds": 65,
+  "heartbeat_stale": false
+}
+```
+
+The stale rule is strict: `heartbeat_age_seconds > (2 * interval) + jitter`.
+At the threshold itself the heartbeat is still fresh. With the defaults, stale
+means older than 65 seconds. A future timestamp caused by wall-clock adjustment
+is reported with age zero. For an old or never-supervised stack, the three
+derived fields are `null`: liveness is unknown, not alive or dead.
+
+Treat the PID as supporting/diagnostic evidence only: a crashed process leaves
+its last PID in state and operating systems can reuse PIDs. A fresh heartbeat is
+the primary liveness evidence. Restart only after status reports
+`heartbeat_stale: true` (and after confirming the old process/lock is gone); do
+not restart merely because `pgrep` missed a renamed, wrapped, or containerized
+process. `heartbeat_tick` should advance across successful polls. The durable
+`conflict_skips` and `soft_continues` counters explain handled concurrency and
+transient-deadline events without declaring the daemon dead.
 
 #### Reading `supervise.log`
 

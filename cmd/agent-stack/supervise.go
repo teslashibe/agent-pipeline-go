@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math/rand"
+	"os"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -130,6 +132,38 @@ var superviseSleep = func(ctx context.Context, d time.Duration) {
 // superviseRand is the jitter source. Overridable so tests are deterministic.
 var superviseRand = rand.New(rand.NewSource(1))
 
+// Process/time seams keep ownership and heartbeat tests deterministic.
+var supervisePID = os.Getpid
+var superviseNow = time.Now
+
+const superviseStateWriteMaxAttempts = 5
+
+// updateSuperviseState mutates the latest persisted snapshot with CAS retries.
+// The caller must already hold the per-stack supervise lock. fallback supports
+// existing loop tests whose fake service has no disk state; production always
+// reads the submitted stack from disk.
+func updateSuperviseState(store *pipeline.IssueStackDiskStore, id string, fallback *pipeline.IssueStack, mutate func(*pipeline.IssueStack)) (*pipeline.IssueStack, error) {
+	for attempt := 0; attempt < superviseStateWriteMaxAttempts; attempt++ {
+		state, ok := store.ReadState(id)
+		if !ok || state == nil {
+			if fallback != nil {
+				mutate(fallback)
+			}
+			return fallback, nil
+		}
+		expected := state.Version
+		mutate(state)
+		if err := store.WriteStateCAS(state, expected); err != nil {
+			if errors.Is(err, pipeline.ErrIssueStackVersionConflict) {
+				continue
+			}
+			return nil, err
+		}
+		return state, nil
+	}
+	return nil, fmt.Errorf("supervise state for stack %q kept changing while publishing liveness", id)
+}
+
 func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
 	fs := flag.NewFlagSet("supervise", flag.ContinueOnError)
 	stateDir := fs.String("state-dir", "", "stack state directory")
@@ -145,6 +179,10 @@ func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		writeError(stderr, pipeline.IssueStackErrorValidationFailed, "stack id is required")
 		return 2
 	}
+	if *interval <= 0 || *jitter < 0 {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, "interval must be positive and jitter must be non-negative")
+		return 2
+	}
 	store := pipeline.NewIssueStackDiskStoreAt(*stateDir)
 	unlock, err := store.TryAcquireExclusive(id, "supervise")
 	if err != nil {
@@ -152,6 +190,14 @@ func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		return 2
 	}
 	defer unlock()
+	if _, err := updateSuperviseState(store, id, nil, func(state *pipeline.IssueStack) {
+		state.SupervisePID = supervisePID()
+		state.SuperviseIntervalSeconds = (*interval).Seconds()
+		state.SuperviseJitterSeconds = (*jitter).Seconds()
+	}); err != nil {
+		fmt.Fprintf(stderr, "supervise: publish lock owner: %v\n", err)
+		return 2
+	}
 
 	svc := newService(*stateDir)
 
@@ -177,6 +223,12 @@ func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, 
 			// Soft-continue on transient infra deadlines so a single gh/git
 			// timeout does not tear down the daemon (#233 / #230).
 			if strings.Contains(strings.ToLower(err.Error()), "context deadline exceeded") {
+				if _, persistErr := updateSuperviseState(store, id, nil, func(state *pipeline.IssueStack) {
+					state.SoftContinues++
+				}); persistErr != nil {
+					fmt.Fprintf(stderr, "supervise: record soft continue: %v\n", persistErr)
+					return 1
+				}
 				fmt.Fprintf(stderr, "supervise: tick %d transient deadline; continuing: %v\n", tick, err)
 				if sigCtx.Err() != nil {
 					fmt.Fprintf(stdout, "supervise: shutdown after tick %d; last status=%s\n", tick, firstNonEmpty(lastStatus, "unknown"))
@@ -187,6 +239,25 @@ func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, 
 			}
 			writeError(stderr, pipeline.IssueStackErrorCodeFor(err), err.Error())
 			return superviseErrorExitCode(err)
+		}
+		persisted, err := updateSuperviseState(store, id, result.State, func(state *pipeline.IssueStack) {
+			now := superviseNow()
+			state.HeartbeatAt = &now
+			state.HeartbeatTick++
+			state.SupervisePID = supervisePID()
+			state.SuperviseIntervalSeconds = (*interval).Seconds()
+			state.SuperviseJitterSeconds = (*jitter).Seconds()
+			if strings.HasPrefix(result.Message, "skipped write: concurrent modification") {
+				state.ConflictSkips++
+			}
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "supervise: persist heartbeat: %v\n", err)
+			return 1
+		}
+		if persisted != nil {
+			result.State = persisted
+			result.Status = persisted.Status
 		}
 		lastStatus = result.Status
 		fmt.Fprintf(stdout, "supervise: tick %d stack=%s status=%s\n", tick, result.StackID, result.Status)

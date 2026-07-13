@@ -21,6 +21,8 @@ type sequenceStackService struct {
 	// sets State.Escalation on tick i. Short/nil slices leave those fields zero.
 	reasons     []string
 	escalations []*pipeline.IssueStackEscalationState
+	errors      []error
+	messages    []string
 	afterTicks  int
 	calls       int
 	lastState   *pipeline.IssueStack
@@ -54,6 +56,9 @@ func (f *sequenceStackService) Reconcile(_ context.Context, id string) (stack.Is
 	}
 	idx := f.calls
 	f.calls++
+	if idx < len(f.errors) && f.errors[idx] != nil {
+		return stack.IssueStackReconcileResult{}, f.errors[idx]
+	}
 	now := time.Date(2026, 7, 5, 0, 0, 0, 0, time.UTC).Add(time.Duration(f.calls) * time.Minute)
 	state := &pipeline.IssueStack{StackID: id, Status: status, LastReconcileAt: &now}
 	if idx < len(f.reasons) {
@@ -66,11 +71,16 @@ func (f *sequenceStackService) Reconcile(_ context.Context, id string) (stack.Is
 		state.Supervisor.Policy.Escalation.AfterBlockedTicks = f.afterTicks
 	}
 	f.lastState = state
-	return stack.IssueStackReconcileResult{OK: true, StackID: id, Status: status, State: f.lastState}, nil
+	message := ""
+	if idx < len(f.messages) {
+		message = f.messages[idx]
+	}
+	return stack.IssueStackReconcileResult{OK: true, StackID: id, Status: status, Message: message, State: f.lastState}, nil
 }
 
 func withNoSleep(t *testing.T) {
 	t.Helper()
+	t.Setenv("AGENT_ISSUE_STACK_STATE_DIR", t.TempDir())
 	orig := superviseSleep
 	superviseSleep = func(context.Context, time.Duration) {}
 	t.Cleanup(func() { superviseSleep = orig })
@@ -94,6 +104,86 @@ func TestSuperviseDrivesStackToCompletedExitsZero(t *testing.T) {
 	}
 	if svc.lastState == nil || svc.lastState.Status != pipeline.IssueStackStatusCompleted {
 		t.Fatalf("last state = %#v", svc.lastState)
+	}
+}
+
+func TestSupervisePersistsLockOwnerCadenceAndHeartbeat(t *testing.T) {
+	withNoSleep(t)
+	dir := t.TempDir()
+	store := pipeline.NewIssueStackDiskStoreAt(dir)
+	now := time.Date(2026, 7, 13, 20, 0, 0, 0, time.UTC)
+	if err := store.WriteState(&pipeline.IssueStack{
+		StackID: "stack-live", Repo: "owner/repo", BaseBranch: "main",
+		FeatureBranch: "feature/live", Status: pipeline.IssueStackStatusRunning,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	origPID, origNow := supervisePID, superviseNow
+	supervisePID = func() int { return 4242 }
+	superviseNow = func() time.Time { return now }
+	t.Cleanup(func() { supervisePID, superviseNow = origPID, origNow })
+
+	svc := &sequenceStackService{statuses: []string{pipeline.IssueStackStatusRunning}}
+	var stdout, stderr bytes.Buffer
+	code := runSupervise(context.Background(), []string{
+		"-state-dir", dir, "-stack-id", "stack-live", "-interval", "12s", "-jitter", "3s", "-max-ticks", "2",
+	}, &stdout, &stderr, func(string) stackService { return svc })
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	persisted, ok := store.ReadState("stack-live")
+	if !ok {
+		t.Fatal("persisted state not found")
+	}
+	if persisted.SupervisePID != 4242 || persisted.SuperviseIntervalSeconds != 12 || persisted.SuperviseJitterSeconds != 3 {
+		t.Fatalf("supervise ownership/cadence = %#v", persisted)
+	}
+	if persisted.HeartbeatAt == nil || !persisted.HeartbeatAt.Equal(now) || persisted.HeartbeatTick != 2 {
+		t.Fatalf("heartbeat = at %v tick %d, want %v tick 2", persisted.HeartbeatAt, persisted.HeartbeatTick, now)
+	}
+}
+
+func TestSupervisePersistsResilienceCounters(t *testing.T) {
+	withNoSleep(t)
+	dir := t.TempDir()
+	store := pipeline.NewIssueStackDiskStoreAt(dir)
+	now := time.Date(2026, 7, 13, 20, 0, 0, 0, time.UTC)
+	writeState := func() {
+		t.Helper()
+		if err := store.WriteState(&pipeline.IssueStack{
+			StackID: "stack-counters", Repo: "owner/repo", Status: pipeline.IssueStackStatusRunning,
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("WriteState: %v", err)
+		}
+	}
+	writeState()
+
+	var stdout, stderr bytes.Buffer
+	softSvc := &sequenceStackService{errors: []error{context.DeadlineExceeded}}
+	code := runSupervise(context.Background(), []string{"-state-dir", dir, "-stack-id", "stack-counters", "-max-ticks", "1"}, &stdout, &stderr, func(string) stackService { return softSvc })
+	if code != 0 {
+		t.Fatalf("soft-continue exit = %d stderr=%s", code, stderr.String())
+	}
+	persisted, _ := store.ReadState("stack-counters")
+	if persisted.SoftContinues != 1 || persisted.HeartbeatTick != 0 {
+		t.Fatalf("soft-continue counters = soft %d heartbeat %d, want 1/0", persisted.SoftContinues, persisted.HeartbeatTick)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	conflictSvc := &sequenceStackService{
+		statuses: []string{pipeline.IssueStackStatusRunning},
+		messages: []string{"skipped write: concurrent modification detected; state re-read on next reconcile"},
+	}
+	code = runSupervise(context.Background(), []string{"-state-dir", dir, "-stack-id", "stack-counters", "-max-ticks", "1"}, &stdout, &stderr, func(string) stackService { return conflictSvc })
+	if code != 0 {
+		t.Fatalf("conflict-skip exit = %d stderr=%s", code, stderr.String())
+	}
+	persisted, _ = store.ReadState("stack-counters")
+	if persisted.ConflictSkips != 1 || persisted.HeartbeatTick != 1 {
+		t.Fatalf("conflict counters = conflict %d heartbeat %d, want 1/1", persisted.ConflictSkips, persisted.HeartbeatTick)
 	}
 }
 
