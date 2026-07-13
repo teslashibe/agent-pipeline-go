@@ -28,6 +28,10 @@ const (
 	// DefaultIssueStackWorkerStartMaxAttempts caps consecutive worker-start
 	// timeouts for a node before it escalates (#205).
 	DefaultIssueStackWorkerStartMaxAttempts = 3
+	// DefaultIssueStackGHOpsTimeout bounds a single GitHub/git evidence or branch
+	// op (EnsureFeatureBranch, GetPullRequestEvidence, MergePullRequest) as its
+	// own class, detached from the short reconcile-tick deadline (#230, #232).
+	DefaultIssueStackGHOpsTimeout = 90 * time.Second
 )
 
 type IssueStackStore interface {
@@ -90,6 +94,9 @@ type IssueStackService struct {
 	// WorkerStartTimeout bounds a single worker-start launch as its own class,
 	// detached from the reconcile-tick deadline (#205).
 	WorkerStartTimeout time.Duration
+	// GHOpsTimeout bounds a single GitHub/git evidence or branch op as its own
+	// class, detached from the reconcile-tick deadline (#230, #232).
+	GHOpsTimeout time.Duration
 }
 
 type IssueStackSubmitRequest struct {
@@ -459,6 +466,9 @@ type issueStackTimeouts struct {
 	// WorkerStartMaxAttempts caps consecutive worker-start timeouts for a node
 	// before escalation (#205).
 	WorkerStartMaxAttempts int
+	// GHOps bounds a single GitHub/git evidence or branch op, detached from the
+	// tick deadline (#230, #232).
+	GHOps time.Duration
 }
 
 // timeouts resolves the per-class timeouts with a three-layer precedence:
@@ -467,7 +477,7 @@ type issueStackTimeouts struct {
 // defaults. Threading the persisted policy here is what makes
 // SupervisorPolicy.Timeouts a live override rather than dead config (#172).
 func (s IssueStackService) timeouts(stack *IssueStack) issueStackTimeouts {
-	t := issueStackTimeouts{Tick: s.Timeout, Stage: s.StageTimeout, FinalReview: s.FinalReviewTimeout, WorkerStart: s.WorkerStartTimeout}
+	t := issueStackTimeouts{Tick: s.Timeout, Stage: s.StageTimeout, FinalReview: s.FinalReviewTimeout, WorkerStart: s.WorkerStartTimeout, GHOps: s.GHOpsTimeout}
 	if stack != nil {
 		pol := stack.Supervisor.Policy.Timeouts
 		if t.Tick <= 0 && pol.TickSeconds > 0 {
@@ -500,6 +510,9 @@ func (s IssueStackService) timeouts(stack *IssueStack) issueStackTimeouts {
 	}
 	if t.WorkerStartMaxAttempts <= 0 {
 		t.WorkerStartMaxAttempts = DefaultIssueStackWorkerStartMaxAttempts
+	}
+	if t.GHOps <= 0 {
+		t.GHOps = DefaultIssueStackGHOpsTimeout
 	}
 	return t
 }

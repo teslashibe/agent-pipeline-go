@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 // issue_stack_supervisor_lifecycle.go holds the node-lifecycle stage of the
@@ -157,17 +159,25 @@ func (s IssueStackSupervisor) maxColdRestarts(stack *IssueStack) int {
 	return DefaultSupervisorMaxColdRestarts
 }
 
-func (s IssueStackSupervisor) recoverManuallyMergedPRs(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+func (s IssueStackSupervisor) recoverManuallyMergedPRs(parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	if s.GitHub == nil {
 		return nil
 	}
+	ghCtx, cancel := s.ghOpsContext(parentCtx)
+	defer cancel()
 	for i := range stack.Nodes {
 		node := &stack.Nodes[i]
 		if node.Merged || node.PRNumber <= 0 || !s.manualMergeRecoveryCandidate(stack, node) {
 			continue
 		}
-		evidence, err := s.GitHub.GetPullRequestEvidence(ctx, node.Repo, node.PRNumber)
+		evidence, err := s.GitHub.GetPullRequestEvidence(ghCtx, node.Repo, node.PRNumber)
 		if err != nil {
+			if isTransientGHOpsError(err) || gitops.IsTransientGitError(err) {
+				s.auditOnce(stack, IssueStackAuditMergeGate, node.ID,
+					auditKey(IssueStackAuditMergeGate, node.ID, "transient-evidence"),
+					"manual-merge evidence fetch deferred (transient): "+err.Error(), now)
+				continue
+			}
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
 			continue
 		}
@@ -290,10 +300,12 @@ func manualMergeRecoveryGateInput(stack *IssueStack, node *IssueStackNode, ev *I
 	return in
 }
 
-func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	if s.PipelineStore == nil || s.GitHub == nil {
 		return nil
 	}
+	ghCtx, cancel := s.ghOpsContext(parentCtx)
+	defer cancel()
 	for i := range stack.Nodes {
 		node := &stack.Nodes[i]
 		if node.Status != IssueStackNodeRunning || node.Merged || node.PRNumber <= 0 {
@@ -303,8 +315,14 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 		if !ok || st == nil || !pipelineIsTerminalSuccess(st) {
 			continue
 		}
-		evidence, err := s.GitHub.GetPullRequestEvidence(ctx, node.Repo, node.PRNumber)
+		evidence, err := s.GitHub.GetPullRequestEvidence(ghCtx, node.Repo, node.PRNumber)
 		if err != nil {
+			if isTransientGHOpsError(err) || gitops.IsTransientGitError(err) {
+				s.auditOnce(stack, IssueStackAuditMergeGate, node.ID,
+					auditKey(IssueStackAuditMergeGate, node.ID, "transient-evidence"),
+					"merge evidence fetch deferred (transient): "+err.Error(), now)
+				continue
+			}
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
 			continue
 		}
@@ -319,7 +337,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 				Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: firstNonEmptyIntake(evidence.MergeSHA, "merged"),
 			}, now)
 			s.auditOnce(stack, IssueStackAuditMerge, node.ID, auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber)), "PR already merged into feature branch", now)
-			s.cleanupMergedNodeBranch(ctx, stack, node, evidence.HeadBranch, now)
+			s.cleanupMergedNodeBranch(ghCtx, stack, node, evidence.HeadBranch, now)
 			continue
 		}
 		gateInput := s.prGateInput(stack, node, st, evidence, now)
@@ -344,8 +362,14 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 			s.auditOnce(stack, IssueStackAuditSkipped, node.ID, auditKey(IssueStackAuditSkipped, node.ID, key), "merge already requested", now)
 			continue
 		}
-		merge, err := s.GitHub.MergePullRequest(ctx, node.Repo, node.PRNumber, stack.FeatureBranch)
+		merge, err := s.GitHub.MergePullRequest(ghCtx, node.Repo, node.PRNumber, stack.FeatureBranch)
 		if err != nil {
+			if isTransientGHOpsError(err) || gitops.IsTransientGitError(err) {
+				s.auditOnce(stack, IssueStackAuditMergeGate, node.ID,
+					auditKey(IssueStackAuditMergeGate, node.ID, "transient-merge"),
+					"merge deferred (transient): "+err.Error(), now)
+				continue
+			}
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
 			continue
 		}
@@ -364,7 +388,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 		}, now)
 		stack.AppendAudit(IssueStackAuditMerge, node.ID, "", IssueStackNodeCompleted, key+" merged child PR into feature branch", now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionMergeGate, "merge_pr", node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "PR passed supervisor merge gates", now))
-		s.cleanupMergedNodeBranch(ctx, stack, node, evidence.HeadBranch, now)
+		s.cleanupMergedNodeBranch(ghCtx, stack, node, evidence.HeadBranch, now)
 		if err := s.persistSideEffect(stack); err != nil {
 			return err
 		}

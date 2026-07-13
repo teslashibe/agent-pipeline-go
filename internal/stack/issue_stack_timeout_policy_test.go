@@ -74,5 +74,8 @@ func TestTimeoutsPolicyPrecedence(t *testing.T) {
 		if got.WorkerStartMaxAttempts != DefaultIssueStackWorkerStartMaxAttempts {
 			t.Fatalf("worker start max attempts default = %d, want %d", got.WorkerStartMaxAttempts, DefaultIssueStackWorkerStartMaxAttempts)
 		}
+		if got.GHOps != DefaultIssueStackGHOpsTimeout {
+			t.Fatalf("gh ops default = %s, want %s", got.GHOps, DefaultIssueStackGHOpsTimeout)
+		}
 	})
 }

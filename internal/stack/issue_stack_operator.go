@@ -308,7 +308,7 @@ func (s IssueStackSupervisor) executeOperatorAction(ctx, parentCtx context.Conte
 	var resulting string
 	switch decision.Action {
 	case OperatorActionRecoverManualMerge:
-		if err := s.executeOperatorManualMerge(ctx, stack, node, report, now); err != nil {
+		if err := s.executeOperatorManualMerge(parentCtx, stack, node, report, now); err != nil {
 			return err
 		}
 		resulting = IssueStackNodeCompleted
@@ -401,14 +401,16 @@ func (s IssueStackSupervisor) setNodeRunningAfterOperator(node *IssueStackNode, 
 
 // executeOperatorManualMerge recovers a node whose PR was manually merged into
 // the feature branch, reusing the deterministic manual-merge recovery gate.
-func (s IssueStackSupervisor) executeOperatorManualMerge(ctx context.Context, stack *IssueStack, node *IssueStackNode, report *SupervisorReport, now time.Time) error {
+func (s IssueStackSupervisor) executeOperatorManualMerge(parentCtx context.Context, stack *IssueStack, node *IssueStackNode, report *SupervisorReport, now time.Time) error {
 	if s.GitHub == nil {
 		return errors.New("github client is required for manual merge recovery")
 	}
 	if node.PRNumber <= 0 {
 		return errors.New("node has no PR to recover")
 	}
-	evidence, err := s.GitHub.GetPullRequestEvidence(ctx, node.Repo, node.PRNumber)
+	ghCtx, cancel := s.ghOpsContext(parentCtx)
+	defer cancel()
+	evidence, err := s.GitHub.GetPullRequestEvidence(ghCtx, node.Repo, node.PRNumber)
 	if err != nil {
 		return err
 	}
@@ -438,7 +440,9 @@ func (s IssueStackSupervisor) executeOperatorRefreshStaleBranch(ctx, parentCtx c
 	if s.BranchManager == nil {
 		return errors.New("branch manager is required to refresh stale branch")
 	}
-	if err := s.BranchManager.EnsureFeatureBranch(ctx, stack.Repo, stack.BaseBranch, stack.FeatureBranch); err != nil {
+	ghCtx, cancel := s.ghOpsContext(parentCtx)
+	defer cancel()
+	if err := s.BranchManager.EnsureFeatureBranch(ghCtx, stack.Repo, stack.BaseBranch, stack.FeatureBranch); err != nil {
 		return err
 	}
 	if s.WorkerStarter != nil && strings.TrimSpace(node.PipelineID) != "" {
