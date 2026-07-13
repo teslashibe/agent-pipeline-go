@@ -7,8 +7,10 @@ description: Stand up and drive a new agent-pipeline-go DAG run that mirrors the
 
 Reproduces the exact `x-workspace-hardening` run configuration and drives it end to
 end: scaffold → auth check → submit → supervise → poll-to-completion with
-auto-recovery. CLI-first — everything is `agent-stack` / `agent-mcp-worker`; this
-skill only orchestrates them. Binaries: `~/teslashibe/agent-pipeline-go/bin/`.
+watchdog recovery. CLI-first — everything is `agent-stack` /
+`agent-mcp-worker`; this skill only orchestrates them. The scaffolder builds and
+verifies binaries from `AGENT_PIPELINE_SOURCE_DIR` (default
+`~/teslashibe/agent-pipeline-go`) before it creates a run.
 
 ## The mirrored preset (do not change without being asked)
 - provider **claude**; plan/code/review/fix model **opus**; effort **high**
@@ -29,8 +31,9 @@ If any are missing, ask before launching — a wrong feature branch or repo dir 
 expensive to unwind.
 
 ## Launch
-Run the scaffolder (writes env.sh with the preset, smoke-tests the claude CLI,
-submits, launches the supervisor detached, prints first status):
+Run the scaffolder (builds and verifies the binaries, writes `env.sh`,
+smoke-tests the Claude CLI, submits, and launches `supervise --respawn`
+detached):
 
 ```
 ~/.claude/skills/agent-pipeline/scripts/new-run.sh \
@@ -58,7 +61,12 @@ Each tick, apply these rules:
    `dependency ... blocked` message) → resume it. poll.sh prints the exact
    command; it is `source <ROOT>/env.sh && nohup <worker> -pipeline
    'agent-pipe-<RUN_NAME>-<owner>-<name>#<NUM>' -resume >> <ROOT>/worker-<NUM>-resume.log 2>&1 &`.
-3. **Supervisor process dead** → `nohup bash <ROOT>/run-supervise.sh &`.
+3. **Supervisor liveness** → use the top-level `heartbeat_stale` result from
+   `agent-stack status`. A fresh heartbeat is authoritative even if process
+   lookup finds nothing. The first-party `--respawn` watchdog restarts an
+   unexpectedly exited supervise worker. If the heartbeat is stale, inspect
+   `supervise.log`, the `.supervise.pid` file, and the watchdog/supervise locks;
+   launch `run-supervise.sh` only after confirming the prior owner is gone.
 3b. **Stale git lock (infra stall)** — a node stuck in `running` while its pipeline
    JSON reads `status=completed`, and `agent-stack reconcile` shows a
    `blocking_reason` containing `index.lock` / `git checkout ... exit status 128`.
@@ -68,9 +76,10 @@ Each tick, apply these rules:
    (`ps aux | grep git | grep <REPO_DIR>`), then `rm <REPO_DIR>/.git/index.lock`
    and `agent-stack reconcile`. poll.sh flags this as `!! INFRA BLOCK`.
 4. **Node in `manual_review`** → surface to the user; never auto-approve.
-5. A `running` node with a stale state-file mtime is **normal** (state only
-   writes on stage transitions) — confirm liveness via `pgrep` for the worker +
-   `claude` child before assuming a stall.
+5. A `running` node with a stale pipeline state-file mtime is **normal** (that
+   state only writes on stage transitions). Use the stack heartbeat for
+   supervisor liveness; process listings for workers/providers are supporting
+   diagnostics only.
 
 Report only meaningful transitions (a merge, a cascade step, a recovery); stay
 quiet on no-change ticks beyond a one-line status.
@@ -83,3 +92,28 @@ quiet on no-change ticks beyond a one-line status.
 - Companion source-of-truth skills live in the repo at
   `~/teslashibe/agent-pipeline-go/.cursor/skills/` (agent-pipeline-supervisor,
   monitor-pipeline, agent-operator-runbook, pr-main-audit).
+
+## Optional Codex mirror environment (sol / terra)
+
+For a Codex-based mirror, select the pre-authenticated Codex home for the run
+and use the matching model family. Keep credentials in that Codex home; never
+put tokens in `env.sh` or committed files.
+
+```bash
+export CODEX_MIRROR=sol                  # sol or terra
+export CODEX_HOME="$HOME/.codex-$CODEX_MIRROR"
+export AGENT_DEFAULT_PROVIDER=codex
+export AGENT_AUTO_COMMIT_PROVIDER_CHANGES=true
+export AGENT_STACK_PLAN_MODEL="gpt-5.6-$CODEX_MIRROR"
+export AGENT_STACK_CODE_MODEL="gpt-5.6-$CODEX_MIRROR"
+export AGENT_STACK_REVIEW_MODEL="gpt-5.6-$CODEX_MIRROR"
+export AGENT_STACK_FIX_MODEL="gpt-5.6-$CODEX_MIRROR"
+export AGENT_STACK_OPERATOR_PROVIDER=codex
+export AGENT_STACK_OPERATOR_MODEL="gpt-5.6-$CODEX_MIRROR"
+export AGENT_STACK_FINAL_REVIEW_PROVIDER=codex
+export AGENT_STACK_FINAL_REVIEW_MODEL="gpt-5.6-$CODEX_MIRROR"
+codex login status
+```
+
+Pass `-provider codex` explicitly when submitting the mirror. Override
+`CODEX_HOME` or the model names if the sol/terra host layout differs.
