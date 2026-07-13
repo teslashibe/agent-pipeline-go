@@ -31,6 +31,16 @@ func TestSuperviseRespawnRequestedHonorsFinalFlagValue(t *testing.T) {
 	}
 }
 
+func TestSuperviseExplicitRespawnFalseRunsWorker(t *testing.T) {
+	withNoSleep(t)
+	svc := &sequenceStackService{statuses: []string{pipeline.IssueStackStatusCompleted}}
+	var stdout, stderr bytes.Buffer
+	code := runSupervise(context.Background(), []string{"-respawn=false", "-stack-id", "stack-1"}, &stdout, &stderr, func(string) stackService { return svc })
+	if code != 0 || svc.calls != 1 {
+		t.Fatalf("code=%d calls=%d stdout=%s stderr=%s", code, svc.calls, stdout.String(), stderr.String())
+	}
+}
+
 func (c fakeSuperviseChild) Wait() error { return c.wait() }
 func (c fakeSuperviseChild) Signal(signal os.Signal) error {
 	if c.signal == nil {

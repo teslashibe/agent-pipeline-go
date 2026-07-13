@@ -180,6 +180,11 @@ func runSuperviseWorker(ctx context.Context, args []string, stdout, stderr io.Wr
 	interval := fs.Duration("interval", defaultSuperviseInterval, "base reconcile tick interval")
 	jitter := fs.Duration("jitter", defaultSuperviseJitter, "max random jitter added to each interval")
 	maxTicks := fs.Int("max-ticks", 0, "stop after N ticks (0 = run until terminal or signal; test hook)")
+	// Accept an explicit false value because runSupervise dispatches on the
+	// parsed intent before it reaches this worker. This keeps
+	// `supervise -respawn=false` equivalent to ordinary worker mode instead of
+	// rejecting a valid boolean flag after dispatch.
+	_ = fs.Bool("respawn", false, "restart supervise after an unexpected non-terminal exit")
 	if handled, code := parseSubcommandFlags(fs, args, superviseUsage, stdout, stderr); handled {
 		return code
 	}
