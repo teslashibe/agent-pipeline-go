@@ -3,8 +3,10 @@
 package pipeline
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -22,6 +24,41 @@ func (s *IssueStackDiskStore) acquireLock(id string) (func(), error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		_ = f.Close()
+		return func() {}, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
+// TryAcquireExclusive takes a non-blocking exclusive flock on
+// `{id}.{purpose}.lock` (separate from the write CAS lock) so only one
+// long-running supervise daemon can own a stack at a time (#233). On
+// EWOULDBLOCK/EAGAIN it returns a clear error; success returns an unlock
+// closure the caller must defer.
+func (s *IssueStackDiskStore) TryAcquireExclusive(id, purpose string) (func(), error) {
+	id = strings.TrimSpace(id)
+	purpose = strings.TrimSpace(purpose)
+	if id == "" {
+		return func() {}, fmt.Errorf("try acquire exclusive: stack id is required")
+	}
+	if purpose == "" {
+		purpose = "exclusive"
+	}
+	if err := s.EnsureDir(); err != nil {
+		return func() {}, err
+	}
+	lockPath := filepath.Join(s.dir, sanitizeIssueStackID(id)+"."+purpose+".lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return func() {}, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
+			return func() {}, fmt.Errorf("supervise lock held for stack %q (another supervise instance is already running)", id)
+		}
 		return func() {}, err
 	}
 	return func() {
