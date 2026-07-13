@@ -440,6 +440,22 @@ func TestSupervisorPolicyLegacyMigration(t *testing.T) {
 	if modern.Supervisor.AllowSupervisorAutoApproval != stack.Supervisor.AllowSupervisorAutoApproval {
 		t.Errorf("modern vs legacy auto-approval mismatch")
 	}
+	// Unattended stacks default to provider failover when on_session_limit was
+	// unset before Normalize (#228).
+	if modern.Supervisor.Policy.Providers.OnSessionLimit != SupervisorOnSessionLimitFailover {
+		t.Errorf("stack default on_session_limit = %q, want failover", modern.Supervisor.Policy.Providers.OnSessionLimit)
+	}
+	if len(modern.Supervisor.Policy.Providers.Failover) == 0 {
+		t.Errorf("stack default providers.failover should be non-empty")
+	}
+
+	// Explicit sleep must survive NormalizeSupervisorPolicy.
+	var explicitSleep IssueStack
+	explicitSleep.Supervisor.Policy.Providers.OnSessionLimit = SupervisorOnSessionLimitSleep
+	explicitSleep.NormalizeSupervisorPolicy()
+	if explicitSleep.Supervisor.Policy.Providers.OnSessionLimit != SupervisorOnSessionLimitSleep {
+		t.Errorf("explicit sleep overwritten to %q", explicitSleep.Supervisor.Policy.Providers.OnSessionLimit)
+	}
 }
 
 func TestSupervisorPolicySweepFollowUpsOverrideAndCoercion(t *testing.T) {

@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 // issue_stack_supervisor_lifecycle.go holds the node-lifecycle stage of the
@@ -91,7 +93,138 @@ func (s IssueStackSupervisor) recoverRuns(ctx, parentCtx context.Context, stack 
 			s.blockNode(stack, node.ID, firstNonEmptyIntake(fc.Reason, "human input required"), report, now)
 		}
 	}
+	// Blocked/failed nodes with a live PR still need recovery when the worker is
+	// dead after review-exhaust or empty-ahead (#234), and deferred ACs under
+	// allow should clear review-exhaust without a human (#236).
+	if err := s.recoverExhaustedOrDeferredNodes(parentCtx, stack, report, now); err != nil {
+		return err
+	}
 	return nil
+}
+
+// recoverExhaustedOrDeferredNodes unblocks nodes stuck after review-exhaust /
+// empty-ahead when a PR already exists (#234) or when deferred ACs can be
+// accepted under review.deferred_acs=allow (#236).
+func (s IssueStackSupervisor) recoverExhaustedOrDeferredNodes(parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+	if s.PipelineStore == nil {
+		return nil
+	}
+	for i := range stack.Nodes {
+		node := &stack.Nodes[i]
+		if node.Merged || strings.TrimSpace(node.PipelineID) == "" {
+			continue
+		}
+		if node.Status != IssueStackNodeBlocked && node.Status != IssueStackNodeFailed {
+			continue
+		}
+		st, ok := s.PipelineStore.ReadState(node.PipelineID)
+		if !ok || st == nil {
+			continue
+		}
+		if st.Status != PipelineStatusFailed && st.Status != PipelineStatusManualReview {
+			continue
+		}
+		if s.tryAcceptDeferredACsForExhaustedNode(parentCtx, stack, node, st, report, now) {
+			if err := s.persistSideEffect(stack); err != nil {
+				return err
+			}
+			continue
+		}
+		prNumber := firstPositiveIssueStackInt(node.PRNumber, st.PRNumber)
+		if prNumber <= 0 {
+			continue
+		}
+		if !reviewExhaustOrEmptyAhead(node, st) {
+			continue
+		}
+		workerDead := st.WorkerPID <= 0 || !s.workerAlive(st.WorkerPID)
+		if !workerDead {
+			continue
+		}
+		key := auditKey(IssueStackAuditStaleRecovery, node.ID, node.PipelineID, "review-exhaust-respawn")
+		if s.hasAudit(stack, IssueStackAuditStaleRecovery, node.ID, key) {
+			continue
+		}
+		if s.WorkerStarter == nil {
+			continue
+		}
+		if err := s.startWorkerDetached(parentCtx, node.PipelineID, true); err != nil {
+			s.blockNode(stack, node.ID, err.Error(), report, now)
+			continue
+		}
+		node.Status = IssueStackNodeRunning
+		node.Error = ""
+		node.BlockingReason = ""
+		node.CompletedAt = nil
+		node.UpdatedAt = now
+		if node.PRNumber <= 0 {
+			node.PRNumber = prNumber
+		}
+		stack.AppendAudit(IssueStackAuditStaleRecovery, node.ID, "", node.Status, key+" respawned dead worker after review-exhaust/empty-ahead with existing PR", now)
+		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, SupervisorRecoveryRetryWorker, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "respawn after review-exhaust/empty-ahead", now))
+		if err := s.persistSideEffect(stack); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func reviewExhaustOrEmptyAhead(node *IssueStackNode, st *PipelineState) bool {
+	text := strings.ToLower(strings.Join([]string{
+		node.BlockingReason, node.Error,
+		st.Error, st.Stage, st.Status,
+	}, " "))
+	return strings.Contains(text, "max review") ||
+		strings.Contains(text, "review iterations") ||
+		strings.Contains(text, "acs not all met") ||
+		strings.Contains(text, "no commits ahead") ||
+		(strings.Contains(text, "handoff") && strings.Contains(text, "ahead"))
+}
+
+// tryAcceptDeferredACsForExhaustedNode accepts deferred ACs under allow when a
+// node is blocked on review exhaust, marks the pipeline completed when the
+// merge gate clears, and returns true when it handled the node (#236).
+func (s IssueStackSupervisor) tryAcceptDeferredACsForExhaustedNode(parentCtx context.Context, stack *IssueStack, node *IssueStackNode, st *PipelineState, report *SupervisorReport, now time.Time) bool {
+	if st == nil || st.Review == nil || !st.Review.HasDeferredACs() {
+		return false
+	}
+	text := strings.ToLower(strings.Join([]string{node.BlockingReason, node.Error, st.Error}, " "))
+	if !strings.Contains(text, "max review") && !strings.Contains(text, "review iterations") && !strings.Contains(text, "acs not all met") {
+		return false
+	}
+	policy := firstNonEmptyIntake(strings.TrimSpace(s.DeferredACs), strings.TrimSpace(stack.Supervisor.Policy.Review.DeferredACs))
+	if !strings.EqualFold(strings.TrimSpace(policy), DeferredACsAllow) {
+		return false
+	}
+	ghCtx, cancel := s.ghOpsContext(parentCtx)
+	defer cancel()
+	accepted, err := ProcessDeferredACs(ghCtx, st, policy, "supervisor", s.GitHub, now)
+	if err != nil || !accepted || !ReviewMergeGatePasses(st) {
+		return false
+	}
+	st.Status = PipelineStatusCompleted
+	st.Error = ""
+	st.Stage = "done"
+	st.EndedAt = &now
+	st.UpdatedAt = now
+	if writer, ok := s.PipelineStore.(pipelineStateWriter); ok {
+		_ = writer.WriteState(st, 0)
+	}
+	node.Status = IssueStackNodeRunning
+	node.Error = ""
+	node.BlockingReason = ""
+	node.CompletedAt = nil
+	node.UpdatedAt = now
+	if st.PRNumber > 0 {
+		node.PRNumber = st.PRNumber
+	}
+	if strings.TrimSpace(st.PRURL) != "" {
+		node.PRURL = st.PRURL
+	}
+	key := auditKey(IssueStackAuditResume, node.ID, node.PipelineID, "deferred-ac-exhaust")
+	s.auditOnce(stack, IssueStackAuditResume, node.ID, key, "accepted deferred ACs after review exhaust; node ready to merge", now)
+	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, "accept_deferred_acs", node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "deferred ACs accepted after review exhaust", now))
+	return true
 }
 
 // coldRestartNode auto-resumes a transiently-failed node under a bounded budget
@@ -157,7 +290,7 @@ func (s IssueStackSupervisor) maxColdRestarts(stack *IssueStack) int {
 	return DefaultSupervisorMaxColdRestarts
 }
 
-func (s IssueStackSupervisor) recoverManuallyMergedPRs(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+func (s IssueStackSupervisor) recoverManuallyMergedPRs(parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	if s.GitHub == nil {
 		return nil
 	}
@@ -166,8 +299,14 @@ func (s IssueStackSupervisor) recoverManuallyMergedPRs(ctx context.Context, stac
 		if node.Merged || node.PRNumber <= 0 || !s.manualMergeRecoveryCandidate(stack, node) {
 			continue
 		}
-		evidence, err := s.GitHub.GetPullRequestEvidence(ctx, node.Repo, node.PRNumber)
+		ghCtx, cancel := s.ghOpsContext(parentCtx)
+		evidence, err := s.GitHub.GetPullRequestEvidence(ghCtx, node.Repo, node.PRNumber)
+		cancel()
 		if err != nil {
+			if isTransientGHOpsError(err) || gitops.IsTransientGitError(err) {
+				_ = s.recordTransientGHOpsDefer(stack, node, "manual-merge evidence fetch", err, report, now)
+				continue
+			}
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
 			continue
 		}
@@ -192,6 +331,7 @@ func (s IssueStackSupervisor) recoverManuallyMergedPRs(ctx context.Context, stac
 			Status: IssueStackNodeCompleted, PRNumber: node.PRNumber, PRURL: firstNonEmptyIntake(node.PRURL, evidence.URL),
 			Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: firstNonEmptyIntake(evidence.MergeSHA, "merged"),
 		}, now)
+		node.GHOpsDeferAttempts = 0
 		key := auditKey(IssueStackAuditManualMergeRecovery, node.ID, fmt.Sprint(node.PRNumber))
 		s.auditOnce(stack, IssueStackAuditManualMergeRecovery, node.ID, key, key+" manually validated PR already merged into feature branch", now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, SupervisorRecoveryMergeManually, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "manually validated PR already merged into feature branch", now))
@@ -290,7 +430,7 @@ func manualMergeRecoveryGateInput(stack *IssueStack, node *IssueStackNode, ev *I
 	return in
 }
 
-func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	if s.PipelineStore == nil || s.GitHub == nil {
 		return nil
 	}
@@ -303,12 +443,19 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 		if !ok || st == nil || !pipelineIsTerminalSuccess(st) {
 			continue
 		}
-		evidence, err := s.GitHub.GetPullRequestEvidence(ctx, node.Repo, node.PRNumber)
+		ghCtx, cancel := s.ghOpsContext(parentCtx)
+		evidence, err := s.GitHub.GetPullRequestEvidence(ghCtx, node.Repo, node.PRNumber)
 		if err != nil {
+			cancel()
+			if isTransientGHOpsError(err) || gitops.IsTransientGitError(err) {
+				_ = s.recordTransientGHOpsDefer(stack, node, "merge evidence fetch", err, report, now)
+				continue
+			}
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
 			continue
 		}
 		if evidence == nil {
+			cancel()
 			s.recordMergeGate(stack, node, false, "PR evidence is missing", report, now)
 			continue
 		}
@@ -318,14 +465,17 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 				Status: IssueStackNodeCompleted, PRNumber: node.PRNumber, PRURL: firstNonEmptyIntake(node.PRURL, evidence.URL),
 				Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: firstNonEmptyIntake(evidence.MergeSHA, "merged"),
 			}, now)
+			node.GHOpsDeferAttempts = 0
 			s.auditOnce(stack, IssueStackAuditMerge, node.ID, auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber)), "PR already merged into feature branch", now)
-			s.cleanupMergedNodeBranch(ctx, stack, node, evidence.HeadBranch, now)
+			s.cleanupMergedNodeBranch(ghCtx, stack, node, evidence.HeadBranch, now)
+			cancel()
 			continue
 		}
 		gateInput := s.prGateInput(stack, node, st, evidence, now)
 		gate := EvaluatePRMergeGate(gateInput, SupervisorConfig{ExpectedBaseBranch: stack.FeatureBranch, Now: now, QARuntimePolicy: stack.Supervisor.QARuntimePolicy})
 		report.PRGates = append(report.PRGates, gate)
 		if !gate.Eligible {
+			cancel()
 			// Classify a pure branch-freshness block as behind (fast-forwardable)
 			// vs conflicting (needs rebase-and-refix) so the operator routes each to
 			// the right recovery (#206). Non-freshness blocks stay generic.
@@ -338,19 +488,27 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 		}
 		node.RebaseRefixAttempts = 0
 		node.ColdRestarts = 0
+		node.GHOpsDeferAttempts = 0
 		s.recordMergeGate(stack, node, true, "PR passed supervisor merge gates", report, now)
 		key := auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber))
 		if s.hasAudit(stack, IssueStackAuditMerge, node.ID, key) {
+			cancel()
 			s.auditOnce(stack, IssueStackAuditSkipped, node.ID, auditKey(IssueStackAuditSkipped, node.ID, key), "merge already requested", now)
 			continue
 		}
-		merge, err := s.GitHub.MergePullRequest(ctx, node.Repo, node.PRNumber, stack.FeatureBranch)
+		merge, err := s.GitHub.MergePullRequest(ghCtx, node.Repo, node.PRNumber, stack.FeatureBranch)
 		if err != nil {
+			cancel()
+			if isTransientGHOpsError(err) || gitops.IsTransientGitError(err) {
+				_ = s.recordTransientGHOpsDefer(stack, node, "merge", err, report, now)
+				continue
+			}
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
 			continue
 		}
 		merged := merge == nil || merge.Merged
 		if !merged {
+			cancel()
 			s.recordMergeGate(stack, node, false, "merge did not report success", report, now)
 			continue
 		}
@@ -364,7 +522,8 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 		}, now)
 		stack.AppendAudit(IssueStackAuditMerge, node.ID, "", IssueStackNodeCompleted, key+" merged child PR into feature branch", now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionMergeGate, "merge_pr", node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "PR passed supervisor merge gates", now))
-		s.cleanupMergedNodeBranch(ctx, stack, node, evidence.HeadBranch, now)
+		s.cleanupMergedNodeBranch(ghCtx, stack, node, evidence.HeadBranch, now)
+		cancel()
 		if err := s.persistSideEffect(stack); err != nil {
 			return err
 		}
@@ -375,25 +534,27 @@ func (s IssueStackSupervisor) mergeReadyNodes(ctx context.Context, stack *IssueS
 func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNode, st *PipelineState, ev *IssueStackPREvidence, now time.Time) PRGateInput {
 	in := PRGateInput{
 		Repo: node.Repo, Number: node.PRNumber, ExpectedBaseBranch: stack.FeatureBranch,
-		BaseBranch: "", CIStatus: "", LocalVerificationStatus: "passed",
+		BaseBranch: "", CIStatus: "unknown", LocalVerificationStatus: "passed",
 		LinkedIssue: node.IssueNumber, BranchFresh: false,
 		ReviewPresent: st.Review != nil, ReviewAllMet: ReviewMergeGatePasses(st),
 		Approved: stack.Supervisor.AllowSupervisorAutoApproval || stack.Supervisor.Policy.SupervisorAutoApproves() || (st.Approval != nil && st.Approval.Status == PipelineApprovalApproved),
 	}
-	if st.Checks != nil {
-		if st.Checks.Passed {
-			in.CIStatus = "passed"
-		}
-		if st.Checks.Failed {
-			in.CIStatus = firstNonEmptyIntake(st.Checks.BlockingReason, "failed")
-		}
+	// Pipeline Checks come from the review verdict, NOT GitHub Actions. Map
+	// failures into local verification; never invent a GitHub CI pass from them
+	// when the evidence projection omits statusCheckRollup.
+	if st.Checks != nil && st.Checks.Failed {
+		in.LocalVerificationStatus = firstNonEmptyIntake(st.Checks.BlockingReason, "failed")
 	}
 	if qa := EvaluateQARuntimeGate(st.QARuntime, stack.Supervisor.QARuntimePolicy, now); qa.Status != "" && !qa.Eligible {
 		in.LocalVerificationStatus = strings.Join(qa.BlockingReasons, "; ")
 	}
 	if ev != nil {
 		in.BaseBranch = ev.BaseBranch
-		in.CIStatus = firstNonEmptyIntake(ev.CIStatus, in.CIStatus)
+		if evCI := strings.TrimSpace(ev.CIStatus); evCI != "" && !strings.EqualFold(evCI, "unknown") {
+			in.CIStatus = evCI
+		} else {
+			in.CIStatus = "unknown"
+		}
 		in.LocalVerificationStatus = firstNonEmptyIntake(ev.LocalVerificationStatus, in.LocalVerificationStatus)
 		in.BranchFresh = ev.BranchFresh
 		if ev.LinkedIssue > 0 {
@@ -402,6 +563,28 @@ func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNod
 		in.ChangedFiles = append([]string{}, ev.ChangedFiles...)
 	}
 	return in
+}
+
+// recordTransientGHOpsDefer soft-defers a transient GitHub ops failure for a
+// node. Returns true when the caller should continue to the next node. After
+// DefaultIssueStackGHOpsMaxDeferAttempts consecutive defers it fails closed via
+// recordMergeGate and returns false.
+func (s IssueStackSupervisor) recordTransientGHOpsDefer(stack *IssueStack, node *IssueStackNode, op string, err error, report *SupervisorReport, now time.Time) bool {
+	if node == nil {
+		return true
+	}
+	node.GHOpsDeferAttempts++
+	maxAttempts := DefaultIssueStackGHOpsMaxDeferAttempts
+	if node.GHOpsDeferAttempts >= maxAttempts {
+		reason := fmt.Sprintf("%s timed out after %d attempts: %v", op, node.GHOpsDeferAttempts, err)
+		s.recordMergeGate(stack, node, false, reason, report, now)
+		return false
+	}
+	reason := fmt.Sprintf("%s deferred (transient attempt %d/%d): %v", op, node.GHOpsDeferAttempts, maxAttempts, err)
+	s.auditOnce(stack, IssueStackAuditMergeGate, node.ID,
+		auditKey(IssueStackAuditMergeGate, node.ID, "transient", fmt.Sprint(node.GHOpsDeferAttempts)),
+		reason, now)
+	return true
 }
 
 func (s IssueStackSupervisor) startRunnable(ctx, parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
@@ -1156,6 +1339,9 @@ func (s IssueStackSupervisor) finalValidationFollowUpPlans(stack *IssueStack, no
 		if !ok || st == nil {
 			continue
 		}
+		if !pipelineStateReadyForFollowUps(st) {
+			continue
+		}
 		repo := firstNonEmptyIntake(st.Repo, node.Repo, stack.Repo)
 		if st.Review != nil && !st.Review.AllMet {
 			for i, issue := range st.Review.BlockingIssues {
@@ -1200,6 +1386,18 @@ func (s IssueStackSupervisor) finalValidationFollowUpPlans(stack *IssueStack, no
 		}
 	}
 	return plans
+}
+
+func pipelineStateReadyForFollowUps(st *PipelineState) bool {
+	if st == nil {
+		return false
+	}
+	switch st.Status {
+	case PipelineStatusCompleted, PipelineStatusFailed, PipelineStatusManualReview:
+		return true
+	default:
+		return false
+	}
 }
 
 func finalValidationSignature(repo string, issue int, pipelineID, source, title, discriminator string) string {

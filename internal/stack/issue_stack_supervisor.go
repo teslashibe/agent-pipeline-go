@@ -127,6 +127,12 @@ type IssueStackSupervisor struct {
 	// before it escalates instead of re-failing under the same deadline forever
 	// (#205).
 	WorkerStartMaxAttempts int
+	// GHOpsTimeout bounds a single GitHub/git evidence or branch op as its own
+	// timeout class. EnsureFeatureBranch / GetPullRequestEvidence / MergePullRequest
+	// run under ghOpsContext derived from this deadline (detached from the
+	// tick-bounded ctx) so a short reconcile tick never flips the stack blocked
+	// on a transient gh deadline (#230, #232).
+	GHOpsTimeout time.Duration
 
 	// DeferredACs is the review.deferred_acs policy ("allow"|"block") threaded
 	// into every stack-node pipeline config so the stack supervisor surface honors
@@ -202,7 +208,18 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		CurrentOwner: "stack_supervisor",
 	}
 
-	if err := s.ensureFeatureBranch(ctx, stack, &report, now); err != nil {
+	if err := s.ensureFeatureBranch(parentCtx, stack, &report, now); err != nil {
+		// A transient gh/git deadline under load is soft while member nodes are
+		// still progressing: record it and let the next tick retry instead of
+		// flipping the whole stack blocked (#230, #232).
+		if (isTransientGHOpsError(err) || gitops.IsTransientGitError(err)) && issueStackHasRunningNodes(stack) {
+			stack.AppendAudit(IssueStackAuditBranchVerified, "", "", "",
+				"feature branch verification hit a transient gh/git error; retrying next tick while members run: "+err.Error(), now)
+			if werr := s.persistSideEffect(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
+				return s.conflictSkip(stack, report), nil
+			}
+			return s.result(stack, report, "feature branch verification deferred (transient)"), nil
+		}
 		s.persistBlocked(stack, "", err.Error(), now)
 		if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
 			return s.conflictSkip(stack, report), nil
@@ -239,7 +256,7 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 
 	s.recordDependencyBlockedAudit(stack, now)
 	s.refreshNodes(ctx, parentCtx, stack, &report, now)
-	if err := s.recoverManuallyMergedPRs(ctx, stack, &report, now); err != nil {
+	if err := s.recoverManuallyMergedPRs(parentCtx, stack, &report, now); err != nil {
 		return s.reconcileError(stack, report, err)
 	}
 	s.unblockRecoveredDependents(stack, &report, now)
@@ -259,7 +276,7 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	if err := s.runOperator(ctx, parentCtx, stack, &report, now); err != nil {
 		return s.reconcileError(stack, report, err)
 	}
-	if err := s.mergeReadyNodes(ctx, stack, &report, now); err != nil {
+	if err := s.mergeReadyNodes(parentCtx, stack, &report, now); err != nil {
 		return s.reconcileError(stack, report, err)
 	}
 	report.HardeningTickets = append(
@@ -464,6 +481,35 @@ func (s IssueStackSupervisor) workerStartContext(ctx context.Context) (context.C
 	return context.WithTimeout(ctx, timeout)
 }
 
+// ghOpsContext derives a context bounded by the GitHub-ops timeout class.
+// Callers pass the parent context (operator cancellation / process shutdown but
+// NOT the reconcile tick deadline), so EnsureFeatureBranch / PR evidence / merge
+// inherit cancellation yet the short tick deadline can never cut them short
+// (#230, #232).
+func (s IssueStackSupervisor) ghOpsContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := s.GHOpsTimeout
+	if timeout <= 0 {
+		timeout = DefaultIssueStackGHOpsTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+// isTransientGHOpsError reports whether a GitHub/git ops error is a transient
+// deadline rather than a deterministic fault — only the former is soft-deferred
+// instead of durable-blocking the stack (#230, #232).
+func isTransientGHOpsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "context deadline exceeded")
+}
+
 // startWorkerDetached launches (or resumes) a node's worker under the
 // worker-start timeout class derived from parentCtx, never the tick-bounded ctx,
 // so slow worktree/fetch setup on a large repo is not killed by a short reconcile
@@ -513,12 +559,14 @@ func isTransientStartTimeoutReason(reason string) bool {
 		(strings.Contains(r, "start worker") && strings.Contains(r, "deadline"))
 }
 
-func (s IssueStackSupervisor) ensureFeatureBranch(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+func (s IssueStackSupervisor) ensureFeatureBranch(parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
 	key := auditKey(IssueStackAuditBranchVerified, "", stack.FeatureBranch)
 	if s.BranchManager == nil {
 		return errors.New("issue stack supervisor: branch manager is required")
 	}
-	if err := s.BranchManager.EnsureFeatureBranch(ctx, stack.Repo, stack.BaseBranch, stack.FeatureBranch); err != nil {
+	ghCtx, cancel := s.ghOpsContext(parentCtx)
+	defer cancel()
+	if err := s.BranchManager.EnsureFeatureBranch(ghCtx, stack.Repo, stack.BaseBranch, stack.FeatureBranch); err != nil {
 		return err
 	}
 	s.auditOnce(stack, IssueStackAuditBranchVerified, "", key, "feature branch verified from base branch", now)
@@ -634,6 +682,11 @@ func (s IssueStackSupervisor) refreshNodes(ctx, parentCtx context.Context, stack
 		case pipelineNeedsManualReview(st):
 			s.blockNode(stack, node.ID, "manual-review/provider-output failure requires human input", report, now)
 		case st.Status == PipelineStatusFailed:
+			// Under deferred_acs=allow, review-exhaust with only deferred ACs can
+			// be accepted as tracked residuals and unblocked for merge (#236).
+			if s.tryAcceptDeferredACsForExhaustedNode(parentCtx, stack, node, st, report, now) {
+				continue
+			}
 			// A transiently-failed node auto-resumes under a bounded budget instead of
 			// blocking until a human runs -resume (#209 AC1). Only a deterministic /
 			// budget-exhausted failure falls through to a block.

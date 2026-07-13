@@ -437,10 +437,15 @@ func EvaluatePRMergeGate(in PRGateInput, cfg SupervisorConfig) PRGateResult {
 	} else {
 		pass("target_branch")
 	}
-	if !strings.EqualFold(strings.TrimSpace(in.CIStatus), "passed") {
-		addBlock("ci_status", firstNonEmptyIntake(in.CIStatus, "CI status is missing"))
-	} else {
+	switch ci := strings.ToLower(strings.TrimSpace(in.CIStatus)); ci {
+	case "", "unknown":
+		// Rollup omitted from evidence projection (or no checks configured) —
+		// do not invent a pass and do not hard-block merge on missing CI data.
+		result.Gates["ci_status"] = "skipped: no CI rollup"
+	case "passed":
 		pass("ci_status")
+	default:
+		addBlock("ci_status", firstNonEmptyIntake(in.CIStatus, "CI status is missing"))
 	}
 	if strings.TrimSpace(in.LocalVerificationStatus) != "" && !strings.EqualFold(in.LocalVerificationStatus, "passed") {
 		addBlock("local_verification", in.LocalVerificationStatus)

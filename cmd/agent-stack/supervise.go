@@ -141,6 +141,18 @@ func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		return code
 	}
 	id := firstNonEmpty(*stackID, firstArg(fs.Args()))
+	if strings.TrimSpace(id) == "" {
+		writeError(stderr, pipeline.IssueStackErrorValidationFailed, "stack id is required")
+		return 2
+	}
+	store := pipeline.NewIssueStackDiskStoreAt(*stateDir)
+	unlock, err := store.TryAcquireExclusive(id, "supervise")
+	if err != nil {
+		fmt.Fprintf(stderr, "supervise: %v\n", err)
+		return 2
+	}
+	defer unlock()
+
 	svc := newService(*stateDir)
 
 	sigCtx, stop := superviseSignalCtx(ctx)
@@ -162,6 +174,17 @@ func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		// state before the loop stops on the next boundary check.
 		result, err := svc.Reconcile(ctx, id)
 		if err != nil {
+			// Soft-continue on transient infra deadlines so a single gh/git
+			// timeout does not tear down the daemon (#233 / #230).
+			if strings.Contains(strings.ToLower(err.Error()), "context deadline exceeded") {
+				fmt.Fprintf(stderr, "supervise: tick %d transient deadline; continuing: %v\n", tick, err)
+				if sigCtx.Err() != nil {
+					fmt.Fprintf(stdout, "supervise: shutdown after tick %d; last status=%s\n", tick, firstNonEmpty(lastStatus, "unknown"))
+					break
+				}
+				superviseSleep(sigCtx, superviseJitteredInterval(*interval, *jitter))
+				continue
+			}
 			writeError(stderr, pipeline.IssueStackErrorCodeFor(err), err.Error())
 			return superviseErrorExitCode(err)
 		}

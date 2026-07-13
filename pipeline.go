@@ -20,8 +20,9 @@ type PipelineState struct {
 	UpdatedAt      time.Time  `json:"updated_at"`
 	EndedAt        *time.Time `json:"ended_at,omitempty"`
 
-	WorktreePath string `json:"worktree_path,omitempty"`
-	Branch       string `json:"branch,omitempty"`
+	WorktreePath   string `json:"worktree_path,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	RegenerateCode bool   `json:"regenerate_code,omitempty"`
 
 	Plan string `json:"plan,omitempty"`
 

@@ -284,6 +284,24 @@ func ResetHard(ctx context.Context, dir, ref string) error {
 	return nil
 }
 
+// ResetRemoteBranchForRegeneration keeps an existing child PR open while
+// replacing its conflicting history with a clean commit based on the current
+// feature branch. The worker then regenerates the full implementation on top.
+func ResetRemoteBranchForRegeneration(ctx context.Context, dir, branch string) error {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return fmt.Errorf("reset remote branch for regeneration: branch is required")
+	}
+	if out, err := GitRun(ctx, dir, "commit", "--allow-empty", "-m", "Reset conflicting child PR for regeneration"); err != nil {
+		return fmt.Errorf("git commit regeneration marker: %w: %s", err, out)
+	}
+	refspec := "HEAD:refs/heads/" + branch
+	if out, err := GitRun(ctx, dir, "push", "--force-with-lease", "origin", refspec); err != nil {
+		return fmt.Errorf("git push regeneration marker: %w: %s", err, out)
+	}
+	return nil
+}
+
 // MergeTreeConflicts reports whether merging head into base produces a conflict,
 // using `git merge-tree --write-tree` as a non-destructive dry run (git 2.38+).
 // git merge-tree exits non-zero when the merge conflicts; a non-zero exit whose

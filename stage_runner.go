@@ -339,7 +339,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 
 	// ---- Step 4: code agent — skip if branch already has commits --------
 	codeDone := false
-	if state.Branch != "" {
+	if state.Branch != "" && !state.RegenerateCode {
 		if has, _ := branchHasCommitsWithRetry(ctx, gh, store, cfg, state, wt, "code", issue); has {
 			codeDone = true
 			log.Printf("pipeline %s: resuming past code stage (branch already has commits)", state.ID)
@@ -367,6 +367,12 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	if err := ensureRemoteBranchReady(ctx, gh, store, cfg, state, wt, "code", issue); err != nil {
 		fail("code", err.Error())
 		return
+	}
+	if state.RegenerateCode {
+		store.mu.Lock()
+		state.RegenerateCode = false
+		store.mu.Unlock()
+		persist()
 	}
 	setStage("review")
 
@@ -537,6 +543,33 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		}
 
 		if iter >= cfg.MaxReviewIterations {
+			// One last deferred-AC pass before failing: under allow, only-deferred
+			// residuals become tracked follow-ups so the node can complete (#236).
+			if verdict != nil && verdict.HasDeferredACs() && normalizeDeferredACsPolicy(cfg.DeferredACs) == DeferredACsAllow {
+				store.mu.Lock()
+				accepted, derr := ProcessDeferredACs(ctx, state, cfg.DeferredACs, "supervisor", gh, time.Now())
+				if derr != nil {
+					log.Printf("pipeline %s: final process deferred ACs: %v", state.ID, derr)
+				}
+				if accepted && derr == nil {
+					state.MergeEligibility = EvaluatePipelineMergeEligibility(state, time.Now())
+					recordPipelineEvent(state, PipelineEventReviewVerdict,
+						fmt.Sprintf("accepted %d deferred acceptance criteria as tracked post-merge residuals at review exhaust", len(verdict.DeferredACs())), time.Now())
+					if state.Approval == nil {
+						state.Approval = &PipelineApprovalState{Status: PipelineApprovalPending}
+					}
+					recordPipelineEvent(state, PipelineEventApprovalRequested, "approval requested", time.Now())
+					store.mu.Unlock()
+					persist()
+					if err := gh.ReadyPR(ctx, cfg.Repo, prNumber); err != nil {
+						log.Printf("pipeline %s: ready PR: %v", state.ID, err)
+					}
+					finish()
+					return
+				}
+				store.mu.Unlock()
+				persist()
+			}
 			fail("review", fmt.Sprintf("max review iterations (%d) reached; ACs not all met", cfg.MaxReviewIterations))
 			return
 		}
@@ -564,8 +597,20 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			return
 		}
 		if err := ensureRemoteBranchReady(ctx, gh, store, cfg, state, wt, "fix", issue); err != nil {
-			fail("fix", err.Error())
-			return
+			// Same PR-aware soft path as ensureRemoteBranchReady: if a PR already
+			// exists and the only failure is empty ahead, continue (#235).
+			store.mu.RLock()
+			prNumber := 0
+			if state != nil {
+				prNumber = state.PRNumber
+			}
+			store.mu.RUnlock()
+			if prNumber > 0 && strings.Contains(strings.ToLower(err.Error()), "no commits ahead") {
+				// fall through
+			} else {
+				fail("fix", err.Error())
+				return
+			}
 		}
 		setStage("review")
 	}

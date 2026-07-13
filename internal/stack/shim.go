@@ -213,9 +213,11 @@ var (
 	EvaluatePRMergeGate               = pipeline.EvaluatePRMergeGate
 	EvaluateQARuntimeGate             = pipeline.EvaluateQARuntimeGate
 	ReviewMergeGatePasses             = pipeline.ReviewMergeGatePasses
+	ProcessDeferredACs                = pipeline.ProcessDeferredACs
 	GitRevParse                       = pipeline.GitRevParse
 	GitStatusShort                    = pipeline.GitStatusShort
 	ResetHard                         = pipeline.ResetHard
+	ResetRemoteBranchForRegeneration  = pipeline.ResetRemoteBranchForRegeneration
 	MergeTreeConflicts                = pipeline.MergeTreeConflicts
 	InsertIssueStackFinalFollowUp     = pipeline.InsertIssueStackFinalFollowUp
 	IssueStackNodeID                  = pipeline.IssueStackNodeID

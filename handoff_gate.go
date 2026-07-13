@@ -75,6 +75,13 @@ func ensureRemoteBranchReady(ctx context.Context, gh branchCommitChecker, store 
 	if strings.TrimSpace(status) != "" {
 		return dirtyWorktreeHandoffError(stage, cfg, wt.Path, branch, status, issue)
 	}
+	// A child PR already exists: empty ahead vs base is expected after the PR
+	// absorbed the branch tip. Clear handoff diagnostics and continue rather
+	// than failing the stage as "no commits ahead" (#235).
+	if state != nil && state.PRNumber > 0 {
+		lockState(store, func() { state.Handoff = nil })
+		return nil
+	}
 	lockState(store, func() { state.Handoff = diagnostics })
 	return cleanWorktreeHandoffError(stage, cfg, branch, diagnostics)
 }

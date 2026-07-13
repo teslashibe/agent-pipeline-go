@@ -258,6 +258,30 @@ func TestIssueStackSupervisorCreateFollowUpIssuesPersistsAfterIssueCreation(t *t
 	}
 }
 
+func TestFinalValidationFollowUpsWaitForTerminalPipeline(t *testing.T) {
+	now := time.Date(2026, 7, 9, 21, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	node := &stack.Nodes[0]
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+		node.PipelineID: {
+			ID: node.PipelineID, Repo: stack.Repo, Issue: node.IssueNumber,
+			Status: PipelineStatusRunning, Stage: "fix",
+			Review: &ReviewVerdict{AllMet: false, BlockingIssues: []string{"still fixing"}},
+		},
+	}}
+	supervisor := IssueStackSupervisor{PipelineStore: states}
+
+	if plans := supervisor.finalValidationFollowUpPlans(stack, now); len(plans) != 0 {
+		t.Fatalf("running fix pipeline produced follow-ups: %#v", plans)
+	}
+
+	states.states[node.PipelineID].Status = PipelineStatusFailed
+	states.states[node.PipelineID].Stage = "review"
+	if plans := supervisor.finalValidationFollowUpPlans(stack, now); len(plans) != 1 {
+		t.Fatalf("terminal review pipeline plans = %#v, want one", plans)
+	}
+}
+
 func TestIssueStackSupervisorCreateFollowUpIssuesCompletesPersistedMappingWithoutDuplicate(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)

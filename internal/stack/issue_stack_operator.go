@@ -308,7 +308,7 @@ func (s IssueStackSupervisor) executeOperatorAction(ctx, parentCtx context.Conte
 	var resulting string
 	switch decision.Action {
 	case OperatorActionRecoverManualMerge:
-		if err := s.executeOperatorManualMerge(ctx, stack, node, report, now); err != nil {
+		if err := s.executeOperatorManualMerge(parentCtx, stack, node, report, now); err != nil {
 			return err
 		}
 		resulting = IssueStackNodeCompleted
@@ -320,7 +320,14 @@ func (s IssueStackSupervisor) executeOperatorAction(ctx, parentCtx context.Conte
 		if err := AcceptIssueStackResidualRisk(stack, findingID, IssueStackActorOperator, decision.Justification, now); err != nil {
 			return err
 		}
-		resulting = node.Status
+		// Also try deferred ACs on the child pipeline — FinalValidation findings
+		// aren't the only residual surface (#236).
+		if s.executeOperatorAcceptDeferredACs(parentCtx, stack, node, now) {
+			s.setNodeRunningAfterOperator(node, now)
+			resulting = IssueStackNodeRunning
+		} else {
+			resulting = node.Status
+		}
 	case OperatorActionResumeWorker:
 		if s.WorkerStarter == nil {
 			return errors.New("worker starter is required to resume worker")
@@ -401,14 +408,16 @@ func (s IssueStackSupervisor) setNodeRunningAfterOperator(node *IssueStackNode, 
 
 // executeOperatorManualMerge recovers a node whose PR was manually merged into
 // the feature branch, reusing the deterministic manual-merge recovery gate.
-func (s IssueStackSupervisor) executeOperatorManualMerge(ctx context.Context, stack *IssueStack, node *IssueStackNode, report *SupervisorReport, now time.Time) error {
+func (s IssueStackSupervisor) executeOperatorManualMerge(parentCtx context.Context, stack *IssueStack, node *IssueStackNode, report *SupervisorReport, now time.Time) error {
 	if s.GitHub == nil {
 		return errors.New("github client is required for manual merge recovery")
 	}
 	if node.PRNumber <= 0 {
 		return errors.New("node has no PR to recover")
 	}
-	evidence, err := s.GitHub.GetPullRequestEvidence(ctx, node.Repo, node.PRNumber)
+	ghCtx, cancel := s.ghOpsContext(parentCtx)
+	defer cancel()
+	evidence, err := s.GitHub.GetPullRequestEvidence(ghCtx, node.Repo, node.PRNumber)
 	if err != nil {
 		return err
 	}
@@ -438,7 +447,9 @@ func (s IssueStackSupervisor) executeOperatorRefreshStaleBranch(ctx, parentCtx c
 	if s.BranchManager == nil {
 		return errors.New("branch manager is required to refresh stale branch")
 	}
-	if err := s.BranchManager.EnsureFeatureBranch(ctx, stack.Repo, stack.BaseBranch, stack.FeatureBranch); err != nil {
+	ghCtx, cancel := s.ghOpsContext(parentCtx)
+	defer cancel()
+	if err := s.BranchManager.EnsureFeatureBranch(ghCtx, stack.Repo, stack.BaseBranch, stack.FeatureBranch); err != nil {
 		return err
 	}
 	if s.WorkerStarter != nil && strings.TrimSpace(node.PipelineID) != "" {
@@ -470,6 +481,44 @@ func (s IssueStackSupervisor) executeOperatorRefreshChildPR(ctx, parentCtx conte
 		}
 	}
 	return nil
+}
+
+// executeOperatorAcceptDeferredACs accepts deferred ACs on a child's pipeline
+// under review.deferred_acs=allow and, when the merge gate clears, marks the
+// pipeline completed so mergeReadyNodes can proceed (#236).
+func (s IssueStackSupervisor) executeOperatorAcceptDeferredACs(parentCtx context.Context, stack *IssueStack, node *IssueStackNode, now time.Time) bool {
+	if s.PipelineStore == nil || node == nil || strings.TrimSpace(node.PipelineID) == "" {
+		return false
+	}
+	st, ok := s.PipelineStore.ReadState(node.PipelineID)
+	if !ok || st == nil || st.Review == nil || !st.Review.HasDeferredACs() {
+		return false
+	}
+	policy := firstNonEmptyIntake(strings.TrimSpace(s.DeferredACs), strings.TrimSpace(stack.Supervisor.Policy.Review.DeferredACs))
+	if !strings.EqualFold(strings.TrimSpace(policy), DeferredACsAllow) {
+		return false
+	}
+	ghCtx, cancel := s.ghOpsContext(parentCtx)
+	defer cancel()
+	accepted, err := ProcessDeferredACs(ghCtx, st, policy, IssueStackActorOperator, s.GitHub, now)
+	if err != nil || !accepted || !ReviewMergeGatePasses(st) {
+		return false
+	}
+	st.Status = PipelineStatusCompleted
+	st.Error = ""
+	st.Stage = "done"
+	st.EndedAt = &now
+	st.UpdatedAt = now
+	if writer, ok := s.PipelineStore.(pipelineStateWriter); ok {
+		_ = writer.WriteState(st, 0)
+	}
+	if st.PRNumber > 0 {
+		node.PRNumber = st.PRNumber
+	}
+	if strings.TrimSpace(st.PRURL) != "" {
+		node.PRURL = st.PRURL
+	}
+	return true
 }
 
 func (s IssueStackSupervisor) executeOperatorFileFollowUp(ctx context.Context, stack *IssueStack, node *IssueStackNode, decision *OperatorDecision, now time.Time) error {
