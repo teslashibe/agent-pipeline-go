@@ -570,8 +570,20 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			return
 		}
 		if err := ensureRemoteBranchReady(ctx, gh, store, cfg, state, wt, "fix", issue); err != nil {
-			fail("fix", err.Error())
-			return
+			// Same PR-aware soft path as ensureRemoteBranchReady: if a PR already
+			// exists and the only failure is empty ahead, continue (#235).
+			store.mu.RLock()
+			prNumber := 0
+			if state != nil {
+				prNumber = state.PRNumber
+			}
+			store.mu.RUnlock()
+			if prNumber > 0 && strings.Contains(strings.ToLower(err.Error()), "no commits ahead") {
+				// fall through
+			} else {
+				fail("fix", err.Error())
+				return
+			}
 		}
 		setStage("review")
 	}
