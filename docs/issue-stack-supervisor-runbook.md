@@ -503,6 +503,131 @@ bin/agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-
 bin/agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 ```
 
+### Supervisor resilience
+
+For an unattended host, run `supervise --respawn` under the operating system's
+service manager. This is the preferred resilience path on macOS and Linux; a
+chat monitor may report status, but it must not own or restart the process.
+
+The two supervision layers have separate jobs:
+
+- `supervise --respawn` is the first-party watchdog. It restarts a worker while
+  persisted stack status remains `pending`, `running`, `validating`, or
+  `blocked`, using jittered, capped backoff. It stops for `completed`, `failed`,
+  or `cancelled`.
+- launchd or systemd owns the watchdog across login, reboot, crashes, and
+  signals. The examples restart only abnormal process loss so a terminal stack
+  exit does not create an OS-level restart loop.
+
+Both templates are one-unit-per-stack examples. Copy one, replace every
+`/ABSOLUTE/PATH/TO/...` and `STACK_ID`, and give each concurrent stack a unique
+unit filename/label. Use absolute paths: service managers do not load your
+interactive shell startup files. Ensure the log directories exist, and add any
+provider-specific environment or credential-store setup needed by the account
+that runs the unit. Keep `AGENT_STATE_DIR` outside `AGENT_REPO_DIR`.
+
+#### macOS launchd
+
+Use the checked-in
+[`com.teslashibe.agent-stack-supervise.plist`](./examples/com.teslashibe.agent-stack-supervise.plist)
+as a per-user LaunchAgent:
+
+```bash
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/agent-pipeline"
+cp docs/examples/com.teslashibe.agent-stack-supervise.plist \
+  "$HOME/Library/LaunchAgents/com.teslashibe.agent-stack-supervise.plist"
+
+# Edit all placeholders, including the log paths, then validate and load it.
+plutil -lint "$HOME/Library/LaunchAgents/com.teslashibe.agent-stack-supervise.plist"
+launchctl bootstrap "gui/$(id -u)" \
+  "$HOME/Library/LaunchAgents/com.teslashibe.agent-stack-supervise.plist"
+launchctl kickstart -k "gui/$(id -u)/com.teslashibe.agent-stack-supervise"
+
+# Inspect the service and its configured StandardOutPath/StandardErrorPath.
+launchctl print "gui/$(id -u)/com.teslashibe.agent-stack-supervise"
+tail -F "$HOME/Library/Logs/agent-pipeline/agent-stack-supervise.log"
+```
+
+The plist uses `RunAtLoad` and `KeepAlive.Crashed`: it starts at login and is
+relaunched after a crash or signal, but stays down after a normal terminal
+exit. Use `kickstart -k` when an explicit restart is needed. To stop gracefully
+and uninstall, boot out the job so launchd does not immediately relaunch it;
+launchd terminates the process and the watchdog completes its shutdown path:
+
+```bash
+launchctl bootout "gui/$(id -u)/com.teslashibe.agent-stack-supervise"
+rm "$HOME/Library/LaunchAgents/com.teslashibe.agent-stack-supervise.plist"
+```
+
+#### Linux systemd user service
+
+Use the checked-in
+[`agent-stack-supervise.service`](./examples/agent-stack-supervise.service) as a
+per-user service:
+
+```bash
+mkdir -p "$HOME/.config/systemd/user"
+cp docs/examples/agent-stack-supervise.service \
+  "$HOME/.config/systemd/user/agent-stack-supervise.service"
+
+# Edit all placeholders, then validate, enable, and start it.
+systemd-analyze --user verify \
+  "$HOME/.config/systemd/user/agent-stack-supervise.service"
+systemctl --user daemon-reload
+systemctl --user enable --now agent-stack-supervise.service
+
+systemctl --user status agent-stack-supervise.service
+journalctl --user -u agent-stack-supervise.service -f
+```
+
+The unit uses `Restart=on-abnormal`, so systemd recovers crashes and signals
+without looping on normal terminal exits. `KillMode=mixed` sends SIGTERM to the
+watchdog first; the watchdog forwards it and waits for the worker's state write.
+Only after `TimeoutStopSec` does systemd force-kill the remaining cgroup. To
+restart, stop, or uninstall it:
+
+```bash
+systemctl --user restart agent-stack-supervise.service
+systemctl --user stop agent-stack-supervise.service
+systemctl --user disable agent-stack-supervise.service
+rm "$HOME/.config/systemd/user/agent-stack-supervise.service"
+systemctl --user daemon-reload
+```
+
+For a user service to start at boot before interactive login, an administrator
+may enable lingering for that service account with `loginctl enable-linger
+<user>`. This changes host policy; confirm it with the host owner first.
+
+#### Heartbeat, lock, and safe recovery
+
+Check liveness from durable state, not from a process-name search:
+
+```bash
+agent-stack status -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+```
+
+`heartbeat_tick` should advance after successful polls. A fresh
+`heartbeat_at`, `heartbeat_age_seconds`, and `heartbeat_stale: false` are the
+primary liveness evidence; `supervise_pid`, `pgrep`, and the
+`<stack-id>.supervise.pid` watchdog file are diagnostic only. With the default
+30s interval and 5s jitter, status becomes stale only when the heartbeat age is
+strictly greater than 65 seconds.
+
+The per-stack `supervise-watchdog` and `supervise` advisory locks are the
+authoritative ownership signal. A second owner fails fast instead of starting
+duplicate workers. SIGKILL or a host crash may leave a stale PID file, but it
+does not leave the kernel-held advisory lock owned. Before manual recovery,
+confirm `heartbeat_stale: true`, inspect the service-manager state and logs,
+then use `launchctl kickstart -k` or `systemctl --user restart`; do not delete
+lock files to bypass a live owner.
+
+Do not babysit supervise with `pkill`, a shell `while` loop, or repeated manual
+restarts. Broad kills can target unrelated stacks, fight both watchdog layers,
+and bypass the graceful state write. Use `launchctl` or `systemctl --user` for
+lifecycle control and allow SIGTERM to finish the in-flight tick. Use SIGKILL
+only as a last resort after the grace period and after collecting logs; then
+verify durable status and lock ownership before starting another instance.
+
 ### Escalation & cleanup policy
 
 Set these on the stack's `supervisor` policy to control `supervise` behavior:
