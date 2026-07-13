@@ -543,6 +543,33 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		}
 
 		if iter >= cfg.MaxReviewIterations {
+			// One last deferred-AC pass before failing: under allow, only-deferred
+			// residuals become tracked follow-ups so the node can complete (#236).
+			if verdict != nil && verdict.HasDeferredACs() && normalizeDeferredACsPolicy(cfg.DeferredACs) == DeferredACsAllow {
+				store.mu.Lock()
+				accepted, derr := ProcessDeferredACs(ctx, state, cfg.DeferredACs, "supervisor", gh, time.Now())
+				if derr != nil {
+					log.Printf("pipeline %s: final process deferred ACs: %v", state.ID, derr)
+				}
+				if accepted && derr == nil {
+					state.MergeEligibility = EvaluatePipelineMergeEligibility(state, time.Now())
+					recordPipelineEvent(state, PipelineEventReviewVerdict,
+						fmt.Sprintf("accepted %d deferred acceptance criteria as tracked post-merge residuals at review exhaust", len(verdict.DeferredACs())), time.Now())
+					if state.Approval == nil {
+						state.Approval = &PipelineApprovalState{Status: PipelineApprovalPending}
+					}
+					recordPipelineEvent(state, PipelineEventApprovalRequested, "approval requested", time.Now())
+					store.mu.Unlock()
+					persist()
+					if err := gh.ReadyPR(ctx, cfg.Repo, prNumber); err != nil {
+						log.Printf("pipeline %s: ready PR: %v", state.ID, err)
+					}
+					finish()
+					return
+				}
+				store.mu.Unlock()
+				persist()
+			}
 			fail("review", fmt.Sprintf("max review iterations (%d) reached; ACs not all met", cfg.MaxReviewIterations))
 			return
 		}

@@ -682,6 +682,11 @@ func (s IssueStackSupervisor) refreshNodes(ctx, parentCtx context.Context, stack
 		case pipelineNeedsManualReview(st):
 			s.blockNode(stack, node.ID, "manual-review/provider-output failure requires human input", report, now)
 		case st.Status == PipelineStatusFailed:
+			// Under deferred_acs=allow, review-exhaust with only deferred ACs can
+			// be accepted as tracked residuals and unblocked for merge (#236).
+			if s.tryAcceptDeferredACsForExhaustedNode(parentCtx, stack, node, st, report, now) {
+				continue
+			}
 			// A transiently-failed node auto-resumes under a bounded budget instead of
 			// blocking until a human runs -resume (#209 AC1). Only a deterministic /
 			// budget-exhausted failure falls through to a block.

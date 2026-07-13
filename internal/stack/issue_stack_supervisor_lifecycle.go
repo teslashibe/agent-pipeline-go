@@ -93,7 +93,138 @@ func (s IssueStackSupervisor) recoverRuns(ctx, parentCtx context.Context, stack 
 			s.blockNode(stack, node.ID, firstNonEmptyIntake(fc.Reason, "human input required"), report, now)
 		}
 	}
+	// Blocked/failed nodes with a live PR still need recovery when the worker is
+	// dead after review-exhaust or empty-ahead (#234), and deferred ACs under
+	// allow should clear review-exhaust without a human (#236).
+	if err := s.recoverExhaustedOrDeferredNodes(parentCtx, stack, report, now); err != nil {
+		return err
+	}
 	return nil
+}
+
+// recoverExhaustedOrDeferredNodes unblocks nodes stuck after review-exhaust /
+// empty-ahead when a PR already exists (#234) or when deferred ACs can be
+// accepted under review.deferred_acs=allow (#236).
+func (s IssueStackSupervisor) recoverExhaustedOrDeferredNodes(parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+	if s.PipelineStore == nil {
+		return nil
+	}
+	for i := range stack.Nodes {
+		node := &stack.Nodes[i]
+		if node.Merged || strings.TrimSpace(node.PipelineID) == "" {
+			continue
+		}
+		if node.Status != IssueStackNodeBlocked && node.Status != IssueStackNodeFailed {
+			continue
+		}
+		st, ok := s.PipelineStore.ReadState(node.PipelineID)
+		if !ok || st == nil {
+			continue
+		}
+		if st.Status != PipelineStatusFailed && st.Status != PipelineStatusManualReview {
+			continue
+		}
+		if s.tryAcceptDeferredACsForExhaustedNode(parentCtx, stack, node, st, report, now) {
+			if err := s.persistSideEffect(stack); err != nil {
+				return err
+			}
+			continue
+		}
+		prNumber := firstPositiveIssueStackInt(node.PRNumber, st.PRNumber)
+		if prNumber <= 0 {
+			continue
+		}
+		if !reviewExhaustOrEmptyAhead(node, st) {
+			continue
+		}
+		workerDead := st.WorkerPID <= 0 || !s.workerAlive(st.WorkerPID)
+		if !workerDead {
+			continue
+		}
+		key := auditKey(IssueStackAuditStaleRecovery, node.ID, node.PipelineID, "review-exhaust-respawn")
+		if s.hasAudit(stack, IssueStackAuditStaleRecovery, node.ID, key) {
+			continue
+		}
+		if s.WorkerStarter == nil {
+			continue
+		}
+		if err := s.startWorkerDetached(parentCtx, node.PipelineID, true); err != nil {
+			s.blockNode(stack, node.ID, err.Error(), report, now)
+			continue
+		}
+		node.Status = IssueStackNodeRunning
+		node.Error = ""
+		node.BlockingReason = ""
+		node.CompletedAt = nil
+		node.UpdatedAt = now
+		if node.PRNumber <= 0 {
+			node.PRNumber = prNumber
+		}
+		stack.AppendAudit(IssueStackAuditStaleRecovery, node.ID, "", node.Status, key+" respawned dead worker after review-exhaust/empty-ahead with existing PR", now)
+		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, SupervisorRecoveryRetryWorker, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "respawn after review-exhaust/empty-ahead", now))
+		if err := s.persistSideEffect(stack); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func reviewExhaustOrEmptyAhead(node *IssueStackNode, st *PipelineState) bool {
+	text := strings.ToLower(strings.Join([]string{
+		node.BlockingReason, node.Error,
+		st.Error, st.Stage, st.Status,
+	}, " "))
+	return strings.Contains(text, "max review") ||
+		strings.Contains(text, "review iterations") ||
+		strings.Contains(text, "acs not all met") ||
+		strings.Contains(text, "no commits ahead") ||
+		(strings.Contains(text, "handoff") && strings.Contains(text, "ahead"))
+}
+
+// tryAcceptDeferredACsForExhaustedNode accepts deferred ACs under allow when a
+// node is blocked on review exhaust, marks the pipeline completed when the
+// merge gate clears, and returns true when it handled the node (#236).
+func (s IssueStackSupervisor) tryAcceptDeferredACsForExhaustedNode(parentCtx context.Context, stack *IssueStack, node *IssueStackNode, st *PipelineState, report *SupervisorReport, now time.Time) bool {
+	if st == nil || st.Review == nil || !st.Review.HasDeferredACs() {
+		return false
+	}
+	text := strings.ToLower(strings.Join([]string{node.BlockingReason, node.Error, st.Error}, " "))
+	if !strings.Contains(text, "max review") && !strings.Contains(text, "review iterations") && !strings.Contains(text, "acs not all met") {
+		return false
+	}
+	policy := firstNonEmptyIntake(strings.TrimSpace(s.DeferredACs), strings.TrimSpace(stack.Supervisor.Policy.Review.DeferredACs))
+	if !strings.EqualFold(strings.TrimSpace(policy), DeferredACsAllow) {
+		return false
+	}
+	ghCtx, cancel := s.ghOpsContext(parentCtx)
+	defer cancel()
+	accepted, err := ProcessDeferredACs(ghCtx, st, policy, "supervisor", s.GitHub, now)
+	if err != nil || !accepted || !ReviewMergeGatePasses(st) {
+		return false
+	}
+	st.Status = PipelineStatusCompleted
+	st.Error = ""
+	st.Stage = "done"
+	st.EndedAt = &now
+	st.UpdatedAt = now
+	if writer, ok := s.PipelineStore.(pipelineStateWriter); ok {
+		_ = writer.WriteState(st, 0)
+	}
+	node.Status = IssueStackNodeRunning
+	node.Error = ""
+	node.BlockingReason = ""
+	node.CompletedAt = nil
+	node.UpdatedAt = now
+	if st.PRNumber > 0 {
+		node.PRNumber = st.PRNumber
+	}
+	if strings.TrimSpace(st.PRURL) != "" {
+		node.PRURL = st.PRURL
+	}
+	key := auditKey(IssueStackAuditResume, node.ID, node.PipelineID, "deferred-ac-exhaust")
+	s.auditOnce(stack, IssueStackAuditResume, node.ID, key, "accepted deferred ACs after review exhaust; node ready to merge", now)
+	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, "accept_deferred_acs", node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "deferred ACs accepted after review exhaust", now))
+	return true
 }
 
 // coldRestartNode auto-resumes a transiently-failed node under a bounded budget
