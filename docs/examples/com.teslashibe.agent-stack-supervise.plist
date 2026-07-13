@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Replace every /ABSOLUTE/PATH and STACK_ID value before loading. -->
+  <key>Label</key>
+  <string>com.teslashibe.agent-stack-supervise</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/ABSOLUTE/PATH/TO/agent-stack</string>
+    <string>supervise</string>
+    <string>--respawn</string>
+    <string>-state-dir</string>
+    <string>/ABSOLUTE/PATH/TO/state/stacks</string>
+    <string>-stack-id</string>
+    <string>STACK_ID</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/ABSOLUTE/PATH/TO/repository</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- launchd does not read interactive shell startup files. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>AGENT_REPO_DIR</key>
+    <string>/ABSOLUTE/PATH/TO/repository</string>
+    <key>AGENT_STATE_DIR</key>
+    <string>/ABSOLUTE/PATH/TO/state</string>
+    <key>AGENT_WORKTREE_PARENT</key>
+    <string>/ABSOLUTE/PATH/TO/worktrees</string>
+    <key>AGENT_WORKER_BIN</key>
+    <string>/ABSOLUTE/PATH/TO/agent-mcp-worker</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Restart after a crash or signal, but not after a terminal stack exit. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>Crashed</key>
+    <true/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>StandardOutPath</key>
+  <string>/ABSOLUTE/PATH/TO/logs/agent-stack-supervise.log</string>
+  <key>StandardErrorPath</key>
+  <string>/ABSOLUTE/PATH/TO/logs/agent-stack-supervise.err.log</string>
+</dict>
+</plist>

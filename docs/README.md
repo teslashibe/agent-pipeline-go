@@ -24,7 +24,10 @@ this order:
 2. [`issue-stack-supervisor-runbook.md`](./issue-stack-supervisor-runbook.md) —
    the operator runbook: the `agent-stack` happy path (`preflight → submit →
    reconcile → status → recover → final-validate → cleanup`), prerequisites,
-   recovery, and final release handoff.
+   recovery, and final release handoff. For unattended macOS/Linux hosts, start
+   at [Supervisor resilience](./issue-stack-supervisor-runbook.md#supervisor-resilience)
+   for the checked-in launchd/systemd units; OS supervision is preferred over a
+   chat monitor.
 3. [`../.cursor/skills/agent-pipeline-supervisor/SKILL.md`](../.cursor/skills/agent-pipeline-supervisor/SKILL.md)
    — the Cursor/Claude/Codex **skill** for hands-on, live operation. This is the
    supported way to drive the pipeline interactively.
