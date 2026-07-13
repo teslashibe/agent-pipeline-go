@@ -104,6 +104,7 @@ func TestIsTransientGitError(t *testing.T) {
 	}{
 		{"nil", nil, false},
 		{"sigkill", errors.New("git status --short: signal: killed"), true},
+		{"exit 137", errors.New("git fetch: exit status 137"), true},
 		{"deadline sentinel", context.DeadlineExceeded, true},
 		{"deadline text", errors.New("git fetch: context deadline exceeded"), true},
 		{"stale lock", errors.New("fatal: Unable to create '/x/.git/worktrees/r/index.lock': File exists."), true},

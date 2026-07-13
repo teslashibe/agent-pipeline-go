@@ -7,8 +7,6 @@ import (
 	"os"
 	"strings"
 	"time"
-
-	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 const (
@@ -224,7 +222,14 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		// A transient gh/git deadline under load is soft while member nodes are
 		// still progressing: record it and let the next tick retry instead of
 		// flipping the whole stack blocked (#230, #232).
-		if (isTransientGHOpsError(err) || gitops.IsTransientGitError(err)) && issueStackHasRunningNodes(stack) {
+		if transient, ok := ClassifySupervisorInfraError(err); ok && issueStackHasRunningNodes(stack) {
+			if !s.recordStackInfraDefer(stack, "ensure feature branch", transient, err, &report, now) {
+				s.reconcileEscalation(parentCtx, stack, &report, now)
+				if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
+					return s.conflictSkip(stack, report)
+				}
+				return s.result(stack, report, "feature branch verification blocked after repeated infrastructure failures"), nil
+			}
 			stack.AppendAudit(IssueStackAuditBranchVerified, "", "", "",
 				"feature branch verification hit a transient gh/git error; retrying next tick while members run: "+err.Error(), now)
 			if werr := s.persistSideEffect(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
@@ -238,6 +243,7 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		}
 		return s.result(stack, report, "feature branch verification failed"), nil
 	}
+	s.resetStackInfraDefer(stack, "ensure feature branch")
 	// parentCtx (not the tick-bounded ctx): the preparer's fetch/checkout derive
 	// their own dedicated timeout class and must not inherit the short tick
 	// deadline that SIGKILLs git under load (#207, ties into #172).
@@ -251,7 +257,14 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		// fresh lock-cleanup pass instead of flipping the whole stack blocked
 		// (#207, AC 5). A persistent transient failure still eventually blocks once
 		// no member is running to justify the reprieve.
-		if gitops.IsTransientGitError(err) && issueStackHasRunningNodes(stack) {
+		if transient, ok := ClassifySupervisorInfraError(err); ok && issueStackHasRunningNodes(stack) {
+			if !s.recordStackInfraDefer(stack, "prepare final branch", transient, err, &report, now) {
+				s.reconcileEscalation(parentCtx, stack, &report, now)
+				if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
+					return s.conflictSkip(stack, report)
+				}
+				return s.result(stack, report, "final branch preparation blocked after repeated infrastructure failures"), nil
+			}
 			stack.AppendAudit(IssueStackAuditFinalValidation, "", "", "",
 				"final branch preparation hit a transient git error; retrying next tick while members run: "+err.Error(), now)
 			if werr := s.persistSideEffect(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
@@ -265,6 +278,7 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		}
 		return s.result(stack, report, "final branch preparation failed"), nil
 	}
+	s.resetStackInfraDefer(stack, "prepare final branch")
 
 	s.recordDependencyBlockedAudit(stack, now)
 	s.refreshNodes(ctx, parentCtx, stack, &report, now)
@@ -528,13 +542,31 @@ func (s IssueStackSupervisor) ghOpsContext(ctx context.Context) (context.Context
 // deadline rather than a deterministic fault — only the former is soft-deferred
 // instead of durable-blocking the stack (#230, #232).
 func isTransientGHOpsError(err error) bool {
-	if err == nil {
-		return false
+	_, ok := ClassifySupervisorInfraError(err)
+	return ok
+}
+
+func (s IssueStackSupervisor) recordStackInfraDefer(stack *IssueStack, operation string, transient SupervisorInfraError, err error, report *SupervisorReport, now time.Time) bool {
+	if stack.SoftDefer == nil || stack.SoftDefer.Operation != operation || stack.SoftDefer.Class != transient.Class {
+		stack.SoftDefer = &IssueStackSoftDeferState{Operation: operation, Class: transient.Class, Hint: transient.Hint}
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	stack.SoftDefer.Consecutive++
+	stack.SoftContinues++
+	stack.UpdatedAt = now
+	if stack.SoftDefer.Consecutive < DefaultIssueStackGHOpsMaxDeferAttempts {
 		return true
 	}
-	return strings.Contains(strings.ToLower(err.Error()), "context deadline exceeded")
+	reason := fmt.Sprintf("infra: %s failed after %d consecutive soft-defers (class=%s): %v; remediation: %s", operation, stack.SoftDefer.Consecutive, transient.Class, err, transient.Hint)
+	s.persistBlocked(stack, "", reason, now)
+	stack.AppendAudit(IssueStackAuditEscalation, "", "", stack.Status, "category=infra "+reason, now)
+	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHumanInput, SupervisorRecoveryRequestHumanInput, stack.Repo, 0, "", 0, reason, now))
+	return false
+}
+
+func (s IssueStackSupervisor) resetStackInfraDefer(stack *IssueStack, operation string) {
+	if stack != nil && stack.SoftDefer != nil && stack.SoftDefer.Operation == operation {
+		stack.SoftDefer = nil
+	}
 }
 
 // startWorkerDetached launches (or resumes) a node's worker under the

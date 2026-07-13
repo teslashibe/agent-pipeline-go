@@ -108,6 +108,8 @@ func IsTransientGitError(err error) bool {
 	switch {
 	case strings.Contains(msg, "signal: killed"):
 		return true
+	case strings.Contains(msg, "exit status 137") || strings.Contains(msg, "exit code 137") || strings.Contains(msg, "exit 137"):
+		return true
 	case strings.Contains(msg, "context deadline exceeded"):
 		return true
 	case strings.Contains(msg, "index.lock") && strings.Contains(msg, "file exists"):

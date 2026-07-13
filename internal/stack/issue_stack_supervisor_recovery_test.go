@@ -11,6 +11,89 @@ import (
 	"time"
 )
 
+func TestIssueStackSupervisorFeatureBranchInfraDefersAreCapped(t *testing.T) {
+	now := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(stack)
+	branch := &fakeIssueStackBranchManager{err: errors.New("HTTP 503 Service Unavailable")}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+	supervisor.BranchManager = branch
+
+	for attempt := 1; attempt <= DefaultIssueStackGHOpsMaxDeferAttempts; attempt++ {
+		result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+		if err != nil {
+			t.Fatalf("attempt %d: %v", attempt, err)
+		}
+		if attempt == 1 && result.Status == IssueStackStatusBlocked {
+			t.Fatal("first transient failure durably blocked the stack")
+		}
+	}
+	state, _ := store.ReadState(stack.StackID)
+	if state.Status != IssueStackStatusBlocked || state.SoftDefer == nil || state.SoftDefer.Consecutive != DefaultIssueStackGHOpsMaxDeferAttempts {
+		t.Fatalf("capped state = %#v", state)
+	}
+	if !strings.Contains(state.BlockingReason, "infra:") || !strings.Contains(state.BlockingReason, "remediation:") {
+		t.Fatalf("blocking reason = %q", state.BlockingReason)
+	}
+
+	branch.err = nil
+	if _, err := supervisor.Reconcile(context.Background(), stack.StackID); err != nil {
+		t.Fatalf("recovery reconcile: %v", err)
+	}
+	state, _ = store.ReadState(stack.StackID)
+	if state.SoftDefer != nil {
+		t.Fatalf("soft defer was not reset after recovery: %#v", state.SoftDefer)
+	}
+}
+
+func TestIssueStackSupervisorFeatureBranchAuthFailsClosed(t *testing.T) {
+	now := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(stack)
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+	supervisor.BranchManager = &fakeIssueStackBranchManager{err: errors.New("HTTP 401 unauthorized")}
+	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != IssueStackStatusBlocked || result.State.SoftDefer != nil {
+		t.Fatalf("auth failure did not fail closed: %#v", result.State)
+	}
+}
+
+func TestIssueStackSupervisorEvidenceAndMergeDefersAreOperationScoped(t *testing.T) {
+	now := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	node := &stack.Nodes[0]
+	report := &SupervisorReport{}
+	supervisor := IssueStackSupervisor{}
+	err := errors.New("HTTP 502 Bad Gateway")
+
+	if !supervisor.recordTransientGHOpsDefer(stack, node, "merge", err, report, now) {
+		t.Fatal("first merge transient unexpectedly reached cap")
+	}
+	// A successful evidence operation must not erase a merge-operation streak.
+	supervisor.resetTransientGHOpsDefer(node, "merge evidence fetch")
+	if node.GHOpsDeferAttempts != 1 || node.GHOpsDeferOperation != "merge" {
+		t.Fatalf("unrelated success reset merge streak: %#v", node)
+	}
+	for attempt := 2; attempt <= DefaultIssueStackGHOpsMaxDeferAttempts; attempt++ {
+		keepGoing := supervisor.recordTransientGHOpsDefer(stack, node, "merge", err, report, now)
+		if (attempt < DefaultIssueStackGHOpsMaxDeferAttempts) != keepGoing {
+			t.Fatalf("attempt %d keepGoing=%v", attempt, keepGoing)
+		}
+	}
+	if !strings.Contains(node.BlockingReason, "class=http-5xx") || !strings.Contains(node.BlockingReason, "remediation:") {
+		t.Fatalf("capped merge reason = %q", node.BlockingReason)
+	}
+	supervisor.resetTransientGHOpsDefer(node, "merge")
+	if node.GHOpsDeferAttempts != 0 || node.GHOpsDeferOperation != "" {
+		t.Fatalf("matching success did not reset streak: %#v", node)
+	}
+}
+
 func TestIssueStackSupervisorAlreadyMergedWrongBranchDoesNotUnblockDependent(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
@@ -502,6 +585,10 @@ func cloneIssueStack(state *IssueStack) *IssueStack {
 	cp.Edges = append([]IssueStackEdge(nil), state.Edges...)
 	cp.AuditEvents = append([]IssueStackAuditEvent(nil), state.AuditEvents...)
 	cp.FollowUpIssues = append([]IssueStackFollowUpIssue(nil), state.FollowUpIssues...)
+	if state.SoftDefer != nil {
+		soft := *state.SoftDefer
+		cp.SoftDefer = &soft
+	}
 	return &cp
 }
 
@@ -524,11 +611,12 @@ func (r *mutablePipelineStateReader) WriteState(state *PipelineState, _ int) err
 
 type fakeIssueStackBranchManager struct {
 	calls []string
+	err   error
 }
 
 func (f *fakeIssueStackBranchManager) EnsureFeatureBranch(_ context.Context, repo, baseBranch, featureBranch string) error {
 	f.calls = append(f.calls, repo+":"+baseBranch+":"+featureBranch)
-	return nil
+	return f.err
 }
 
 type fakeSupervisorFinalBranchPreparer struct {

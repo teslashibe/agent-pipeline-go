@@ -8,8 +8,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 // issue_stack_supervisor_lifecycle.go holds the node-lifecycle stage of the
@@ -303,7 +301,7 @@ func (s IssueStackSupervisor) recoverManuallyMergedPRs(parentCtx context.Context
 		evidence, err := s.GitHub.GetPullRequestEvidence(ghCtx, node.Repo, node.PRNumber)
 		cancel()
 		if err != nil {
-			if isTransientGHOpsError(err) || gitops.IsTransientGitError(err) {
+			if _, ok := ClassifySupervisorInfraError(err); ok {
 				_ = s.recordTransientGHOpsDefer(stack, node, "manual-merge evidence fetch", err, report, now)
 				continue
 			}
@@ -314,6 +312,7 @@ func (s IssueStackSupervisor) recoverManuallyMergedPRs(parentCtx context.Context
 			s.recordMergeGate(stack, node, false, "PR evidence is missing", report, now)
 			continue
 		}
+		s.resetTransientGHOpsDefer(node, "manual-merge evidence fetch")
 		if !evidence.Merged {
 			s.recordMergeGate(stack, node, false, "PR is not merged", report, now)
 			continue
@@ -332,6 +331,7 @@ func (s IssueStackSupervisor) recoverManuallyMergedPRs(parentCtx context.Context
 			Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: firstNonEmptyIntake(evidence.MergeSHA, "merged"),
 		}, now)
 		node.GHOpsDeferAttempts = 0
+		node.GHOpsDeferOperation = ""
 		key := auditKey(IssueStackAuditManualMergeRecovery, node.ID, fmt.Sprint(node.PRNumber))
 		s.auditOnce(stack, IssueStackAuditManualMergeRecovery, node.ID, key, key+" manually validated PR already merged into feature branch", now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, SupervisorRecoveryMergeManually, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "manually validated PR already merged into feature branch", now))
@@ -447,7 +447,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 		evidence, err := s.GitHub.GetPullRequestEvidence(ghCtx, node.Repo, node.PRNumber)
 		if err != nil {
 			cancel()
-			if isTransientGHOpsError(err) || gitops.IsTransientGitError(err) {
+			if _, ok := ClassifySupervisorInfraError(err); ok {
 				_ = s.recordTransientGHOpsDefer(stack, node, "merge evidence fetch", err, report, now)
 				continue
 			}
@@ -459,6 +459,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 			s.recordMergeGate(stack, node, false, "PR evidence is missing", report, now)
 			continue
 		}
+		s.resetTransientGHOpsDefer(node, "merge evidence fetch")
 		if evidence.Merged && strings.TrimSpace(evidence.BaseBranch) == stack.FeatureBranch {
 			merged := true
 			_ = SetIssueStackNodeStatus(stack, node.ID, IssueStackNodeUpdate{
@@ -466,6 +467,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 				Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: firstNonEmptyIntake(evidence.MergeSHA, "merged"),
 			}, now)
 			node.GHOpsDeferAttempts = 0
+			node.GHOpsDeferOperation = ""
 			s.auditOnce(stack, IssueStackAuditMerge, node.ID, auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber)), "PR already merged into feature branch", now)
 			s.cleanupMergedNodeBranch(ghCtx, stack, node, evidence.HeadBranch, now)
 			cancel()
@@ -488,7 +490,6 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 		}
 		node.RebaseRefixAttempts = 0
 		node.ColdRestarts = 0
-		node.GHOpsDeferAttempts = 0
 		s.recordMergeGate(stack, node, true, "PR passed supervisor merge gates", report, now)
 		key := auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber))
 		if s.hasAudit(stack, IssueStackAuditMerge, node.ID, key) {
@@ -499,7 +500,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 		merge, err := s.GitHub.MergePullRequest(ghCtx, node.Repo, node.PRNumber, stack.FeatureBranch)
 		if err != nil {
 			cancel()
-			if isTransientGHOpsError(err) || gitops.IsTransientGitError(err) {
+			if _, ok := ClassifySupervisorInfraError(err); ok {
 				_ = s.recordTransientGHOpsDefer(stack, node, "merge", err, report, now)
 				continue
 			}
@@ -512,6 +513,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 			s.recordMergeGate(stack, node, false, "merge did not report success", report, now)
 			continue
 		}
+		s.resetTransientGHOpsDefer(node, "merge")
 		state := "merged"
 		if merge != nil && merge.SHA != "" {
 			state = merge.SHA
@@ -573,18 +575,31 @@ func (s IssueStackSupervisor) recordTransientGHOpsDefer(stack *IssueStack, node 
 	if node == nil {
 		return true
 	}
+	transient, _ := ClassifySupervisorInfraError(err)
+	if node.GHOpsDeferOperation != op {
+		node.GHOpsDeferAttempts = 0
+		node.GHOpsDeferOperation = op
+	}
 	node.GHOpsDeferAttempts++
 	maxAttempts := DefaultIssueStackGHOpsMaxDeferAttempts
 	if node.GHOpsDeferAttempts >= maxAttempts {
-		reason := fmt.Sprintf("%s timed out after %d attempts: %v", op, node.GHOpsDeferAttempts, err)
+		reason := fmt.Sprintf("infra: %s failed after %d consecutive soft-defers (class=%s): %v; remediation: %s", op, node.GHOpsDeferAttempts, transient.Class, err, transient.Hint)
 		s.recordMergeGate(stack, node, false, reason, report, now)
+		stack.AppendAudit(IssueStackAuditEscalation, node.ID, "", node.Status, "category=infra "+reason, now)
 		return false
 	}
-	reason := fmt.Sprintf("%s deferred (transient attempt %d/%d): %v", op, node.GHOpsDeferAttempts, maxAttempts, err)
+	reason := fmt.Sprintf("%s deferred (class=%s, transient attempt %d/%d): %v", op, transient.Class, node.GHOpsDeferAttempts, maxAttempts, err)
 	s.auditOnce(stack, IssueStackAuditMergeGate, node.ID,
 		auditKey(IssueStackAuditMergeGate, node.ID, "transient", fmt.Sprint(node.GHOpsDeferAttempts)),
 		reason, now)
 	return true
+}
+
+func (s IssueStackSupervisor) resetTransientGHOpsDefer(node *IssueStackNode, op string) {
+	if node != nil && node.GHOpsDeferOperation == op {
+		node.GHOpsDeferAttempts = 0
+		node.GHOpsDeferOperation = ""
+	}
 }
 
 func (s IssueStackSupervisor) startRunnable(ctx, parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {

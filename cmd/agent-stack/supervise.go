@@ -34,6 +34,7 @@ const (
 	// operator tailing supervise.log keeps seeing the cause without the log
 	// filling with an identical line every tick. Tune in the runbook.
 	superviseReasonRepeatEvery = 20
+	superviseSoftDeferMax      = 5
 )
 
 // Block-reason categories logged alongside the raw reason so an operator can
@@ -65,7 +66,7 @@ func classifyBlockReason(reason string) string {
 	// Note: substrings are deliberately specific — a bare "lock" would match
 	// "blocked" and a bare "git" would match unrelated words, so lock/git use
 	// anchored forms (".lock", "git ") instead.
-	case containsAny(r, "index.lock", ".lock", "exit status 128", "stale or behind base", "context deadline exceeded", "checkout", "git "):
+	case containsAny(r, "index.lock", ".lock", "exit status 128", "exit status 137", "signal: killed", "502", "503", "secondary rate limit", "stale or behind base", "context deadline exceeded", "checkout", "git "):
 		return superviseBlockCategoryInfra
 	case containsAny(r, "node blocked", "waiting on", "dependency", "depends on", "upstream"):
 		return superviseBlockCategoryDependency
@@ -235,16 +236,33 @@ func runSuperviseWorker(ctx context.Context, args []string, stdout, stderr io.Wr
 		// state before the loop stops on the next boundary check.
 		result, err := svc.Reconcile(ctx, id)
 		if err != nil {
-			// Soft-continue on transient infra deadlines so a single gh/git
-			// timeout does not tear down the daemon (#233 / #230).
-			if strings.Contains(strings.ToLower(err.Error()), "context deadline exceeded") {
-				if _, persistErr := updateSuperviseState(store, id, nil, func(state *pipeline.IssueStack) {
+			// Soft-continue explicit transient infrastructure classes so one
+			// gh/git/process blip does not tear down the daemon (#243).
+			if transient, ok := pipeline.ClassifySupervisorInfraError(err); ok {
+				persisted, persistErr := updateSuperviseState(store, id, nil, func(state *pipeline.IssueStack) {
 					state.SoftContinues++
-				}); persistErr != nil {
+					if state.SoftDefer == nil || state.SoftDefer.Operation != "supervise reconcile" || state.SoftDefer.Class != transient.Class {
+						state.SoftDefer = &pipeline.IssueStackSoftDeferState{Operation: "supervise reconcile", Class: transient.Class, Hint: transient.Hint}
+					}
+					state.SoftDefer.Consecutive++
+					if state.SoftDefer.Consecutive >= superviseSoftDeferMax {
+						state.Status = pipeline.IssueStackStatusBlocked
+						state.BlockingReason = fmt.Sprintf("infra: supervise reconcile failed after %d consecutive soft-defers (class=%s): %v; remediation: %s", state.SoftDefer.Consecutive, transient.Class, err, transient.Hint)
+					}
+				})
+				if persistErr != nil {
 					fmt.Fprintf(stderr, "supervise: record soft continue: %v\n", persistErr)
 					return 1
 				}
-				fmt.Fprintf(stderr, "supervise: tick %d transient deadline; continuing: %v\n", tick, err)
+				attempt := 1
+				if persisted != nil && persisted.SoftDefer != nil {
+					attempt = persisted.SoftDefer.Consecutive
+				}
+				if attempt >= superviseSoftDeferMax {
+					fmt.Fprintf(stderr, "supervise: tick %d escalation category=infra class=%s consecutive_soft_defers=%d remediation=%q error=%v\n", tick, transient.Class, attempt, transient.Hint, err)
+				} else {
+					fmt.Fprintf(stderr, "supervise: tick %d transient class=%s attempt=%d/%d; continuing: %v\n", tick, transient.Class, attempt, superviseSoftDeferMax, err)
+				}
 				if sigCtx.Err() != nil {
 					fmt.Fprintf(stdout, "supervise: shutdown after tick %d; last status=%s\n", tick, firstNonEmpty(lastStatus, "unknown"))
 					break
@@ -267,6 +285,9 @@ func runSuperviseWorker(ctx context.Context, args []string, stdout, stderr io.Wr
 				// Compatibility for injected/legacy services. The production reconcile
 				// path records the counter, timestamp, and audit atomically itself.
 				state.ConflictSkips++
+			}
+			if state.SoftDefer != nil && state.SoftDefer.Operation == "supervise reconcile" {
+				state.SoftDefer = nil
 			}
 		})
 		if err != nil {

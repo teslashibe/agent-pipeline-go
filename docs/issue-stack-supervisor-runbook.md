@@ -475,6 +475,18 @@ supervise: tick 42 stack=<id> blocked category=infra consecutive_blocked_ticks=6
     and the next tick retries. Manual `rm <repo>/.git/worktrees/<name>/index.lock`
     (after confirming no live git owns it) remains the fallback if a lock is
     genuinely wedged.
+
+    **Soft-defer taxonomy (#243).** While stack members are running,
+    `EnsureFeatureBranch`, PR evidence, merge, and the daemon reconcile loop
+    soft-defer deadlines, `signal: killed`/exit 137, HTTP 502/503, GitHub
+    secondary rate limits, and transient `index.lock` collisions. Auth,
+    not-found, and validation failures still fail closed immediately. The
+    operation-scoped streak resets on success; after five consecutive defers it
+    becomes an `infra` block/escalation whose reason includes remediation. For
+    killed/137 inspect memory pressure and OOM logs; for 5xx wait for GitHub or
+    the proxy to recover; for secondary limits reduce request concurrency and
+    wait for reset; for `index.lock`, confirm no live git owns it before removing
+    only the stale lock.
   - `dependency` — waiting on an upstream node ("node blocked", "waiting on …").
   - `other` — unclassified; read the raw `reason=`.
   The category is only a hint (substring match on known wordings); always trust

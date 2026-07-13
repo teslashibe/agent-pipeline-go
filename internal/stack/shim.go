@@ -36,6 +36,9 @@ type (
 	IssueStackSweepClosure      = pipeline.IssueStackSweepClosure
 	IssueStackSweepFollowUp     = pipeline.IssueStackSweepFollowUp
 	IssueStackEscalationState   = pipeline.IssueStackEscalationState
+	IssueStackSoftDeferState    = pipeline.IssueStackSoftDeferState
+	SupervisorInfraError        = pipeline.SupervisorInfraError
+	SupervisorInfraErrorClass   = pipeline.SupervisorInfraErrorClass
 	SupervisorEscalationPolicy  = pipeline.SupervisorEscalationPolicy
 	SupervisorCleanupPolicy     = pipeline.SupervisorCleanupPolicy
 	CleanupOptions              = pipeline.CleanupOptions
@@ -72,6 +75,8 @@ type (
 	UIReviewConfig              = pipeline.UIReviewConfig
 	WorkerStarterConfig         = pipeline.WorkerStarterConfig
 )
+
+var ClassifySupervisorInfraError = pipeline.ClassifySupervisorInfraError
 
 const (
 	QARuntimeReportFailed               = pipeline.QARuntimeReportFailed

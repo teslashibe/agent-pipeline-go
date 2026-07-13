@@ -182,6 +182,15 @@ context-deadline, stale `index.lock`) with backoff, clearing a **stale**
 A transient preparer failure that survives the retries is treated as **soft** while
 member nodes still run — the supervisor records an audit note and lets the next tick
 retry rather than flipping the whole stack to `blocked` (#207).
+
+Supervisor git/GitHub operations use one fail-closed soft-defer taxonomy (#243).
+Deadlines, `signal: killed`/exit 137, HTTP 502/503, GitHub secondary rate limits,
+and stale `index.lock` collisions are deferred while member nodes are running.
+Authentication, not-found, validation, and unclassified deterministic failures
+block immediately. Defer streaks are persisted and scoped to the failing
+operation; a successful operation resets its streak. After five consecutive
+defers the stack fails closed with `category=infra` and a class-specific
+remediation hint, allowing the normal escalation machinery to notify an operator.
 `reconcileFinalValidation` gates on `IssueStackReadyForFinalValidation` (all nodes
 completed + merged into the feature branch) before delegating to the final
 validator. Final phases (`issue_stack.go:53-60`): `child_nodes → final_validation
