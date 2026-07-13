@@ -1,0 +1,33 @@
+[Unit]
+Description=agent-stack supervisor for STACK_ID
+Documentation=https://github.com/teslashibe/agent-pipeline-go/blob/main/docs/issue-stack-supervisor-runbook.md#supervisor-resilience
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/ABSOLUTE/PATH/TO/repository
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=AGENT_REPO_DIR=/ABSOLUTE/PATH/TO/repository
+Environment=AGENT_STATE_DIR=/ABSOLUTE/PATH/TO/state
+Environment=AGENT_WORKTREE_PARENT=/ABSOLUTE/PATH/TO/worktrees
+Environment=AGENT_WORKER_BIN=/ABSOLUTE/PATH/TO/agent-mcp-worker
+ExecStart=/ABSOLUTE/PATH/TO/agent-stack supervise --respawn -state-dir /ABSOLUTE/PATH/TO/state/stacks -stack-id STACK_ID
+
+# Let the watchdog receive SIGTERM, forward it to the worker, and wait for the
+# in-flight tick to persist valid state. Kill the whole cgroup only on timeout.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=1h
+
+# Host-level recovery is for crashes/signals. The first-party --respawn
+# watchdog handles worker exits; completed/failed/cancelled stack exits stay down.
+Restart=on-abnormal
+RestartSec=5s
+SuccessExitStatus=1 2 3
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

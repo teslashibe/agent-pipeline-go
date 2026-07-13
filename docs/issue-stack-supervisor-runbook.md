@@ -50,17 +50,11 @@ agent-stack extend \
 # instead of dropping the appended node. `extend` retries a few times on
 # conflict; the supervisor skips its own stale write and re-reads fresh next
 # tick (you may see a one-line "concurrent modification detected" note in its
-# logs — this is expected and harmless).
-#
-# SAFE PROCEDURE (recommended until you have confirmed CAS behavior in your
-# environment, e.g. on NFS where advisory locks can be unreliable):
-#   1. Stop the supervisor for this stack (SIGTERM the supervise process).
-#   2. Run `agent-stack extend ...`.
-#   3. Verify the node count with `agent-stack status -stack-id <id>`
-#      (confirm the new node is present and pending).
-#   4. Resume `agent-stack supervise ...`.
-# Extending while the supervisor is live is now safe by design, but stopping it
-# first gives a quiet window and an unambiguous status check.
+# logs — this is expected and harmless). The skip is persisted as
+# `conflict_skips`, `last_conflict_skip_at`, and a `conflict_skip` audit event.
+# Do not stop supervise: run extend live, then verify the appended pending node
+# with `agent-stack status`. At most the racing tick skips once; the next tick
+# takes a fresh read and dispatches eligible work.
 
 # 2. Supervise: run the reconcile loop in-process until terminal (PRIMARY PATH).
 #    supervise replaces the old `while true; reconcile; sleep 30` bash loop. It
@@ -68,8 +62,9 @@ agent-stack extend \
 #    escalates to GitHub when the stack stays blocked (supervisor.escalation),
 #    runs fail-open cleanup (supervisor.cleanup), shuts down cleanly on SIGTERM,
 #    and exits with a terminal-status exit code (0 completed, 1 failed,
-#    2 blocked, 3 cancelled).
-agent-stack supervise -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+#    2 blocked, 3 cancelled). --respawn adds the first-party watchdog for
+#    unattended operation; no shell while-loop is needed.
+agent-stack supervise --respawn -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 
 # 2b. For a single manual tick (debugging / -once stepping), reconcile still works:
 agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
@@ -138,6 +133,30 @@ go test ./...
 go vet ./...
 go build ./...
 ```
+
+### Supervisor resilience smokes
+
+Run the process-death, transient `gh` kill, and fail-closed regression smokes
+without a live provider or GitHub login:
+
+```bash
+go test ./cmd/agent-stack ./internal/stack \
+  -run 'SupervisorResilienceSmoke|AuthAndInvalid' \
+  -count=1
+```
+
+The watchdog smoke starts a real supervise worker subprocess, kills it with
+`SIGKILL`, and requires the replacement worker to advance the persisted
+heartbeat within one configured restart-backoff window. The stack smokes run
+the actual `supervise` loop around a disk-backed running stack, inject
+`signal: killed` once into `EnsureFeatureBranch` and
+`GetPullRequestEvidence`, then verify the daemon reaches a later tick without
+a durable block. The negative cases inject auth and invalid-configuration
+errors and require the stack or node to remain blocked.
+
+These tests use disk-backed state plus fake GitHub/provider boundaries and are
+also included in CI's normal `go test ./...` step. The subprocess smoke is
+skipped on platforms without Unix `SIGKILL` semantics.
 
 ## Providers (Claude vs Codex)
 
@@ -361,22 +380,83 @@ Supervise (primary path — the in-process reconcile loop):
 
 ```bash
 bin/agent-stack supervise \
+  --respawn \
   -state-dir "$AGENT_STATE_DIR/stacks" \
   -stack-id <stack-id>
 ```
 
 `supervise` runs the reconcile tick in-process on a jittered interval until the
 stack reaches a terminal status, then exits with a status-mapped exit code
-(0 completed, 1 failed, 2 blocked, 3 cancelled). It stamps a `last_reconcile_at`
-heartbeat in stack state each tick, and — driven by the stack's
+(0 completed, 1 failed, 2 blocked, 3 cancelled). It stamps a
+`last_reconcile_at` reconcile timestamp plus a supervise-specific heartbeat in
+stack state, and — driven by the stack's
 `supervisor.escalation` / `supervisor.cleanup` policy — escalates outward to
 GitHub on a persistent block and runs fail-open cleanup. A blocked stack is not
 terminal for `supervise`: it keeps ticking (and escalating) so a manual fix is
 picked up automatically. SIGTERM/SIGINT triggers a graceful shutdown that lets
-the in-flight tick finish and write valid, resumable state.
+the in-flight tick finish and write valid, resumable state, then releases both
+the per-tick reconcile lock and the daemon supervise lock before exiting.
+
+Every tick (`reconcile`, `final-validate`, or `supervise`) owns a non-blocking
+per-stack `reconcile` lock for the entire read → side effects → write sequence.
+An overlapping command fails fast with structured code `stack_conflict` and a
+hint to retry after the current tick. This is expected contention; it prevents
+duplicate worker starts and child-PR merges. Commands for other stack IDs are
+unaffected.
+
+`--respawn` runs a parent watchdog around that worker. If the child exits while
+persisted status is still `pending`, `running`, `validating`, or `blocked`, the
+watchdog restarts it with jittered exponential backoff (1s initial, capped at
+1m). A newly advanced `heartbeat_tick` / `heartbeat_at` resets the backoff,
+because the previous child demonstrated progress. Persisted `completed`,
+`failed`, or `cancelled` status stops the watchdog; child exit code alone never
+decides whether to restart. SIGTERM/SIGINT is forwarded to the active child and
+suppresses respawn.
+
+While running, the watchdog owns
+`$state-dir/<sanitized-stack-id>.supervise.pid`. It writes the file atomically,
+keeps it across worker restarts, and removes it on a handled clean exit. The
+separate advisory watchdog lock is authoritative if a SIGKILL leaves a stale PID
+file. Every watchdog and worker start logs `build_version`, `vcs_revision`,
+`vcs_time`, and `vcs_modified` from the Go build metadata.
 
 Flags: `-interval` (base tick, default 30s), `-jitter` (max added jitter,
-default 5s), `-max-ticks` (bound the run; 0 = until terminal or signal).
+default 5s), `-max-ticks` (bound the worker; 0 = until terminal or signal),
+`--respawn`, `-respawn-backoff` (default 1s), and `-respawn-max-backoff`
+(default 1m). The watchdog does not recover from host reboot, watchdog SIGKILL,
+or machine failure; launchd/systemd templates remain separate host-level work.
+
+#### Supervisor liveness contract
+
+Use `agent-stack status`, not `pgrep` alone, to decide whether supervise is
+alive. After the exclusive supervise lock is acquired, state records the
+lock-holder's `supervise_pid` and effective `supervise_interval_seconds` /
+`supervise_jitter_seconds`. After every successful supervise tick it records
+`heartbeat_at` and increments `heartbeat_tick`. The status result adds:
+
+```json
+{
+  "heartbeat_age_seconds": 12.4,
+  "heartbeat_stale_after_seconds": 65,
+  "heartbeat_stale": false
+}
+```
+
+The stale rule is strict: `heartbeat_age_seconds > (2 * interval) + jitter`.
+At the threshold itself the heartbeat is still fresh. With the defaults, stale
+means older than 65 seconds. A future timestamp caused by wall-clock adjustment
+is reported with age zero. For an old or never-supervised stack, the three
+derived fields are `null`: liveness is unknown, not alive or dead.
+
+Treat the PID as supporting/diagnostic evidence only: a crashed process leaves
+its last PID in state and operating systems can reuse PIDs. A fresh heartbeat is
+the primary liveness evidence. Restart only after status reports
+`heartbeat_stale: true` (and after confirming the old process/lock is gone); do
+not restart merely because `pgrep` missed a renamed, wrapped, or containerized
+process. `heartbeat_tick` should advance across successful polls. The durable
+`conflict_skips` and `soft_continues` counters explain handled concurrency and
+transient-deadline events without declaring the daemon dead. A handled CAS race
+also stamps `last_conflict_skip_at` and appends a `conflict_skip` audit event.
 
 #### Reading `supervise.log`
 
@@ -419,6 +499,18 @@ supervise: tick 42 stack=<id> blocked category=infra consecutive_blocked_ticks=6
     and the next tick retries. Manual `rm <repo>/.git/worktrees/<name>/index.lock`
     (after confirming no live git owns it) remains the fallback if a lock is
     genuinely wedged.
+
+    **Soft-defer taxonomy (#243).** While stack members are running,
+    `EnsureFeatureBranch`, PR evidence, merge, and the daemon reconcile loop
+    soft-defer deadlines, `signal: killed`/exit 137, HTTP 502/503, GitHub
+    secondary rate limits, and transient `index.lock` collisions. Auth,
+    not-found, and validation failures still fail closed immediately. The
+    operation-scoped streak resets on success; after five consecutive defers it
+    becomes an `infra` block/escalation whose reason includes remediation. For
+    killed/137 inspect memory pressure and OOM logs; for 5xx wait for GitHub or
+    the proxy to recover; for secondary limits reduce request concurrency and
+    wait for reset; for `index.lock`, confirm no live git owns it before removing
+    only the stale lock.
   - `dependency` — waiting on an upstream node ("node blocked", "waiting on …").
   - `other` — unclassified; read the raw `reason=`.
   The category is only a hint (substring match on known wordings); always trust
@@ -446,6 +538,131 @@ works:
 bin/agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 bin/agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 ```
+
+### Supervisor resilience
+
+For an unattended host, run `supervise --respawn` under the operating system's
+service manager. This is the preferred resilience path on macOS and Linux; a
+chat monitor may report status, but it must not own or restart the process.
+
+The two supervision layers have separate jobs:
+
+- `supervise --respawn` is the first-party watchdog. It restarts a worker while
+  persisted stack status remains `pending`, `running`, `validating`, or
+  `blocked`, using jittered, capped backoff. It stops for `completed`, `failed`,
+  or `cancelled`.
+- launchd or systemd owns the watchdog across login, reboot, crashes, and
+  signals. The examples restart only abnormal process loss so a terminal stack
+  exit does not create an OS-level restart loop.
+
+Both templates are one-unit-per-stack examples. Copy one, replace every
+`/ABSOLUTE/PATH/TO/...` and `STACK_ID`, and give each concurrent stack a unique
+unit filename/label. Use absolute paths: service managers do not load your
+interactive shell startup files. Ensure the log directories exist, and add any
+provider-specific environment or credential-store setup needed by the account
+that runs the unit. Keep `AGENT_STATE_DIR` outside `AGENT_REPO_DIR`.
+
+#### macOS launchd
+
+Use the checked-in
+[`com.teslashibe.agent-stack-supervise.plist`](./examples/com.teslashibe.agent-stack-supervise.plist)
+as a per-user LaunchAgent:
+
+```bash
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/agent-pipeline"
+cp docs/examples/com.teslashibe.agent-stack-supervise.plist \
+  "$HOME/Library/LaunchAgents/com.teslashibe.agent-stack-supervise.plist"
+
+# Edit all placeholders, including the log paths, then validate and load it.
+plutil -lint "$HOME/Library/LaunchAgents/com.teslashibe.agent-stack-supervise.plist"
+launchctl bootstrap "gui/$(id -u)" \
+  "$HOME/Library/LaunchAgents/com.teslashibe.agent-stack-supervise.plist"
+launchctl kickstart -k "gui/$(id -u)/com.teslashibe.agent-stack-supervise"
+
+# Inspect the service and its configured StandardOutPath/StandardErrorPath.
+launchctl print "gui/$(id -u)/com.teslashibe.agent-stack-supervise"
+tail -F "$HOME/Library/Logs/agent-pipeline/agent-stack-supervise.log"
+```
+
+The plist uses `RunAtLoad` and `KeepAlive.Crashed`: it starts at login and is
+relaunched after a crash or signal, but stays down after a normal terminal
+exit. Use `kickstart -k` when an explicit restart is needed. To stop gracefully
+and uninstall, boot out the job so launchd does not immediately relaunch it;
+launchd terminates the process and the watchdog completes its shutdown path:
+
+```bash
+launchctl bootout "gui/$(id -u)/com.teslashibe.agent-stack-supervise"
+rm "$HOME/Library/LaunchAgents/com.teslashibe.agent-stack-supervise.plist"
+```
+
+#### Linux systemd user service
+
+Use the checked-in
+[`agent-stack-supervise.service`](./examples/agent-stack-supervise.service) as a
+per-user service:
+
+```bash
+mkdir -p "$HOME/.config/systemd/user"
+cp docs/examples/agent-stack-supervise.service \
+  "$HOME/.config/systemd/user/agent-stack-supervise.service"
+
+# Edit all placeholders, then validate, enable, and start it.
+systemd-analyze --user verify \
+  "$HOME/.config/systemd/user/agent-stack-supervise.service"
+systemctl --user daemon-reload
+systemctl --user enable --now agent-stack-supervise.service
+
+systemctl --user status agent-stack-supervise.service
+journalctl --user -u agent-stack-supervise.service -f
+```
+
+The unit uses `Restart=on-abnormal`, so systemd recovers crashes and signals
+without looping on normal terminal exits. `KillMode=mixed` sends SIGTERM to the
+watchdog first; the watchdog forwards it and waits for the worker's state write.
+Only after `TimeoutStopSec` does systemd force-kill the remaining cgroup. To
+restart, stop, or uninstall it:
+
+```bash
+systemctl --user restart agent-stack-supervise.service
+systemctl --user stop agent-stack-supervise.service
+systemctl --user disable agent-stack-supervise.service
+rm "$HOME/.config/systemd/user/agent-stack-supervise.service"
+systemctl --user daemon-reload
+```
+
+For a user service to start at boot before interactive login, an administrator
+may enable lingering for that service account with `loginctl enable-linger
+<user>`. This changes host policy; confirm it with the host owner first.
+
+#### Heartbeat, lock, and safe recovery
+
+Check liveness from durable state, not from a process-name search:
+
+```bash
+agent-stack status -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+```
+
+`heartbeat_tick` should advance after successful polls. A fresh
+`heartbeat_at`, `heartbeat_age_seconds`, and `heartbeat_stale: false` are the
+primary liveness evidence; `supervise_pid`, `pgrep`, and the
+`<stack-id>.supervise.pid` watchdog file are diagnostic only. With the default
+30s interval and 5s jitter, status becomes stale only when the heartbeat age is
+strictly greater than 65 seconds.
+
+The per-stack `supervise-watchdog` and `supervise` advisory locks are the
+authoritative ownership signal. A second owner fails fast instead of starting
+duplicate workers. SIGKILL or a host crash may leave a stale PID file, but it
+does not leave the kernel-held advisory lock owned. Before manual recovery,
+confirm `heartbeat_stale: true`, inspect the service-manager state and logs,
+then use `launchctl kickstart -k` or `systemctl --user restart`; do not delete
+lock files to bypass a live owner.
+
+Do not babysit supervise with `pkill`, a shell `while` loop, or repeated manual
+restarts. Broad kills can target unrelated stacks, fight both watchdog layers,
+and bypass the graceful state write. Use `launchctl` or `systemctl --user` for
+lifecycle control and allow SIGTERM to finish the in-flight tick. Use SIGKILL
+only as a last resort after the grace period and after collecting logs; then
+verify durable status and lock ownership before starting another instance.
 
 ### Escalation & cleanup policy
 

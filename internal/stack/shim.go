@@ -36,6 +36,9 @@ type (
 	IssueStackSweepClosure      = pipeline.IssueStackSweepClosure
 	IssueStackSweepFollowUp     = pipeline.IssueStackSweepFollowUp
 	IssueStackEscalationState   = pipeline.IssueStackEscalationState
+	IssueStackSoftDeferState    = pipeline.IssueStackSoftDeferState
+	SupervisorInfraError        = pipeline.SupervisorInfraError
+	SupervisorInfraErrorClass   = pipeline.SupervisorInfraErrorClass
 	SupervisorEscalationPolicy  = pipeline.SupervisorEscalationPolicy
 	SupervisorCleanupPolicy     = pipeline.SupervisorCleanupPolicy
 	CleanupOptions              = pipeline.CleanupOptions
@@ -73,6 +76,8 @@ type (
 	WorkerStarterConfig         = pipeline.WorkerStarterConfig
 )
 
+var ClassifySupervisorInfraError = pipeline.ClassifySupervisorInfraError
+
 const (
 	QARuntimeReportFailed               = pipeline.QARuntimeReportFailed
 	PipelineStatusManualReview          = pipeline.PipelineStatusManualReview
@@ -102,6 +107,7 @@ const (
 	IssueStackAuditOperator             = pipeline.IssueStackAuditOperator
 	IssueStackAuditOperatorAdvice       = pipeline.IssueStackAuditOperatorAdvice
 	IssueStackAuditOperatorExtend       = pipeline.IssueStackAuditOperatorExtend
+	IssueStackAuditConflictSkip         = pipeline.IssueStackAuditConflictSkip
 	IssueStackAuditEscalate             = pipeline.IssueStackAuditEscalate
 	IssueStackActorOperator             = pipeline.IssueStackActorOperator
 	OperatorActionRecoverManualMerge    = pipeline.OperatorActionRecoverManualMerge
@@ -146,6 +152,8 @@ const (
 	IssueStackNodeRunning               = pipeline.IssueStackNodeRunning
 	SupervisorCleanupDeleteRemoteBranch = pipeline.SupervisorCleanupDeleteRemoteBranch
 	SupervisorCleanupPrune              = pipeline.SupervisorCleanupPrune
+	ClassAuth                           = pipeline.ClassAuth
+	ClassDeterministic                  = pipeline.ClassDeterministic
 
 	SupervisorSweepFollowUpsVerifyAndClose = pipeline.SupervisorSweepFollowUpsVerifyAndClose
 	SupervisorSweepFollowUpsDedupeOnly     = pipeline.SupervisorSweepFollowUpsDedupeOnly
@@ -209,6 +217,7 @@ var (
 	ErrRateLimited                    = pipeline.ErrRateLimited
 	ErrSessionLimited                 = pipeline.ErrSessionLimited
 	ErrIssueStackVersionConflict      = pipeline.ErrIssueStackVersionConflict
+	ErrIssueStackLockHeld             = pipeline.ErrIssueStackLockHeld
 	ErrProviderAuthExhausted          = pipeline.ErrProviderAuthExhausted
 	EvaluatePRMergeGate               = pipeline.EvaluatePRMergeGate
 	EvaluateQARuntimeGate             = pipeline.EvaluateQARuntimeGate

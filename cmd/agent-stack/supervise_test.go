@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +23,8 @@ type sequenceStackService struct {
 	// sets State.Escalation on tick i. Short/nil slices leave those fields zero.
 	reasons     []string
 	escalations []*pipeline.IssueStackEscalationState
+	errors      []error
+	messages    []string
 	afterTicks  int
 	calls       int
 	lastState   *pipeline.IssueStack
@@ -54,6 +58,9 @@ func (f *sequenceStackService) Reconcile(_ context.Context, id string) (stack.Is
 	}
 	idx := f.calls
 	f.calls++
+	if idx < len(f.errors) && f.errors[idx] != nil {
+		return stack.IssueStackReconcileResult{}, f.errors[idx]
+	}
 	now := time.Date(2026, 7, 5, 0, 0, 0, 0, time.UTC).Add(time.Duration(f.calls) * time.Minute)
 	state := &pipeline.IssueStack{StackID: id, Status: status, LastReconcileAt: &now}
 	if idx < len(f.reasons) {
@@ -66,11 +73,16 @@ func (f *sequenceStackService) Reconcile(_ context.Context, id string) (stack.Is
 		state.Supervisor.Policy.Escalation.AfterBlockedTicks = f.afterTicks
 	}
 	f.lastState = state
-	return stack.IssueStackReconcileResult{OK: true, StackID: id, Status: status, State: f.lastState}, nil
+	message := ""
+	if idx < len(f.messages) {
+		message = f.messages[idx]
+	}
+	return stack.IssueStackReconcileResult{OK: true, StackID: id, Status: status, Message: message, State: f.lastState}, nil
 }
 
 func withNoSleep(t *testing.T) {
 	t.Helper()
+	t.Setenv("AGENT_ISSUE_STACK_STATE_DIR", t.TempDir())
 	orig := superviseSleep
 	superviseSleep = func(context.Context, time.Duration) {}
 	t.Cleanup(func() { superviseSleep = orig })
@@ -97,11 +109,156 @@ func TestSuperviseDrivesStackToCompletedExitsZero(t *testing.T) {
 	}
 }
 
-// AC 3: SIGTERM mid-tick lets the in-flight tick finish and leaves resumable
-// state. The signal ctx is already cancelled before the loop, but the daemon
-// still runs one full tick (Reconcile on the parent ctx, not the signal ctx) so
-// state is written before shutdown.
-func TestSuperviseGracefulShutdownFinishesTickAndLeavesState(t *testing.T) {
+func TestSupervisePersistsLockOwnerCadenceAndHeartbeat(t *testing.T) {
+	withNoSleep(t)
+	dir := t.TempDir()
+	store := pipeline.NewIssueStackDiskStoreAt(dir)
+	now := time.Date(2026, 7, 13, 20, 0, 0, 0, time.UTC)
+	if err := store.WriteState(&pipeline.IssueStack{
+		StackID: "stack-live", Repo: "owner/repo", BaseBranch: "main",
+		FeatureBranch: "feature/live", Status: pipeline.IssueStackStatusRunning,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	origPID, origNow := supervisePID, superviseNow
+	supervisePID = func() int { return 4242 }
+	superviseNow = func() time.Time { return now }
+	t.Cleanup(func() { supervisePID, superviseNow = origPID, origNow })
+
+	svc := &sequenceStackService{statuses: []string{pipeline.IssueStackStatusRunning}}
+	var stdout, stderr bytes.Buffer
+	code := runSupervise(context.Background(), []string{
+		"-state-dir", dir, "-stack-id", "stack-live", "-interval", "12s", "-jitter", "3s", "-max-ticks", "2",
+	}, &stdout, &stderr, func(string) stackService { return svc })
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	persisted, ok := store.ReadState("stack-live")
+	if !ok {
+		t.Fatal("persisted state not found")
+	}
+	if persisted.SupervisePID != 4242 || persisted.SuperviseIntervalSeconds != 12 || persisted.SuperviseJitterSeconds != 3 {
+		t.Fatalf("supervise ownership/cadence = %#v", persisted)
+	}
+	if persisted.HeartbeatAt == nil || !persisted.HeartbeatAt.Equal(now) || persisted.HeartbeatTick != 2 {
+		t.Fatalf("heartbeat = at %v tick %d, want %v tick 2", persisted.HeartbeatAt, persisted.HeartbeatTick, now)
+	}
+}
+
+func TestSupervisePersistsResilienceCounters(t *testing.T) {
+	withNoSleep(t)
+	dir := t.TempDir()
+	store := pipeline.NewIssueStackDiskStoreAt(dir)
+	now := time.Date(2026, 7, 13, 20, 0, 0, 0, time.UTC)
+	writeState := func() {
+		t.Helper()
+		if err := store.WriteState(&pipeline.IssueStack{
+			StackID: "stack-counters", Repo: "owner/repo", Status: pipeline.IssueStackStatusRunning,
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("WriteState: %v", err)
+		}
+	}
+	writeState()
+
+	var stdout, stderr bytes.Buffer
+	softSvc := &sequenceStackService{errors: []error{context.DeadlineExceeded}}
+	code := runSupervise(context.Background(), []string{"-state-dir", dir, "-stack-id", "stack-counters", "-max-ticks", "1"}, &stdout, &stderr, func(string) stackService { return softSvc })
+	if code != 0 {
+		t.Fatalf("soft-continue exit = %d stderr=%s", code, stderr.String())
+	}
+	persisted, _ := store.ReadState("stack-counters")
+	if persisted.SoftContinues != 1 || persisted.HeartbeatTick != 0 {
+		t.Fatalf("soft-continue counters = soft %d heartbeat %d, want 1/0", persisted.SoftContinues, persisted.HeartbeatTick)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	conflictSvc := &sequenceStackService{
+		statuses: []string{pipeline.IssueStackStatusRunning},
+		messages: []string{"skipped write: concurrent modification detected; state re-read on next reconcile"},
+	}
+	code = runSupervise(context.Background(), []string{"-state-dir", dir, "-stack-id", "stack-counters", "-max-ticks", "1"}, &stdout, &stderr, func(string) stackService { return conflictSvc })
+	if code != 0 {
+		t.Fatalf("conflict-skip exit = %d stderr=%s", code, stderr.String())
+	}
+	persisted, _ = store.ReadState("stack-counters")
+	if persisted.ConflictSkips != 1 || persisted.HeartbeatTick != 1 {
+		t.Fatalf("conflict counters = conflict %d heartbeat %d, want 1/1", persisted.ConflictSkips, persisted.HeartbeatTick)
+	}
+}
+
+func TestSuperviseSoftContinuesTransientTaxonomyAndCaps(t *testing.T) {
+	transients := []error{
+		errors.New("worker: signal: killed"),
+		errors.New("worker: exit status 137"),
+		errors.New("HTTP 502 Bad Gateway"),
+		errors.New("HTTP 503 Service Unavailable"),
+		errors.New("HTTP 403: secondary rate limit"),
+		errors.New("fatal: Unable to create '.git/index.lock': File exists"),
+	}
+	for _, transient := range transients {
+		t.Run(transient.Error(), func(t *testing.T) {
+			withNoSleep(t)
+			dir := t.TempDir()
+			store := pipeline.NewIssueStackDiskStoreAt(dir)
+			now := time.Now()
+			if err := store.WriteState(&pipeline.IssueStack{StackID: "stack-soft", Repo: "owner/repo", Status: pipeline.IssueStackStatusRunning, CreatedAt: now, UpdatedAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			svc := &sequenceStackService{errors: []error{transient}, statuses: []string{pipeline.IssueStackStatusRunning}}
+			var stdout, stderr bytes.Buffer
+			if code := runSupervise(context.Background(), []string{"-state-dir", dir, "-stack-id", "stack-soft", "-max-ticks", "2"}, &stdout, &stderr, func(string) stackService { return svc }); code != 0 {
+				t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+			}
+			state, _ := store.ReadState("stack-soft")
+			if state.Status == pipeline.IssueStackStatusBlocked || state.SoftContinues != 1 || state.SoftDefer != nil {
+				t.Fatalf("state after recovery = %#v", state)
+			}
+		})
+	}
+
+	withNoSleep(t)
+	dir := t.TempDir()
+	store := pipeline.NewIssueStackDiskStoreAt(dir)
+	now := time.Now()
+	if err := store.WriteState(&pipeline.IssueStack{StackID: "stack-cap", Repo: "owner/repo", Status: pipeline.IssueStackStatusRunning, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	errs := make([]error, superviseSoftDeferMax)
+	for i := range errs {
+		errs[i] = errors.New("HTTP 503 Service Unavailable")
+	}
+	var stdout, stderr bytes.Buffer
+	code := runSupervise(context.Background(), []string{"-state-dir", dir, "-stack-id", "stack-cap", "-max-ticks", fmt.Sprint(superviseSoftDeferMax)}, &stdout, &stderr, func(string) stackService { return &sequenceStackService{errors: errs} })
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	state, _ := store.ReadState("stack-cap")
+	if state.Status != pipeline.IssueStackStatusBlocked || state.SoftDefer == nil || state.SoftDefer.Consecutive != superviseSoftDeferMax {
+		t.Fatalf("capped state = %#v", state)
+	}
+	if !strings.Contains(state.BlockingReason, "remediation:") || !strings.Contains(stderr.String(), "category=infra") {
+		t.Fatalf("missing infra escalation/remediation: state=%q stderr=%s", state.BlockingReason, stderr.String())
+	}
+}
+
+func TestSuperviseFailClosedErrors(t *testing.T) {
+	for _, err := range []error{
+		pipeline.NewIssueStackError(pipeline.IssueStackErrorNotFound, "issue stack missing", nil),
+		pipeline.NewIssueStackError(pipeline.IssueStackErrorValidationFailed, "invalid stack id", nil),
+		errors.New("HTTP 401 unauthorized"),
+	} {
+		var stdout, stderr bytes.Buffer
+		code := runSupervise(context.Background(), []string{"-stack-id", "bad"}, &stdout, &stderr, func(string) stackService { return &sequenceStackService{errors: []error{err}} })
+		if code == 0 {
+			t.Fatalf("error %v unexpectedly soft-continued: %s", err, stderr.String())
+		}
+	}
+}
+
+func TestSuperviseGracefulShutdownBeforeTickLeavesStateUntouched(t *testing.T) {
 	withNoSleep(t)
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel() // simulate SIGTERM having already fired
@@ -123,6 +280,82 @@ func TestSuperviseGracefulShutdownFinishesTickAndLeavesState(t *testing.T) {
 	}
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0 for clean pre-tick shutdown", code)
+	}
+}
+
+type blockingReconcileService struct {
+	*sequenceStackService
+	store   *pipeline.IssueStackDiskStore
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingReconcileService) Reconcile(ctx context.Context, id string) (stack.IssueStackReconcileResult, error) {
+	unlock, err := s.store.TryAcquireExclusive(id, "reconcile")
+	if err != nil {
+		return stack.IssueStackReconcileResult{}, err
+	}
+	defer unlock()
+	close(s.started)
+	<-s.release
+	if err := ctx.Err(); err != nil {
+		return stack.IssueStackReconcileResult{}, err
+	}
+	now := time.Date(2026, 7, 13, 22, 0, 0, 0, time.UTC)
+	state, _ := s.store.ReadState(id)
+	state.LastReconcileAt = &now
+	return stack.IssueStackReconcileResult{OK: true, StackID: id, Status: state.Status, State: state}, nil
+}
+
+func TestSuperviseSIGTERMMidTickFinishesAndReleasesLocks(t *testing.T) {
+	dir := t.TempDir()
+	store := pipeline.NewIssueStackDiskStoreAt(dir)
+	now := time.Date(2026, 7, 13, 21, 30, 0, 0, time.UTC)
+	if err := store.WriteState(&pipeline.IssueStack{
+		StackID: "stack-signal", Repo: "owner/repo", Status: pipeline.IssueStackStatusRunning,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	sigCtx, signal := context.WithCancel(context.Background())
+	origSig := superviseSignalCtx
+	superviseSignalCtx = func(context.Context) (context.Context, context.CancelFunc) { return sigCtx, func() {} }
+	t.Cleanup(func() { superviseSignalCtx = origSig })
+
+	svc := &blockingReconcileService{
+		sequenceStackService: &sequenceStackService{}, store: store,
+		started: make(chan struct{}), release: make(chan struct{}),
+	}
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runSupervise(context.Background(), []string{
+			"-state-dir", dir, "-stack-id", "stack-signal", "-interval", "1s", "-jitter", "0s",
+		}, &stdout, &stderr, func(string) stackService { return svc })
+	}()
+	<-svc.started
+	signal()
+
+	if _, err := store.TryAcquireExclusive("stack-signal", "reconcile"); !errors.Is(err, pipeline.ErrIssueStackLockHeld) {
+		t.Fatalf("reconcile lock during in-flight tick = %v, want held", err)
+	}
+	if _, err := store.TryAcquireExclusive("stack-signal", "supervise"); !errors.Is(err, pipeline.ErrIssueStackLockHeld) {
+		t.Fatalf("supervise lock during in-flight tick = %v, want held", err)
+	}
+	close(svc.release)
+	if code := <-done; code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "shutdown after tick 0") {
+		t.Fatalf("missing post-tick shutdown log: %s", stdout.String())
+	}
+
+	for _, purpose := range []string{"reconcile", "supervise"} {
+		unlock, err := store.TryAcquireExclusive("stack-signal", purpose)
+		if err != nil {
+			t.Fatalf("%s lock not released after shutdown: %v", purpose, err)
+		}
+		unlock()
 	}
 }
 

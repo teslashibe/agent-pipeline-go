@@ -54,6 +54,88 @@ func TestIssueStackServiceSubmitPersistsSupervisorPolicy(t *testing.T) {
 	}
 }
 
+func TestIssueStackStatusReportsHeartbeatLiveness(t *testing.T) {
+	now := time.Date(2026, 7, 13, 20, 0, 0, 0, time.UTC)
+	heartbeat := now.Add(-65 * time.Second)
+	conflictSkip := now.Add(-2 * time.Minute)
+	store := NewIssueStackDiskStoreAt(t.TempDir())
+	state := &IssueStack{
+		StackID: "stack-live", Repo: "owner/repo", BaseBranch: "main",
+		FeatureBranch: "feature/live", Status: IssueStackStatusRunning,
+		CreatedAt: now.Add(-time.Hour), UpdatedAt: now,
+		HeartbeatAt: &heartbeat, HeartbeatTick: 7, SupervisePID: 4242,
+		SuperviseIntervalSeconds: 30, SuperviseJitterSeconds: 5,
+		ConflictSkips: 2, LastConflictSkipAt: &conflictSkip,
+	}
+	if err := store.WriteState(state); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
+
+	result, err := service.Status(context.Background(), state.StackID)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if result.HeartbeatAgeSeconds == nil || *result.HeartbeatAgeSeconds != 65 {
+		t.Fatalf("heartbeat age = %v, want 65", result.HeartbeatAgeSeconds)
+	}
+	if result.HeartbeatStaleAfterSeconds == nil || *result.HeartbeatStaleAfterSeconds != 65 {
+		t.Fatalf("stale threshold = %v, want 65", result.HeartbeatStaleAfterSeconds)
+	}
+	if result.HeartbeatStale == nil || *result.HeartbeatStale {
+		t.Fatalf("heartbeat stale at exact threshold = %v, want false", result.HeartbeatStale)
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("Marshal status: %v", err)
+	}
+	for _, field := range []string{"heartbeat_age_seconds", "heartbeat_stale_after_seconds", "heartbeat_stale", "heartbeat_tick", "supervise_pid", "conflict_skips", "last_conflict_skip_at", "soft_continues"} {
+		if !strings.Contains(string(data), `"`+field+`"`) {
+			t.Fatalf("status JSON missing %q: %s", field, data)
+		}
+	}
+
+	now = now.Add(time.Nanosecond)
+	result, err = service.Status(context.Background(), state.StackID)
+	if err != nil {
+		t.Fatalf("Status stale: %v", err)
+	}
+	if result.HeartbeatStale == nil || !*result.HeartbeatStale {
+		t.Fatalf("heartbeat stale over threshold = %v, want true", result.HeartbeatStale)
+	}
+}
+
+func TestIssueStackStatusHeartbeatUnknownAndFutureClock(t *testing.T) {
+	now := time.Date(2026, 7, 13, 20, 0, 0, 0, time.UTC)
+	store := NewIssueStackDiskStoreAt(t.TempDir())
+	state := &IssueStack{StackID: "stack-old", Repo: "owner/repo", Status: IssueStackStatusPending, CreatedAt: now, UpdatedAt: now}
+	if err := store.WriteState(state); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
+	result, err := service.Status(context.Background(), state.StackID)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if result.HeartbeatAgeSeconds != nil || result.HeartbeatStale != nil {
+		t.Fatalf("old stack liveness = %#v, want unknown", result)
+	}
+
+	future := now.Add(time.Minute)
+	state.HeartbeatAt = &future
+	state.SuperviseIntervalSeconds = 30
+	if err := store.WriteState(state); err != nil {
+		t.Fatalf("WriteState future: %v", err)
+	}
+	result, err = service.Status(context.Background(), state.StackID)
+	if err != nil {
+		t.Fatalf("Status future: %v", err)
+	}
+	if result.HeartbeatAgeSeconds == nil || *result.HeartbeatAgeSeconds != 0 || result.HeartbeatStale == nil || *result.HeartbeatStale {
+		t.Fatalf("future heartbeat liveness = %#v, want age 0 and fresh", result)
+	}
+}
+
 func TestIssueStackServiceSubmitPersistsAutoCommitProviderChanges(t *testing.T) {
 	t.Setenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES", "true")
 	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
@@ -473,6 +555,47 @@ func TestIssueStackSupervisorReconcileSkipsWriteOnConcurrentExtend(t *testing.T)
 	}
 	if !strings.Contains(result.Message, "concurrent modification") {
 		t.Fatalf("result message = %q, want concurrent-modification skip", result.Message)
+	}
+	if result.State.ConflictSkips != 1 || result.State.LastConflictSkipAt == nil {
+		t.Fatalf("conflict observability = count %d at %v, want 1/non-nil", result.State.ConflictSkips, result.State.LastConflictSkipAt)
+	}
+	if got := countIssueStackAudit(result.State, IssueStackAuditConflictSkip); got != 1 {
+		t.Fatalf("conflict-skip audit count = %d, want 1; events=%#v", got, result.State.AuditEvents)
+	}
+
+	// The next tick acquires ownership afresh and reads the state recorded by the
+	// skip. A single extend race therefore creates at most one skip.
+	fresh, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err != nil {
+		t.Fatalf("fresh Reconcile: %v", err)
+	}
+	if fresh.State.ConflictSkips != 1 || countIssueStackAudit(fresh.State, IssueStackAuditConflictSkip) != 1 {
+		t.Fatalf("fresh tick duplicated conflict skip: %#v", fresh.State)
+	}
+}
+
+// A conflict skip is only successful when its fresh-state marker is durable:
+// otherwise status and audit would falsely omit a real skipped tick.
+func TestIssueStackSupervisorConflictSkipPersistenceFailureIsReturned(t *testing.T) {
+	now := time.Date(2026, 7, 13, 23, 0, 0, 0, time.UTC)
+	stack := issueStackSupervisorFixture(t, now)
+	store := newMemoryIssueStackStore(stack)
+	store.recordConflictSkipErr = errors.New("disk full")
+	store.onCAS = func(s *memoryIssueStackStore) {
+		s.state.Version++
+		s.onCAS = nil
+	}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+
+	_, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	if err == nil {
+		t.Fatal("Reconcile succeeded despite conflict-skip persistence failure")
+	}
+	if !strings.Contains(err.Error(), "record conflict skip") || !errors.Is(err, store.recordConflictSkipErr) {
+		t.Fatalf("Reconcile error = %v, want wrapped conflict-skip persistence error", err)
+	}
+	if store.state.ConflictSkips != 0 || store.state.LastConflictSkipAt != nil {
+		t.Fatalf("failed persistence must not claim a recorded skip: %#v", store.state)
 	}
 }
 

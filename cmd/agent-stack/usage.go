@@ -36,8 +36,8 @@ COMMANDS:
     agent-stack extend -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> \
       -issue owner/name#3 -depends owner/name#3:owner/name#1
 
-  Supervise (primary operator path: in-process reconcile loop + GitHub escalation)
-    agent-stack supervise -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+  Supervise (primary unattended path: first-party watchdog + reconcile loop)
+    agent-stack supervise --respawn -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 
   Reconcile (single tick; for -once / manual stepping — supervise runs the loop)
     agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
@@ -128,6 +128,11 @@ EXAMPLE:
 
 const statusUsage = `agent-stack status — read-only stack status.
 
+The JSON result reports heartbeat_age_seconds, heartbeat_stale_after_seconds,
+and heartbeat_stale when supervise has published a heartbeat and cadence. The
+stale threshold is (2 * interval) + jitter; missing values mean supervise has
+not published enough evidence to determine liveness.
+
 FLAGS:
   -state-dir  stack state directory
   -stack-id   stack ID (may also be given positionally: agent-stack status <id>)
@@ -167,15 +172,25 @@ resumable state, and exits with a terminal-status exit code:
 A blocked stack is NOT terminal for supervise: it keeps ticking (and escalating)
 so a manual fix is picked up automatically on the next tick.
 
+With --respawn, a first-party watchdog launches the supervise worker and restarts
+it after an unexpected exit while persisted stack status remains non-terminal.
+Restarts use jittered, capped exponential backoff. completed, failed, and
+cancelled stop the watchdog; blocked remains restartable. The watchdog writes
+<state-dir>/<stack-id>.supervise.pid for its lifetime and removes it on a clean
+exit. Startup logs include the binary version and Go VCS build identity.
+
 FLAGS:
-  -state-dir   stack state directory
-  -stack-id    stack ID (may also be given positionally)
-  -interval    base reconcile tick interval (default 30s)
-  -jitter      max random jitter added to each interval (default 5s)
-  -max-ticks   stop after N ticks (0 = run until terminal or signal; test hook)
+  -state-dir            stack state directory
+  -stack-id             stack ID (may also be given positionally)
+  -interval             base reconcile tick interval (default 30s)
+  -jitter               max random jitter added to each interval (default 5s)
+  -max-ticks            stop after N ticks (0 = until terminal or signal; test hook)
+  --respawn             enable the first-party watchdog
+  -respawn-backoff      initial restart backoff (default 1s)
+  -respawn-max-backoff  maximum restart backoff (default 1m)
 
 EXAMPLE:
-  agent-stack supervise -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+  agent-stack supervise --respawn -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 `
 
 const finalValidateUsage = `agent-stack final-validate — drive final validation on the feature branch.

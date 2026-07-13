@@ -122,6 +122,21 @@ therefore safe to run repeatedly (per `AGENTS.md`), and
 `IssueStackErrorHint` advertises "re-run with the same -stack-id to retry
 idempotently."
 
+**Exclusive tick ownership:** every production reconcile entry point
+(`reconcile`, `final-validate`, and each `supervise` tick) takes the same
+non-blocking per-stack `reconcile` flock before its initial supervisor read and
+holds it through every side effect and the final write. An overlapping tick
+fails immediately with `stack_conflict`, before a worker start or merge can run;
+different stacks remain independent. The daemon's longer-lived `supervise` lock
+is separate and still prevents two daemons from owning one stack.
+
+`extend` intentionally does not take the reconcile lock. It writes through the
+CAS/state-write lock while supervise stays live. If it lands during a tick, the
+tick may encounter one stale-write conflict, atomically re-read the winning
+state, increment `conflict_skips`, stamp `last_conflict_skip_at`, and append a
+`conflict_skip` audit event. The next tick starts from that fresh state, so no
+operator shutdown window is required.
+
 ## Supervisor responsibilities
 
 `IssueStackSupervisor` (`issue_stack_supervisor.go:66`) wires collaborators behind
@@ -167,6 +182,15 @@ context-deadline, stale `index.lock`) with backoff, clearing a **stale**
 A transient preparer failure that survives the retries is treated as **soft** while
 member nodes still run — the supervisor records an audit note and lets the next tick
 retry rather than flipping the whole stack to `blocked` (#207).
+
+Supervisor git/GitHub operations use one fail-closed soft-defer taxonomy (#243).
+Deadlines, `signal: killed`/exit 137, HTTP 502/503, GitHub secondary rate limits,
+and stale `index.lock` collisions are deferred while member nodes are running.
+Authentication, not-found, validation, and unclassified deterministic failures
+block immediately. Defer streaks are persisted and scoped to the failing
+operation; a successful operation resets its streak. After five consecutive
+defers the stack fails closed with `category=infra` and a class-specific
+remediation hint, allowing the normal escalation machinery to notify an operator.
 `reconcileFinalValidation` gates on `IssueStackReadyForFinalValidation` (all nodes
 completed + merged into the feature branch) before delegating to the final
 validator. Final phases (`issue_stack.go:53-60`): `child_nodes → final_validation
@@ -190,7 +214,9 @@ review) each carry a default, a `SupervisorPolicy.Timeouts` override, and an
 
 ## Store / persistence separation
 
-`IssueStackStore { WriteState; ReadState }` isolates persistence.
+`IssueStackStore { WriteState; ReadState }` isolates persistence; the disk store
+also supplies optional exclusive-ownership and conflict-skip extensions used by
+the production supervisor.
 `IssueStackDiskStore` (`issue_stack_store.go:30`) writes one JSON file per stack
 via atomic temp-file + `os.Rename`; `IssueStackStateDir()` resolves
 `AGENT_ISSUE_STACK_STATE_DIR` → `AGENT_STATE_DIR/stacks` → `~/.agent-pipeline/stacks`.
@@ -224,7 +250,43 @@ and `Store.WriteState` (atomic temp + rename) completes before exit, leaving val
 resumable state. The sleep/clock/rand seams (`superviseSleep`, `superviseRand`) are
 overridable for a fake-clock harness test.
 
-Each tick stamps `IssueStack.LastReconcileAt` (heartbeat) before `WriteState`.
+Every reconcile tick stamps the compatibility field `last_reconcile_at`. The
+lock-owning `supervise` process additionally publishes the stronger liveness
+contract after each successful tick: `heartbeat_at`, a monotonically increasing
+`heartbeat_tick`, `supervise_pid`, and its effective interval/jitter. Status uses
+that persisted cadence to report the heartbeat age and marks it stale only when
+`age > (2 * interval) + jitter`. Manual `reconcile` does not update these
+supervise-specific fields. `conflict_skips` and `soft_continues` are durable
+resilience counters. A conflict skip also exposes `last_conflict_skip_at` and a
+`conflict_skip` audit record, so both `status` and audit consumers can identify
+when the fresh-read path ran.
+
+### First-party watchdog (`supervise --respawn`)
+
+`--respawn` wraps the in-process daemon in a parent process that re-executes the
+current `agent-stack` binary without the flag. After every worker exit it reads
+the persisted stack rather than trusting the exit code. `completed`, `failed`,
+and `cancelled` stop the watchdog; `pending`, `running`, `validating`, and
+`blocked` restart because they remain actionable daemon states. Missing or
+unreadable state also restarts with a diagnostic rather than silently abandoning
+an unattended run.
+
+Restarts use capped exponential backoff with jitter (`-respawn-backoff`, default
+1s; `-respawn-max-backoff`, default 1m). An advanced `heartbeat_tick` or
+`heartbeat_at` from the #240 heartbeat contract resets the attempt count. The
+watchdog forwards SIGTERM/SIGINT as SIGTERM to its active worker, waits for the
+worker's graceful state write, and exits without another spawn.
+
+The watchdog holds a separate `{stack}.supervise-watchdog.lock`, while each
+worker retains the existing `{stack}.supervise.lock`. For its lifetime it writes
+`{stack}.supervise.pid` atomically in the effective stack state directory and
+removes the file on handled exit. The lock, not PID-file contents, is the
+ownership authority because SIGKILL can leave a stale file. Watchdog and worker
+startup lines include the Go module version plus `vcs.revision`, `vcs.time`, and
+`vcs.modified` build settings (or explicit `unknown` values).
+
+This watchdog covers unexpected worker exits only. Recovery after watchdog
+SIGKILL or host restart belongs to the separately scoped launchd/systemd layer.
 
 ### Escalation (`supervisor.escalation`, `IssueStack.Escalation`)
 

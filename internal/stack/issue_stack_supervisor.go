@@ -7,8 +7,6 @@ import (
 	"os"
 	"strings"
 	"time"
-
-	"github.com/teslashibe/agent-pipeline-go/internal/gitops"
 )
 
 const (
@@ -180,7 +178,19 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	if s.Store == nil {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: store is required", nil)
 	}
-	stack, ok := s.Store.ReadState(strings.TrimSpace(stackID))
+	stackID = strings.TrimSpace(stackID)
+	if ownerStore, ok := s.Store.(exclusiveIssueStackStore); ok {
+		unlock, err := ownerStore.TryAcquireExclusive(stackID, "reconcile")
+		if err != nil {
+			return IssueStackReconcileResult{}, NewIssueStackError(
+				IssueStackErrorConflict,
+				fmt.Sprintf("reconcile already in progress for stack %q; let the current tick finish, then retry or inspect `agent-stack status`", stackID),
+				err,
+			)
+		}
+		defer unlock()
+	}
+	stack, ok := s.Store.ReadState(stackID)
 	if !ok {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorNotFound, fmt.Sprintf("issue stack %q not found", stackID), nil)
 	}
@@ -212,26 +222,34 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		// A transient gh/git deadline under load is soft while member nodes are
 		// still progressing: record it and let the next tick retry instead of
 		// flipping the whole stack blocked (#230, #232).
-		if (isTransientGHOpsError(err) || gitops.IsTransientGitError(err)) && issueStackHasRunningNodes(stack) {
+		if transient, ok := ClassifySupervisorInfraError(err); ok && issueStackHasRunningNodes(stack) {
+			if !s.recordStackInfraDefer(stack, "ensure feature branch", transient, err, &report, now) {
+				s.reconcileEscalation(parentCtx, stack, &report, now)
+				if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
+					return s.conflictSkip(stack, report)
+				}
+				return s.result(stack, report, "feature branch verification blocked after repeated infrastructure failures"), nil
+			}
 			stack.AppendAudit(IssueStackAuditBranchVerified, "", "", "",
 				"feature branch verification hit a transient gh/git error; retrying next tick while members run: "+err.Error(), now)
 			if werr := s.persistSideEffect(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
-				return s.conflictSkip(stack, report), nil
+				return s.conflictSkip(stack, report)
 			}
 			return s.result(stack, report, "feature branch verification deferred (transient)"), nil
 		}
 		s.persistBlocked(stack, "", err.Error(), now)
 		if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
-			return s.conflictSkip(stack, report), nil
+			return s.conflictSkip(stack, report)
 		}
 		return s.result(stack, report, "feature branch verification failed"), nil
 	}
+	s.resetStackInfraDefer(stack, "ensure feature branch")
 	// parentCtx (not the tick-bounded ctx): the preparer's fetch/checkout derive
 	// their own dedicated timeout class and must not inherit the short tick
 	// deadline that SIGKILLs git under load (#207, ties into #172).
 	if err := s.prepareFinalBranch(parentCtx, stack, now); err != nil {
 		if errors.Is(err, ErrIssueStackVersionConflict) {
-			return s.conflictSkip(stack, report), nil
+			return s.conflictSkip(stack, report)
 		}
 		// A transient preparer failure (signal: killed / deadline / stale
 		// index.lock that survived retries) is treated as soft while member nodes
@@ -239,20 +257,28 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		// fresh lock-cleanup pass instead of flipping the whole stack blocked
 		// (#207, AC 5). A persistent transient failure still eventually blocks once
 		// no member is running to justify the reprieve.
-		if gitops.IsTransientGitError(err) && issueStackHasRunningNodes(stack) {
+		if transient, ok := ClassifySupervisorInfraError(err); ok && issueStackHasRunningNodes(stack) {
+			if !s.recordStackInfraDefer(stack, "prepare final branch", transient, err, &report, now) {
+				s.reconcileEscalation(parentCtx, stack, &report, now)
+				if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
+					return s.conflictSkip(stack, report)
+				}
+				return s.result(stack, report, "final branch preparation blocked after repeated infrastructure failures"), nil
+			}
 			stack.AppendAudit(IssueStackAuditFinalValidation, "", "", "",
 				"final branch preparation hit a transient git error; retrying next tick while members run: "+err.Error(), now)
 			if werr := s.persistSideEffect(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
-				return s.conflictSkip(stack, report), nil
+				return s.conflictSkip(stack, report)
 			}
 			return s.result(stack, report, "final branch preparation deferred (transient)"), nil
 		}
 		s.persistBlocked(stack, "", err.Error(), now)
 		if werr := s.writeGuarded(stack); errors.Is(werr, ErrIssueStackVersionConflict) {
-			return s.conflictSkip(stack, report), nil
+			return s.conflictSkip(stack, report)
 		}
 		return s.result(stack, report, "final branch preparation failed"), nil
 	}
+	s.resetStackInfraDefer(stack, "prepare final branch")
 
 	s.recordDependencyBlockedAudit(stack, now)
 	s.refreshNodes(ctx, parentCtx, stack, &report, now)
@@ -287,7 +313,7 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 		// A concurrent extend/cancel that conflicted the follow-up persist must
 		// not be swallowed: skip the tick and re-read fresh next tick (#211).
 		if errors.Is(err, ErrIssueStackVersionConflict) {
-			return s.conflictSkip(stack, report), nil
+			return s.conflictSkip(stack, report)
 		}
 		// Follow-up issue creation is a best-effort side effect. A GitHub
 		// failure here must not abort the tick or drop recovered node state
@@ -314,7 +340,7 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	// final-review timeout class and must not inherit the tick deadline.
 	if err := s.reconcileFinalValidation(parentCtx, stack, &report, now); err != nil {
 		if errors.Is(err, ErrIssueStackVersionConflict) {
-			return s.conflictSkip(stack, report), nil
+			return s.conflictSkip(stack, report)
 		}
 		s.persistBlocked(stack, "", err.Error(), now)
 	}
@@ -329,7 +355,7 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	sortIssueStackState(stack)
 	if err := s.writeGuarded(stack); err != nil {
 		if errors.Is(err, ErrIssueStackVersionConflict) {
-			return s.conflictSkip(stack, report), nil
+			return s.conflictSkip(stack, report)
 		}
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: write state failed", err)
 	}
@@ -351,19 +377,34 @@ func (s IssueStackSupervisor) writeGuarded(stack *IssueStack) error {
 // anything else is a hard error.
 func (s IssueStackSupervisor) reconcileError(stack *IssueStack, report SupervisorReport, err error) (IssueStackReconcileResult, error) {
 	if errors.Is(err, ErrIssueStackVersionConflict) {
-		return s.conflictSkip(stack, report), nil
+		return s.conflictSkip(stack, report)
 	}
 	return IssueStackReconcileResult{}, err
 }
 
 // conflictSkip records that this tick declined to write because the on-disk
 // stack changed underneath it (most often an out-of-band `agent-stack extend`),
-// and returns a benign result. The tick's side effects (worker starts, merges,
-// follow-up issues) are audit-guarded and idempotently re-derived next tick from
-// the fresh state, so skipping the write drops no real progress (#211).
-func (s IssueStackSupervisor) conflictSkip(stack *IssueStack, report SupervisorReport) IssueStackReconcileResult {
+// and returns a benign result only after the fresh-state marker is durable. The
+// tick's side effects (worker starts, merges, follow-up issues) are audit-guarded
+// and idempotently re-derived next tick from the fresh state, so skipping the
+// write drops no real progress (#211). If recording fails, it returns that error
+// rather than claiming an observable skip that status/audit cannot prove.
+func (s IssueStackSupervisor) conflictSkip(stack *IssueStack, report SupervisorReport) (IssueStackReconcileResult, error) {
+	const body = "reconcile skipped stale write after concurrent extend/cancel; fresh state recorded for the next tick"
 	fmt.Fprintf(os.Stderr, "issue-stack supervisor: skipping write for stack %q: on-disk state changed underneath this tick (concurrent extend/cancel); re-reading fresh next tick\n", stack.StackID)
-	return s.result(stack, report, "skipped write: concurrent modification detected; state re-read on next reconcile")
+	if recorder, ok := s.Store.(conflictSkipIssueStackStore); ok {
+		fresh, err := recorder.RecordConflictSkip(stack.StackID, s.now(), body)
+		if err != nil {
+			return IssueStackReconcileResult{}, NewIssueStackError(
+				IssueStackErrorInternal,
+				fmt.Sprintf("issue stack supervisor: record conflict skip for stack %q failed", stack.StackID),
+				err,
+			)
+		} else if fresh != nil {
+			stack = fresh
+		}
+	}
+	return s.result(stack, report, "skipped write: concurrent modification detected; fresh state recorded and re-read on next reconcile"), nil
 }
 
 func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID string) (IssueStackReconcileResult, error) {
@@ -407,7 +448,7 @@ func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID st
 	sortIssueStackState(stack)
 	if err := s.writeGuarded(stack); err != nil {
 		if errors.Is(err, ErrIssueStackVersionConflict) {
-			return s.conflictSkip(stack, report), nil
+			return s.conflictSkip(stack, report)
 		}
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: write state failed", err)
 	}
@@ -501,13 +542,31 @@ func (s IssueStackSupervisor) ghOpsContext(ctx context.Context) (context.Context
 // deadline rather than a deterministic fault — only the former is soft-deferred
 // instead of durable-blocking the stack (#230, #232).
 func isTransientGHOpsError(err error) bool {
-	if err == nil {
-		return false
+	_, ok := ClassifySupervisorInfraError(err)
+	return ok
+}
+
+func (s IssueStackSupervisor) recordStackInfraDefer(stack *IssueStack, operation string, transient SupervisorInfraError, err error, report *SupervisorReport, now time.Time) bool {
+	if stack.SoftDefer == nil || stack.SoftDefer.Operation != operation || stack.SoftDefer.Class != transient.Class {
+		stack.SoftDefer = &IssueStackSoftDeferState{Operation: operation, Class: transient.Class, Hint: transient.Hint}
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	stack.SoftDefer.Consecutive++
+	stack.SoftContinues++
+	stack.UpdatedAt = now
+	if stack.SoftDefer.Consecutive < DefaultIssueStackGHOpsMaxDeferAttempts {
 		return true
 	}
-	return strings.Contains(strings.ToLower(err.Error()), "context deadline exceeded")
+	reason := fmt.Sprintf("infra: %s failed after %d consecutive soft-defers (class=%s): %v; remediation: %s", operation, stack.SoftDefer.Consecutive, transient.Class, err, transient.Hint)
+	s.persistBlocked(stack, "", reason, now)
+	stack.AppendAudit(IssueStackAuditEscalation, "", "", stack.Status, "category=infra "+reason, now)
+	report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionHumanInput, SupervisorRecoveryRequestHumanInput, stack.Repo, 0, "", 0, reason, now))
+	return false
+}
+
+func (s IssueStackSupervisor) resetStackInfraDefer(stack *IssueStack, operation string) {
+	if stack != nil && stack.SoftDefer != nil && stack.SoftDefer.Operation == operation {
+		stack.SoftDefer = nil
+	}
 }
 
 // startWorkerDetached launches (or resumes) a node's worker under the

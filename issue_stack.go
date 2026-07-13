@@ -67,6 +67,7 @@ const (
 	IssueStackAuditOperator            = "operator_action"
 	IssueStackAuditOperatorAdvice      = "operator_advice"
 	IssueStackAuditOperatorExtend      = "operator_extend"
+	IssueStackAuditConflictSkip        = "conflict_skip"
 	IssueStackAuditEscalate            = "escalate"
 	IssueStackAuditEscalation          = "escalation"
 	IssueStackAuditEscalationCleared   = "escalation_cleared"
@@ -129,6 +130,27 @@ type IssueStack struct {
 	// the end of every reconcile tick. It lets an operator (and the daemon)
 	// observe liveness without parsing logs.
 	LastReconcileAt *time.Time `json:"last_reconcile_at,omitempty"`
+	// HeartbeatAt/HeartbeatTick are stamped only by the lock-owning `supervise`
+	// process after a successful tick. The cadence fields let a separate status
+	// process derive liveness even when supervise uses non-default flags.
+	HeartbeatAt              *time.Time `json:"heartbeat_at,omitempty"`
+	HeartbeatTick            uint64     `json:"heartbeat_tick"`
+	SupervisePID             int        `json:"supervise_pid"`
+	SuperviseIntervalSeconds float64    `json:"supervise_interval_seconds,omitempty"`
+	SuperviseJitterSeconds   float64    `json:"supervise_jitter_seconds,omitempty"`
+	// ConflictSkips and SoftContinues are durable resilience counters. Their
+	// taxonomy is intentionally small here; later hardening tickets may add
+	// more detailed classifications without changing this status contract.
+	ConflictSkips uint64 `json:"conflict_skips"`
+	SoftContinues uint64 `json:"soft_continues"`
+	// SoftDefer tracks the current consecutive stack/daemon infrastructure
+	// defers. It is reset after a successful operation and survives restarts.
+	SoftDefer *IssueStackSoftDeferState `json:"soft_defer,omitempty"`
+	// LastConflictSkipAt identifies the most recent reconcile tick that declined
+	// to persist stale state after an out-of-band mutation (normally extend).
+	// ConflictSkips provides the durable count; the timestamp and audit event make
+	// the latest occurrence directly visible through status.
+	LastConflictSkipAt *time.Time `json:"last_conflict_skip_at,omitempty"`
 	// Escalation tracks blocked-tick counting and outward GitHub escalation
 	// state. It is persisted so deduplication survives process restarts.
 	Escalation *IssueStackEscalationState `json:"escalation,omitempty"`
@@ -137,6 +159,13 @@ type IssueStack struct {
 	// backlog. It is persisted so the final PR body and audit can cite it and
 	// so the sweep runs exactly once.
 	Sweep *IssueStackSweepReport `json:"sweep,omitempty"`
+}
+
+type IssueStackSoftDeferState struct {
+	Consecutive int                       `json:"consecutive"`
+	Operation   string                    `json:"operation,omitempty"`
+	Class       SupervisorInfraErrorClass `json:"class,omitempty"`
+	Hint        string                    `json:"hint,omitempty"`
 }
 
 // IssueStackSweepReport is the outcome of the end-of-run follow-up sweep &
@@ -324,13 +353,14 @@ type IssueStackNode struct {
 	// GHOpsDeferAttempts counts consecutive transient GitHub evidence/merge
 	// deadlines deferred on this node. After the cap, the gate fails closed so
 	// unattended stacks cannot soft-loop forever (#230/#232 follow-up).
-	GHOpsDeferAttempts int        `json:"gh_ops_defer_attempts,omitempty"`
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
-	StartedAt          *time.Time `json:"started_at,omitempty"`
-	CompletedAt        *time.Time `json:"completed_at,omitempty"`
-	FinalFollowUp      bool       `json:"final_follow_up,omitempty"`
-	FinalFindingID     string     `json:"final_finding_id,omitempty"`
+	GHOpsDeferAttempts  int        `json:"gh_ops_defer_attempts,omitempty"`
+	GHOpsDeferOperation string     `json:"gh_ops_defer_operation,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+	StartedAt           *time.Time `json:"started_at,omitempty"`
+	CompletedAt         *time.Time `json:"completed_at,omitempty"`
+	FinalFollowUp       bool       `json:"final_follow_up,omitempty"`
+	FinalFindingID      string     `json:"final_finding_id,omitempty"`
 }
 
 type IssueStackFinalValidation struct {

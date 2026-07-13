@@ -96,6 +96,42 @@ func (s *IssueStackDiskStore) WriteStateCAS(state *IssueStack, expectedVersion i
 	return s.writeStateFile(state)
 }
 
+// RecordConflictSkip atomically annotates the latest on-disk snapshot after a
+// reconcile CAS conflict. It deliberately re-reads under the normal state-write
+// lock so an extend that caused the conflict is preserved, then advances the
+// version and adds durable status/audit observability without another stale
+// compare-and-swap window.
+func (s *IssueStackDiskStore) RecordConflictSkip(id string, at time.Time, body string) (*IssueStack, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("issue stack disk: stack id is required")
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	if err := s.EnsureDir(); err != nil {
+		return nil, err
+	}
+	unlock, err := s.acquireLock(id)
+	if err != nil {
+		return nil, fmt.Errorf("issue stack disk: lock: %w", err)
+	}
+	defer unlock()
+	state, ok := s.ReadState(id)
+	if !ok || state == nil {
+		return nil, fmt.Errorf("issue stack disk: stack %q not found", id)
+	}
+	state.ConflictSkips++
+	state.LastConflictSkipAt = &at
+	state.UpdatedAt = at
+	state.Version++
+	state.appendAudit(IssueStackAuditConflictSkip, "", "", state.Status, body, at)
+	if err := s.writeStateFile(state); err != nil {
+		return nil, err
+	}
+	return state, nil
+}
+
 // writeStateFile marshals and atomically persists state via a temp file +
 // rename. Callers own version/lock semantics; this only fills zero timestamps
 // and writes.
@@ -155,6 +191,8 @@ func (s *IssueStackDiskStore) Delete(id string) {
 	_ = os.Remove(s.statePath(id))
 	_ = os.Remove(s.statePath(id) + ".tmp")
 	_ = os.Remove(filepath.Join(s.dir, sanitizeIssueStackID(id)+".lock"))
+	_ = os.Remove(filepath.Join(s.dir, sanitizeIssueStackID(id)+".reconcile.lock"))
+	_ = os.Remove(filepath.Join(s.dir, sanitizeIssueStackID(id)+".supervise.lock"))
 }
 
 func (s *IssueStackDiskStore) statePath(id string) string {
