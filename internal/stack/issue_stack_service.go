@@ -32,6 +32,9 @@ const (
 	// op (EnsureFeatureBranch, GetPullRequestEvidence, MergePullRequest) as its
 	// own class, detached from the short reconcile-tick deadline (#230, #232).
 	DefaultIssueStackGHOpsTimeout = 90 * time.Second
+	// DefaultIssueStackGHOpsMaxDeferAttempts caps consecutive soft-deferred
+	// GitHub evidence/merge deadlines for a node before the gate fails closed.
+	DefaultIssueStackGHOpsMaxDeferAttempts = 5
 )
 
 type IssueStackStore interface {

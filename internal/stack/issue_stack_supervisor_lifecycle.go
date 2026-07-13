@@ -294,19 +294,17 @@ func (s IssueStackSupervisor) recoverManuallyMergedPRs(parentCtx context.Context
 	if s.GitHub == nil {
 		return nil
 	}
-	ghCtx, cancel := s.ghOpsContext(parentCtx)
-	defer cancel()
 	for i := range stack.Nodes {
 		node := &stack.Nodes[i]
 		if node.Merged || node.PRNumber <= 0 || !s.manualMergeRecoveryCandidate(stack, node) {
 			continue
 		}
+		ghCtx, cancel := s.ghOpsContext(parentCtx)
 		evidence, err := s.GitHub.GetPullRequestEvidence(ghCtx, node.Repo, node.PRNumber)
+		cancel()
 		if err != nil {
 			if isTransientGHOpsError(err) || gitops.IsTransientGitError(err) {
-				s.auditOnce(stack, IssueStackAuditMergeGate, node.ID,
-					auditKey(IssueStackAuditMergeGate, node.ID, "transient-evidence"),
-					"manual-merge evidence fetch deferred (transient): "+err.Error(), now)
+				_ = s.recordTransientGHOpsDefer(stack, node, "manual-merge evidence fetch", err, report, now)
 				continue
 			}
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
@@ -333,6 +331,7 @@ func (s IssueStackSupervisor) recoverManuallyMergedPRs(parentCtx context.Context
 			Status: IssueStackNodeCompleted, PRNumber: node.PRNumber, PRURL: firstNonEmptyIntake(node.PRURL, evidence.URL),
 			Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: firstNonEmptyIntake(evidence.MergeSHA, "merged"),
 		}, now)
+		node.GHOpsDeferAttempts = 0
 		key := auditKey(IssueStackAuditManualMergeRecovery, node.ID, fmt.Sprint(node.PRNumber))
 		s.auditOnce(stack, IssueStackAuditManualMergeRecovery, node.ID, key, key+" manually validated PR already merged into feature branch", now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionRecover, SupervisorRecoveryMergeManually, node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "manually validated PR already merged into feature branch", now))
@@ -435,8 +434,6 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 	if s.PipelineStore == nil || s.GitHub == nil {
 		return nil
 	}
-	ghCtx, cancel := s.ghOpsContext(parentCtx)
-	defer cancel()
 	for i := range stack.Nodes {
 		node := &stack.Nodes[i]
 		if node.Status != IssueStackNodeRunning || node.Merged || node.PRNumber <= 0 {
@@ -446,18 +443,19 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 		if !ok || st == nil || !pipelineIsTerminalSuccess(st) {
 			continue
 		}
+		ghCtx, cancel := s.ghOpsContext(parentCtx)
 		evidence, err := s.GitHub.GetPullRequestEvidence(ghCtx, node.Repo, node.PRNumber)
 		if err != nil {
+			cancel()
 			if isTransientGHOpsError(err) || gitops.IsTransientGitError(err) {
-				s.auditOnce(stack, IssueStackAuditMergeGate, node.ID,
-					auditKey(IssueStackAuditMergeGate, node.ID, "transient-evidence"),
-					"merge evidence fetch deferred (transient): "+err.Error(), now)
+				_ = s.recordTransientGHOpsDefer(stack, node, "merge evidence fetch", err, report, now)
 				continue
 			}
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
 			continue
 		}
 		if evidence == nil {
+			cancel()
 			s.recordMergeGate(stack, node, false, "PR evidence is missing", report, now)
 			continue
 		}
@@ -467,14 +465,17 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 				Status: IssueStackNodeCompleted, PRNumber: node.PRNumber, PRURL: firstNonEmptyIntake(node.PRURL, evidence.URL),
 				Merged: &merged, MergedBranch: stack.FeatureBranch, MergeState: firstNonEmptyIntake(evidence.MergeSHA, "merged"),
 			}, now)
+			node.GHOpsDeferAttempts = 0
 			s.auditOnce(stack, IssueStackAuditMerge, node.ID, auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber)), "PR already merged into feature branch", now)
 			s.cleanupMergedNodeBranch(ghCtx, stack, node, evidence.HeadBranch, now)
+			cancel()
 			continue
 		}
 		gateInput := s.prGateInput(stack, node, st, evidence, now)
 		gate := EvaluatePRMergeGate(gateInput, SupervisorConfig{ExpectedBaseBranch: stack.FeatureBranch, Now: now, QARuntimePolicy: stack.Supervisor.QARuntimePolicy})
 		report.PRGates = append(report.PRGates, gate)
 		if !gate.Eligible {
+			cancel()
 			// Classify a pure branch-freshness block as behind (fast-forwardable)
 			// vs conflicting (needs rebase-and-refix) so the operator routes each to
 			// the right recovery (#206). Non-freshness blocks stay generic.
@@ -487,18 +488,19 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 		}
 		node.RebaseRefixAttempts = 0
 		node.ColdRestarts = 0
+		node.GHOpsDeferAttempts = 0
 		s.recordMergeGate(stack, node, true, "PR passed supervisor merge gates", report, now)
 		key := auditKey(IssueStackAuditMerge, node.ID, fmt.Sprint(node.PRNumber))
 		if s.hasAudit(stack, IssueStackAuditMerge, node.ID, key) {
+			cancel()
 			s.auditOnce(stack, IssueStackAuditSkipped, node.ID, auditKey(IssueStackAuditSkipped, node.ID, key), "merge already requested", now)
 			continue
 		}
 		merge, err := s.GitHub.MergePullRequest(ghCtx, node.Repo, node.PRNumber, stack.FeatureBranch)
 		if err != nil {
+			cancel()
 			if isTransientGHOpsError(err) || gitops.IsTransientGitError(err) {
-				s.auditOnce(stack, IssueStackAuditMergeGate, node.ID,
-					auditKey(IssueStackAuditMergeGate, node.ID, "transient-merge"),
-					"merge deferred (transient): "+err.Error(), now)
+				_ = s.recordTransientGHOpsDefer(stack, node, "merge", err, report, now)
 				continue
 			}
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
@@ -506,6 +508,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 		}
 		merged := merge == nil || merge.Merged
 		if !merged {
+			cancel()
 			s.recordMergeGate(stack, node, false, "merge did not report success", report, now)
 			continue
 		}
@@ -520,6 +523,7 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 		stack.AppendAudit(IssueStackAuditMerge, node.ID, "", IssueStackNodeCompleted, key+" merged child PR into feature branch", now)
 		report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionMergeGate, "merge_pr", node.Repo, node.IssueNumber, node.PipelineID, node.PRNumber, "PR passed supervisor merge gates", now))
 		s.cleanupMergedNodeBranch(ghCtx, stack, node, evidence.HeadBranch, now)
+		cancel()
 		if err := s.persistSideEffect(stack); err != nil {
 			return err
 		}
@@ -530,30 +534,26 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNode, st *PipelineState, ev *IssueStackPREvidence, now time.Time) PRGateInput {
 	in := PRGateInput{
 		Repo: node.Repo, Number: node.PRNumber, ExpectedBaseBranch: stack.FeatureBranch,
-		BaseBranch: "", CIStatus: "", LocalVerificationStatus: "passed",
+		BaseBranch: "", CIStatus: "unknown", LocalVerificationStatus: "passed",
 		LinkedIssue: node.IssueNumber, BranchFresh: false,
 		ReviewPresent: st.Review != nil, ReviewAllMet: ReviewMergeGatePasses(st),
 		Approved: stack.Supervisor.AllowSupervisorAutoApproval || stack.Supervisor.Policy.SupervisorAutoApproves() || (st.Approval != nil && st.Approval.Status == PipelineApprovalApproved),
 	}
-	if st.Checks != nil {
-		if st.Checks.Passed {
-			in.CIStatus = "passed"
-		}
-		if st.Checks.Failed {
-			in.CIStatus = firstNonEmptyIntake(st.Checks.BlockingReason, "failed")
-		}
+	// Pipeline Checks come from the review verdict, NOT GitHub Actions. Map
+	// failures into local verification; never invent a GitHub CI pass from them
+	// when the evidence projection omits statusCheckRollup.
+	if st.Checks != nil && st.Checks.Failed {
+		in.LocalVerificationStatus = firstNonEmptyIntake(st.Checks.BlockingReason, "failed")
 	}
 	if qa := EvaluateQARuntimeGate(st.QARuntime, stack.Supervisor.QARuntimePolicy, now); qa.Status != "" && !qa.Eligible {
 		in.LocalVerificationStatus = strings.Join(qa.BlockingReasons, "; ")
 	}
 	if ev != nil {
 		in.BaseBranch = ev.BaseBranch
-		// Prefer pipeline-local check results when evidence CI is unknown/omitted
-		// (minimal gh pr view projection no longer fetches statusCheckRollup).
 		if evCI := strings.TrimSpace(ev.CIStatus); evCI != "" && !strings.EqualFold(evCI, "unknown") {
 			in.CIStatus = evCI
-		} else if in.CIStatus == "" {
-			in.CIStatus = firstNonEmptyIntake(ev.CIStatus, "unknown")
+		} else {
+			in.CIStatus = "unknown"
 		}
 		in.LocalVerificationStatus = firstNonEmptyIntake(ev.LocalVerificationStatus, in.LocalVerificationStatus)
 		in.BranchFresh = ev.BranchFresh
@@ -563,6 +563,28 @@ func (s IssueStackSupervisor) prGateInput(stack *IssueStack, node *IssueStackNod
 		in.ChangedFiles = append([]string{}, ev.ChangedFiles...)
 	}
 	return in
+}
+
+// recordTransientGHOpsDefer soft-defers a transient GitHub ops failure for a
+// node. Returns true when the caller should continue to the next node. After
+// DefaultIssueStackGHOpsMaxDeferAttempts consecutive defers it fails closed via
+// recordMergeGate and returns false.
+func (s IssueStackSupervisor) recordTransientGHOpsDefer(stack *IssueStack, node *IssueStackNode, op string, err error, report *SupervisorReport, now time.Time) bool {
+	if node == nil {
+		return true
+	}
+	node.GHOpsDeferAttempts++
+	maxAttempts := DefaultIssueStackGHOpsMaxDeferAttempts
+	if node.GHOpsDeferAttempts >= maxAttempts {
+		reason := fmt.Sprintf("%s timed out after %d attempts: %v", op, node.GHOpsDeferAttempts, err)
+		s.recordMergeGate(stack, node, false, reason, report, now)
+		return false
+	}
+	reason := fmt.Sprintf("%s deferred (transient attempt %d/%d): %v", op, node.GHOpsDeferAttempts, maxAttempts, err)
+	s.auditOnce(stack, IssueStackAuditMergeGate, node.ID,
+		auditKey(IssueStackAuditMergeGate, node.ID, "transient", fmt.Sprint(node.GHOpsDeferAttempts)),
+		reason, now)
+	return true
 }
 
 func (s IssueStackSupervisor) startRunnable(ctx, parentCtx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {

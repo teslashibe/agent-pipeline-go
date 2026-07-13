@@ -320,13 +320,17 @@ type IssueStackNode struct {
 	// ColdRestarts counts bounded cold-restarts the supervisor has performed
 	// after a transient pipeline failure (codex exit 1, etc.) before escalating
 	// to human input (#209 AC1).
-	ColdRestarts   int        `json:"cold_restarts,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	StartedAt      *time.Time `json:"started_at,omitempty"`
-	CompletedAt    *time.Time `json:"completed_at,omitempty"`
-	FinalFollowUp  bool       `json:"final_follow_up,omitempty"`
-	FinalFindingID string     `json:"final_finding_id,omitempty"`
+	ColdRestarts int `json:"cold_restarts,omitempty"`
+	// GHOpsDeferAttempts counts consecutive transient GitHub evidence/merge
+	// deadlines deferred on this node. After the cap, the gate fails closed so
+	// unattended stacks cannot soft-loop forever (#230/#232 follow-up).
+	GHOpsDeferAttempts int        `json:"gh_ops_defer_attempts,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+	StartedAt          *time.Time `json:"started_at,omitempty"`
+	CompletedAt        *time.Time `json:"completed_at,omitempty"`
+	FinalFollowUp      bool       `json:"final_follow_up,omitempty"`
+	FinalFindingID     string     `json:"final_finding_id,omitempty"`
 }
 
 type IssueStackFinalValidation struct {
