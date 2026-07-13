@@ -233,6 +233,33 @@ that persisted cadence to report the heartbeat age and marks it stale only when
 supervise-specific fields. `conflict_skips` and `soft_continues` are durable
 resilience counters; their taxonomy may be extended by later hardening work.
 
+### First-party watchdog (`supervise --respawn`)
+
+`--respawn` wraps the in-process daemon in a parent process that re-executes the
+current `agent-stack` binary without the flag. After every worker exit it reads
+the persisted stack rather than trusting the exit code. `completed`, `failed`,
+and `cancelled` stop the watchdog; `pending`, `running`, `validating`, and
+`blocked` restart because they remain actionable daemon states. Missing or
+unreadable state also restarts with a diagnostic rather than silently abandoning
+an unattended run.
+
+Restarts use capped exponential backoff with jitter (`-respawn-backoff`, default
+1s; `-respawn-max-backoff`, default 1m). An advanced `heartbeat_tick` or
+`heartbeat_at` from the #240 heartbeat contract resets the attempt count. The
+watchdog forwards SIGTERM/SIGINT as SIGTERM to its active worker, waits for the
+worker's graceful state write, and exits without another spawn.
+
+The watchdog holds a separate `{stack}.supervise-watchdog.lock`, while each
+worker retains the existing `{stack}.supervise.lock`. For its lifetime it writes
+`{stack}.supervise.pid` atomically in the effective stack state directory and
+removes the file on handled exit. The lock, not PID-file contents, is the
+ownership authority because SIGKILL can leave a stale file. Watchdog and worker
+startup lines include the Go module version plus `vcs.revision`, `vcs.time`, and
+`vcs.modified` build settings (or explicit `unknown` values).
+
+This watchdog covers unexpected worker exits only. Recovery after watchdog
+SIGKILL or host restart belongs to the separately scoped launchd/systemd layer.
+
 ### Escalation (`supervisor.escalation`, `IssueStack.Escalation`)
 
 `reconcileEscalation` (`issue_stack_escalation.go`) counts

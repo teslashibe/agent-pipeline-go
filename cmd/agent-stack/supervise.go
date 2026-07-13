@@ -27,6 +27,8 @@ import (
 const (
 	defaultSuperviseInterval = 30 * time.Second
 	defaultSuperviseJitter   = 5 * time.Second
+	defaultRespawnBackoff    = time.Second
+	defaultRespawnMaxBackoff = time.Minute
 	// superviseReasonRepeatEvery is K: while a stack stays blocked on an
 	// unchanged reason, the reason line is re-logged every K ticks so an
 	// operator tailing supervise.log keeps seeing the cause without the log
@@ -165,6 +167,13 @@ func updateSuperviseState(store *pipeline.IssueStackDiskStore, id string, fallba
 }
 
 func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
+	if superviseRespawnRequested(args) {
+		return runSuperviseWatchdog(ctx, args, stdout, stderr)
+	}
+	return runSuperviseWorker(ctx, args, stdout, stderr, newService)
+}
+
+func runSuperviseWorker(ctx context.Context, args []string, stdout, stderr io.Writer, newService serviceFactory) int {
 	fs := flag.NewFlagSet("supervise", flag.ContinueOnError)
 	stateDir := fs.String("state-dir", "", "stack state directory")
 	stackID := fs.String("stack-id", "", "stack ID")
@@ -190,6 +199,7 @@ func runSupervise(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		return 2
 	}
 	defer unlock()
+	fmt.Fprintf(stdout, "supervise: start stack=%s pid=%d %s mode=worker\n", id, supervisePID(), superviseBuildIdentity())
 	if _, err := updateSuperviseState(store, id, nil, func(state *pipeline.IssueStack) {
 		state.SupervisePID = supervisePID()
 		state.SuperviseIntervalSeconds = (*interval).Seconds()
