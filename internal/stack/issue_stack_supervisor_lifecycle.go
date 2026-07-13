@@ -305,6 +305,10 @@ func (s IssueStackSupervisor) recoverManuallyMergedPRs(parentCtx context.Context
 				_ = s.recordTransientGHOpsDefer(stack, node, "manual-merge evidence fetch", err, report, now)
 				continue
 			}
+			if isFailClosedGHOpsError(err) {
+				s.blockNode(stack, node.ID, err.Error(), report, now)
+				continue
+			}
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
 			continue
 		}
@@ -451,6 +455,10 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 				_ = s.recordTransientGHOpsDefer(stack, node, "merge evidence fetch", err, report, now)
 				continue
 			}
+			if isFailClosedGHOpsError(err) {
+				s.blockNode(stack, node.ID, err.Error(), report, now)
+				continue
+			}
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
 			continue
 		}
@@ -502,6 +510,10 @@ func (s IssueStackSupervisor) mergeReadyNodes(parentCtx context.Context, stack *
 			cancel()
 			if _, ok := ClassifySupervisorInfraError(err); ok {
 				_ = s.recordTransientGHOpsDefer(stack, node, "merge", err, report, now)
+				continue
+			}
+			if isFailClosedGHOpsError(err) {
+				s.blockNode(stack, node.ID, err.Error(), report, now)
 				continue
 			}
 			s.recordMergeGate(stack, node, false, err.Error(), report, now)
@@ -599,6 +611,19 @@ func (s IssueStackSupervisor) resetTransientGHOpsDefer(node *IssueStackNode, op 
 	if node != nil && node.GHOpsDeferOperation == op {
 		node.GHOpsDeferAttempts = 0
 		node.GHOpsDeferOperation = ""
+	}
+}
+
+// isFailClosedGHOpsError identifies errors which cannot recover by retrying a
+// PR evidence or merge request. The infrastructure allowlist is handled before
+// this check; auth, provider-auth, and deterministic failures must transition
+// the node to blocked so the stack state is durable and operator-visible.
+func isFailClosedGHOpsError(err error) bool {
+	switch ClassifyError(err) {
+	case ClassAuth, ClassProviderAuth, ClassDeterministic:
+		return true
+	default:
+		return false
 	}
 }
 

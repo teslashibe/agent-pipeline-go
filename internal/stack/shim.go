@@ -152,6 +152,8 @@ const (
 	IssueStackNodeRunning               = pipeline.IssueStackNodeRunning
 	SupervisorCleanupDeleteRemoteBranch = pipeline.SupervisorCleanupDeleteRemoteBranch
 	SupervisorCleanupPrune              = pipeline.SupervisorCleanupPrune
+	ClassAuth                           = pipeline.ClassAuth
+	ClassDeterministic                  = pipeline.ClassDeterministic
 
 	SupervisorSweepFollowUpsVerifyAndClose = pipeline.SupervisorSweepFollowUpsVerifyAndClose
 	SupervisorSweepFollowUpsDedupeOnly     = pipeline.SupervisorSweepFollowUpsDedupeOnly

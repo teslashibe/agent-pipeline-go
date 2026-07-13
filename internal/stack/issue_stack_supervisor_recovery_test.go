@@ -63,6 +63,44 @@ func TestIssueStackSupervisorFeatureBranchAuthFailsClosed(t *testing.T) {
 	}
 }
 
+func TestIssueStackSupervisorEvidenceAndMergeAuthFailuresBlockDurably(t *testing.T) {
+	now := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name        string
+		evidenceErr error
+		mergeErr    error
+	}{
+		{name: "evidence", evidenceErr: errors.New("HTTP 401 unauthorized")},
+		{name: "merge", mergeErr: errors.New("HTTP 401 unauthorized")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := issueStackSupervisorFixture(t, now)
+			markNodeRunning(t, state, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+			store := newMemoryIssueStackStore(state)
+			gh := &fakeIssueStackGitHub{
+				prs:         map[int]*IssueStackPREvidence{10: issueStackPassingPR(10, state.FeatureBranch)},
+				evidenceErr: tc.evidenceErr,
+				mergeErr:    tc.mergeErr,
+			}
+			supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{
+				"pipe-88": completedPipelineState("pipe-88", 88, 10, now),
+			}}, &fakePipelineStarter{}, gh, now)
+
+			result, err := supervisor.Reconcile(context.Background(), state.StackID)
+			if err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			node := issueStackNodeByID(result.State, "teslashibe/agent-pipeline-go#88")
+			if result.Status != IssueStackStatusBlocked || node == nil || node.Status != IssueStackNodeBlocked {
+				t.Fatalf("auth failure was not durably blocked: stack=%#v node=%#v", result.State, node)
+			}
+			if !strings.Contains(node.BlockingReason, "401") {
+				t.Fatalf("blocking reason = %q, want auth error", node.BlockingReason)
+			}
+		})
+	}
+}
+
 func TestIssueStackSupervisorEvidenceAndMergeDefersAreOperationScoped(t *testing.T) {
 	now := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
 	stack := issueStackSupervisorFixture(t, now)
@@ -675,6 +713,8 @@ type fakeIssueStackGitHub struct {
 	updateBranchErr   error
 	compares          map[string]*BranchCompare
 	compareErr        error
+	evidenceErr       error
+	mergeErr          error
 }
 
 func (f *fakeIssueStackGitHub) UpdatePullRequestBranch(_ context.Context, _ string, number int) error {
@@ -755,11 +795,14 @@ func (f *fakeIssueStackGitHub) GetPullRequestEvidence(_ context.Context, _ strin
 	if f.prs == nil {
 		return nil, nil
 	}
-	return f.prs[number], nil
+	return f.prs[number], f.evidenceErr
 }
 
 func (f *fakeIssueStackGitHub) MergePullRequest(_ context.Context, _ string, number int, _ string) (*IssueStackMergeEvidence, error) {
 	f.mergeCalls = append(f.mergeCalls, number)
+	if f.mergeErr != nil {
+		return nil, f.mergeErr
+	}
 	if f.merges == nil {
 		return &IssueStackMergeEvidence{Merged: true, PRNumber: number}, nil
 	}
