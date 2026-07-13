@@ -180,7 +180,19 @@ func (s IssueStackSupervisor) Reconcile(ctx context.Context, stackID string) (Is
 	if s.Store == nil {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorInternal, "issue stack supervisor: store is required", nil)
 	}
-	stack, ok := s.Store.ReadState(strings.TrimSpace(stackID))
+	stackID = strings.TrimSpace(stackID)
+	if ownerStore, ok := s.Store.(exclusiveIssueStackStore); ok {
+		unlock, err := ownerStore.TryAcquireExclusive(stackID, "reconcile")
+		if err != nil {
+			return IssueStackReconcileResult{}, NewIssueStackError(
+				IssueStackErrorConflict,
+				fmt.Sprintf("reconcile already in progress for stack %q; let the current tick finish, then retry or inspect `agent-stack status`", stackID),
+				err,
+			)
+		}
+		defer unlock()
+	}
+	stack, ok := s.Store.ReadState(stackID)
 	if !ok {
 		return IssueStackReconcileResult{}, NewIssueStackError(IssueStackErrorNotFound, fmt.Sprintf("issue stack %q not found", stackID), nil)
 	}
@@ -362,8 +374,17 @@ func (s IssueStackSupervisor) reconcileError(stack *IssueStack, report Superviso
 // follow-up issues) are audit-guarded and idempotently re-derived next tick from
 // the fresh state, so skipping the write drops no real progress (#211).
 func (s IssueStackSupervisor) conflictSkip(stack *IssueStack, report SupervisorReport) IssueStackReconcileResult {
+	const body = "reconcile skipped stale write after concurrent extend/cancel; fresh state recorded for the next tick"
 	fmt.Fprintf(os.Stderr, "issue-stack supervisor: skipping write for stack %q: on-disk state changed underneath this tick (concurrent extend/cancel); re-reading fresh next tick\n", stack.StackID)
-	return s.result(stack, report, "skipped write: concurrent modification detected; state re-read on next reconcile")
+	if recorder, ok := s.Store.(conflictSkipIssueStackStore); ok {
+		fresh, err := recorder.RecordConflictSkip(stack.StackID, s.now(), body)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "issue-stack supervisor: record conflict skip for stack %q: %v\n", stack.StackID, err)
+		} else if fresh != nil {
+			stack = fresh
+		}
+	}
+	return s.result(stack, report, "skipped write: concurrent modification detected; fresh state recorded and re-read on next reconcile")
 }
 
 func (s IssueStackSupervisor) FixHandoff(ctx context.Context, stackID, nodeID string) (IssueStackReconcileResult, error) {

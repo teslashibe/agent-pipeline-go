@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -187,11 +188,7 @@ func TestSupervisePersistsResilienceCounters(t *testing.T) {
 	}
 }
 
-// AC 3: SIGTERM mid-tick lets the in-flight tick finish and leaves resumable
-// state. The signal ctx is already cancelled before the loop, but the daemon
-// still runs one full tick (Reconcile on the parent ctx, not the signal ctx) so
-// state is written before shutdown.
-func TestSuperviseGracefulShutdownFinishesTickAndLeavesState(t *testing.T) {
+func TestSuperviseGracefulShutdownBeforeTickLeavesStateUntouched(t *testing.T) {
 	withNoSleep(t)
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel() // simulate SIGTERM having already fired
@@ -213,6 +210,82 @@ func TestSuperviseGracefulShutdownFinishesTickAndLeavesState(t *testing.T) {
 	}
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0 for clean pre-tick shutdown", code)
+	}
+}
+
+type blockingReconcileService struct {
+	*sequenceStackService
+	store   *pipeline.IssueStackDiskStore
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingReconcileService) Reconcile(ctx context.Context, id string) (stack.IssueStackReconcileResult, error) {
+	unlock, err := s.store.TryAcquireExclusive(id, "reconcile")
+	if err != nil {
+		return stack.IssueStackReconcileResult{}, err
+	}
+	defer unlock()
+	close(s.started)
+	<-s.release
+	if err := ctx.Err(); err != nil {
+		return stack.IssueStackReconcileResult{}, err
+	}
+	now := time.Date(2026, 7, 13, 22, 0, 0, 0, time.UTC)
+	state, _ := s.store.ReadState(id)
+	state.LastReconcileAt = &now
+	return stack.IssueStackReconcileResult{OK: true, StackID: id, Status: state.Status, State: state}, nil
+}
+
+func TestSuperviseSIGTERMMidTickFinishesAndReleasesLocks(t *testing.T) {
+	dir := t.TempDir()
+	store := pipeline.NewIssueStackDiskStoreAt(dir)
+	now := time.Date(2026, 7, 13, 21, 30, 0, 0, time.UTC)
+	if err := store.WriteState(&pipeline.IssueStack{
+		StackID: "stack-signal", Repo: "owner/repo", Status: pipeline.IssueStackStatusRunning,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("WriteState: %v", err)
+	}
+	sigCtx, signal := context.WithCancel(context.Background())
+	origSig := superviseSignalCtx
+	superviseSignalCtx = func(context.Context) (context.Context, context.CancelFunc) { return sigCtx, func() {} }
+	t.Cleanup(func() { superviseSignalCtx = origSig })
+
+	svc := &blockingReconcileService{
+		sequenceStackService: &sequenceStackService{}, store: store,
+		started: make(chan struct{}), release: make(chan struct{}),
+	}
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runSupervise(context.Background(), []string{
+			"-state-dir", dir, "-stack-id", "stack-signal", "-interval", "1s", "-jitter", "0s",
+		}, &stdout, &stderr, func(string) stackService { return svc })
+	}()
+	<-svc.started
+	signal()
+
+	if _, err := store.TryAcquireExclusive("stack-signal", "reconcile"); !errors.Is(err, pipeline.ErrIssueStackLockHeld) {
+		t.Fatalf("reconcile lock during in-flight tick = %v, want held", err)
+	}
+	if _, err := store.TryAcquireExclusive("stack-signal", "supervise"); !errors.Is(err, pipeline.ErrIssueStackLockHeld) {
+		t.Fatalf("supervise lock during in-flight tick = %v, want held", err)
+	}
+	close(svc.release)
+	if code := <-done; code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "shutdown after tick 0") {
+		t.Fatalf("missing post-tick shutdown log: %s", stdout.String())
+	}
+
+	for _, purpose := range []string{"reconcile", "supervise"} {
+		unlock, err := store.TryAcquireExclusive("stack-signal", purpose)
+		if err != nil {
+			t.Fatalf("%s lock not released after shutdown: %v", purpose, err)
+		}
+		unlock()
 	}
 }
 

@@ -67,6 +67,7 @@ const (
 	IssueStackAuditOperator            = "operator_action"
 	IssueStackAuditOperatorAdvice      = "operator_advice"
 	IssueStackAuditOperatorExtend      = "operator_extend"
+	IssueStackAuditConflictSkip        = "conflict_skip"
 	IssueStackAuditEscalate            = "escalate"
 	IssueStackAuditEscalation          = "escalation"
 	IssueStackAuditEscalationCleared   = "escalation_cleared"
@@ -142,6 +143,11 @@ type IssueStack struct {
 	// more detailed classifications without changing this status contract.
 	ConflictSkips uint64 `json:"conflict_skips"`
 	SoftContinues uint64 `json:"soft_continues"`
+	// LastConflictSkipAt identifies the most recent reconcile tick that declined
+	// to persist stale state after an out-of-band mutation (normally extend).
+	// ConflictSkips provides the durable count; the timestamp and audit event make
+	// the latest occurrence directly visible through status.
+	LastConflictSkipAt *time.Time `json:"last_conflict_skip_at,omitempty"`
 	// Escalation tracks blocked-tick counting and outward GitHub escalation
 	// state. It is persisted so deduplication survives process restarts.
 	Escalation *IssueStackEscalationState `json:"escalation,omitempty"`

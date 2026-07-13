@@ -50,17 +50,11 @@ agent-stack extend \
 # instead of dropping the appended node. `extend` retries a few times on
 # conflict; the supervisor skips its own stale write and re-reads fresh next
 # tick (you may see a one-line "concurrent modification detected" note in its
-# logs — this is expected and harmless).
-#
-# SAFE PROCEDURE (recommended until you have confirmed CAS behavior in your
-# environment, e.g. on NFS where advisory locks can be unreliable):
-#   1. Stop the supervisor for this stack (SIGTERM the supervise process).
-#   2. Run `agent-stack extend ...`.
-#   3. Verify the node count with `agent-stack status -stack-id <id>`
-#      (confirm the new node is present and pending).
-#   4. Resume `agent-stack supervise ...`.
-# Extending while the supervisor is live is now safe by design, but stopping it
-# first gives a quiet window and an unambiguous status check.
+# logs — this is expected and harmless). The skip is persisted as
+# `conflict_skips`, `last_conflict_skip_at`, and a `conflict_skip` audit event.
+# Do not stop supervise: run extend live, then verify the appended pending node
+# with `agent-stack status`. At most the racing tick skips once; the next tick
+# takes a fresh read and dispatches eligible work.
 
 # 2. Supervise: run the reconcile loop in-process until terminal (PRIMARY PATH).
 #    supervise replaces the old `while true; reconcile; sleep 30` bash loop. It
@@ -374,7 +368,15 @@ stack state, and — driven by the stack's
 GitHub on a persistent block and runs fail-open cleanup. A blocked stack is not
 terminal for `supervise`: it keeps ticking (and escalating) so a manual fix is
 picked up automatically. SIGTERM/SIGINT triggers a graceful shutdown that lets
-the in-flight tick finish and write valid, resumable state.
+the in-flight tick finish and write valid, resumable state, then releases both
+the per-tick reconcile lock and the daemon supervise lock before exiting.
+
+Every tick (`reconcile`, `final-validate`, or `supervise`) owns a non-blocking
+per-stack `reconcile` lock for the entire read → side effects → write sequence.
+An overlapping command fails fast with structured code `stack_conflict` and a
+hint to retry after the current tick. This is expected contention; it prevents
+duplicate worker starts and child-PR merges. Commands for other stack IDs are
+unaffected.
 
 Flags: `-interval` (base tick, default 30s), `-jitter` (max added jitter,
 default 5s), `-max-ticks` (bound the run; 0 = until terminal or signal).
@@ -408,7 +410,8 @@ the primary liveness evidence. Restart only after status reports
 not restart merely because `pgrep` missed a renamed, wrapped, or containerized
 process. `heartbeat_tick` should advance across successful polls. The durable
 `conflict_skips` and `soft_continues` counters explain handled concurrency and
-transient-deadline events without declaring the daemon dead.
+transient-deadline events without declaring the daemon dead. A handled CAS race
+also stamps `last_conflict_skip_at` and appends a `conflict_skip` audit event.
 
 #### Reading `supervise.log`
 

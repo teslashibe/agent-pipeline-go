@@ -33,8 +33,9 @@ func (s *IssueStackDiskStore) acquireLock(id string) (func(), error) {
 }
 
 // TryAcquireExclusive takes a non-blocking exclusive flock on
-// `{id}.{purpose}.lock` (separate from the write CAS lock) so only one
-// long-running supervise daemon can own a stack at a time (#233). On
+// `{id}.{purpose}.lock` (separate from the write CAS lock) so only one owner of
+// a purpose (for example a reconcile tick or supervise daemon) can own a stack.
+// On
 // EWOULDBLOCK/EAGAIN it returns a clear error; success returns an unlock
 // closure the caller must defer.
 func (s *IssueStackDiskStore) TryAcquireExclusive(id, purpose string) (func(), error) {
@@ -57,7 +58,7 @@ func (s *IssueStackDiskStore) TryAcquireExclusive(id, purpose string) (func(), e
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
-			return func() {}, fmt.Errorf("supervise lock held for stack %q (another supervise instance is already running)", id)
+			return func() {}, fmt.Errorf("%w: %s lock held for stack %q; let the current owner finish and retry", ErrIssueStackLockHeld, purpose, id)
 		}
 		return func() {}, err
 	}

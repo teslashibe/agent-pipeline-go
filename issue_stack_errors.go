@@ -24,6 +24,11 @@ const (
 // newer state (#211). Callers detect it with errors.Is.
 var ErrIssueStackVersionConflict = errors.New("issue stack state changed underneath this write")
 
+// ErrIssueStackLockHeld is returned when a non-blocking per-stack ownership
+// lock cannot be acquired. Reconcile uses it to fail before any worker, merge,
+// or other tick side effect can run.
+var ErrIssueStackLockHeld = errors.New("issue stack exclusive lock is already held")
+
 type IssueStackError struct {
 	Code    IssueStackErrorCode
 	Message string
@@ -94,7 +99,7 @@ func IssueStackErrorHint(code IssueStackErrorCode, message string) string {
 	case IssueStackErrorCancelled:
 		return "This stack is already cancelled. Start a new stack with `agent-stack submit`, or inspect it with `agent-stack status`."
 	case IssueStackErrorConflict:
-		return "The stack state changed underneath this write (a supervisor tick or another command wrote concurrently). Re-read with `agent-stack status` and retry. If a supervisor is running, extend is safest with the supervisor stopped; verify the node count afterward."
+		return "Another reconcile tick owns this stack, or the stack changed during this operation. Let the current tick finish, re-read with `agent-stack status`, and retry. `agent-stack extend` remains safe while supervise is running."
 	case IssueStackErrorInternal:
 		return internalFailureHint(message)
 	default:
