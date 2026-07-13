@@ -277,7 +277,7 @@ integration PRs.
 |---|---|
 | `submit` (alias `start`) | Register an issue/DAG + feature branch; write durable state. `-force` to overwrite a live stack. |
 | `extend` | Append pending nodes/edges to an already-running stack. Safe during live supervision — stack writes use optimistic concurrency (version CAS + advisory lock), so a stale supervisor tick can't clobber the appended node; it fails loudly with `stack_conflict` and retries/skips instead (#211). Until CAS is confirmed in your environment, the safe procedure is: stop `supervise`, `extend`, verify with `status`, resume. |
-| `supervise` | **Primary path.** Run the reconcile loop as a daemon (`-interval`, `-jitter`, heartbeat, GitHub escalation, graceful shutdown). |
+| `supervise` | **Primary path.** Run the reconcile loop as a daemon (`-interval`, `-jitter`, heartbeat, GitHub escalation, graceful shutdown). Add `--respawn` for the first-party watchdog: unexpected non-terminal exits restart with jittered exponential backoff, while `completed`/`failed`/`cancelled` stop it. |
 | `reconcile` | Advance the stack exactly one supervisor tick. |
 | `status` | Read-only stack status (JSON). |
 | `recover` | Read-only recovery guidance for blocked / manual-review / stale nodes. |

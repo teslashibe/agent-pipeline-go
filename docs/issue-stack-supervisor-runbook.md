@@ -62,8 +62,9 @@ agent-stack extend \
 #    escalates to GitHub when the stack stays blocked (supervisor.escalation),
 #    runs fail-open cleanup (supervisor.cleanup), shuts down cleanly on SIGTERM,
 #    and exits with a terminal-status exit code (0 completed, 1 failed,
-#    2 blocked, 3 cancelled).
-agent-stack supervise -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+#    2 blocked, 3 cancelled). --respawn adds the first-party watchdog for
+#    unattended operation; no shell while-loop is needed.
+agent-stack supervise --respawn -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
 
 # 2b. For a single manual tick (debugging / -once stepping), reconcile still works:
 agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
@@ -355,6 +356,7 @@ Supervise (primary path — the in-process reconcile loop):
 
 ```bash
 bin/agent-stack supervise \
+  --respawn \
   -state-dir "$AGENT_STATE_DIR/stacks" \
   -stack-id <stack-id>
 ```
@@ -378,8 +380,27 @@ hint to retry after the current tick. This is expected contention; it prevents
 duplicate worker starts and child-PR merges. Commands for other stack IDs are
 unaffected.
 
+`--respawn` runs a parent watchdog around that worker. If the child exits while
+persisted status is still `pending`, `running`, `validating`, or `blocked`, the
+watchdog restarts it with jittered exponential backoff (1s initial, capped at
+1m). A newly advanced `heartbeat_tick` / `heartbeat_at` resets the backoff,
+because the previous child demonstrated progress. Persisted `completed`,
+`failed`, or `cancelled` status stops the watchdog; child exit code alone never
+decides whether to restart. SIGTERM/SIGINT is forwarded to the active child and
+suppresses respawn.
+
+While running, the watchdog owns
+`$state-dir/<sanitized-stack-id>.supervise.pid`. It writes the file atomically,
+keeps it across worker restarts, and removes it on a handled clean exit. The
+separate advisory watchdog lock is authoritative if a SIGKILL leaves a stale PID
+file. Every watchdog and worker start logs `build_version`, `vcs_revision`,
+`vcs_time`, and `vcs_modified` from the Go build metadata.
+
 Flags: `-interval` (base tick, default 30s), `-jitter` (max added jitter,
-default 5s), `-max-ticks` (bound the run; 0 = until terminal or signal).
+default 5s), `-max-ticks` (bound the worker; 0 = until terminal or signal),
+`--respawn`, `-respawn-backoff` (default 1s), and `-respawn-max-backoff`
+(default 1m). The watchdog does not recover from host reboot, watchdog SIGKILL,
+or machine failure; launchd/systemd templates remain separate host-level work.
 
 #### Supervisor liveness contract
 
