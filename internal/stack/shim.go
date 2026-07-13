@@ -216,6 +216,7 @@ var (
 	GitRevParse                       = pipeline.GitRevParse
 	GitStatusShort                    = pipeline.GitStatusShort
 	ResetHard                         = pipeline.ResetHard
+	ResetRemoteBranchForRegeneration  = pipeline.ResetRemoteBranchForRegeneration
 	MergeTreeConflicts                = pipeline.MergeTreeConflicts
 	InsertIssueStackFinalFollowUp     = pipeline.InsertIssueStackFinalFollowUp
 	IssueStackNodeID                  = pipeline.IssueStackNodeID

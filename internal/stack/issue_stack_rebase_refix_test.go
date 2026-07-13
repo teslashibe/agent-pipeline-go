@@ -77,6 +77,46 @@ func TestParseIssueStackPREvidencePopulatesMergeStateStatus(t *testing.T) {
 	}
 }
 
+func TestSupervisorRetriesRecurringConflictingChildPR(t *testing.T) {
+	now := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
+	stubGitRunRecording(t)
+	stack := issueStackSupervisorFixture(t, now)
+	operatorMergeGateNode(t, stack, "branch is stale or behind base", 11, now)
+	node := issueStackNodeByID(stack, "teslashibe/agent-pipeline-go#88")
+	if node == nil {
+		t.Fatal("missing fixture node")
+	}
+	node.MergeState = issueStackMergeStateConflicting
+	node.RebaseRefixAttempts = 1
+	priorKey := auditKey(IssueStackAuditChildPRRefresh, node.ID, node.PipelineID, issueStackMergeStateConflicting)
+	stack.AppendAudit(IssueStackAuditChildPRRefresh, node.ID, "", node.Status, priorKey+" prior recovery", now.Add(-time.Minute))
+
+	worktree := t.TempDir()
+	states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": {
+			ID: "pipe-88", Repo: "teslashibe/agent-pipeline-go", Issue: 88, Status: PipelineStatusCompleted,
+			Stage: "done", WorktreePath: worktree, Branch: "agent-codex-88-1", UpdatedAt: now,
+		},
+	}}
+	workers := &fakeIssueStackWorkerStarter{}
+	supervisor := issueStackSupervisorForTest(newMemoryIssueStackStore(stack), states, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+	supervisor.WorkerStarter = workers
+	report := &SupervisorReport{}
+
+	if err := supervisor.refreshStuckChildPRs(context.Background(), context.Background(), stack, report, now); err != nil {
+		t.Fatalf("refreshStuckChildPRs: %v", err)
+	}
+	if len(workers.calls) != 1 || workers.calls[0].pipelineID != "pipe-88" || !workers.calls[0].resume {
+		t.Fatalf("worker resume calls = %#v, want one second recovery", workers.calls)
+	}
+	if node.RebaseRefixAttempts != 2 {
+		t.Fatalf("RebaseRefixAttempts = %d, want 2", node.RebaseRefixAttempts)
+	}
+	if node.MergeState != "" {
+		t.Fatalf("merge_state = %q, want cleared after retry", node.MergeState)
+	}
+}
+
 // AC 1 / AC 5: a running node whose child PR is DIRTY has its merge gate
 // classified as conflicting; the operator picks rebase_and_refix, which resets
 // the node's worktree to the feature-branch head and re-runs the fix stage
@@ -120,6 +160,9 @@ func TestIssueStackOperatorActModeRebaseAndRefixesConflictingChildPR(t *testing.
 	if !rec.ran("reset --hard") {
 		t.Fatalf("expected git reset --hard during rebase-and-refix, calls=%#v", rec.calls)
 	}
+	if !rec.ran("commit --allow-empty") || !rec.ran("push --force-with-lease") {
+		t.Fatalf("expected regeneration marker force-push, calls=%#v", rec.calls)
+	}
 	if len(ws.calls) != 1 || ws.calls[0].pipelineID != "pipe-88" || !ws.calls[0].resume {
 		t.Fatalf("worker resume calls = %#v, want one resume of pipe-88", ws.calls)
 	}
@@ -133,8 +176,8 @@ func TestIssueStackOperatorActModeRebaseAndRefixesConflictingChildPR(t *testing.
 	if node.MergeState != "" {
 		t.Fatalf("merge_state = %q, want cleared after recovery", node.MergeState)
 	}
-	if st := states.states["pipe-88"]; st == nil || st.Status != PipelineStatusRunning || st.Stage != "fix" {
-		t.Fatalf("pipeline state = %#v, want running/fix", st)
+	if st := states.states["pipe-88"]; st == nil || st.Status != PipelineStatusRunning || st.Stage != "code" || !st.RegenerateCode || st.Iteration != 0 {
+		t.Fatalf("pipeline state = %#v, want running/code regeneration", st)
 	}
 	audit := operatorAuditFor(result.State, IssueStackAuditOperator, "teslashibe/agent-pipeline-go#88")
 	if audit == nil || audit.Actor != IssueStackActorOperator {

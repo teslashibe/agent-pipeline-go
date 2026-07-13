@@ -14,7 +14,7 @@ import (
 // merges into the feature branch (#206). A merely-behind PR self-heals with the
 // existing fast-forward / update-branch path; a conflicting PR needs its change
 // regenerated on the merged base, so the supervisor resets the node's worktree
-// to the feature-branch head and re-runs the fix stage (the agent regenerates
+// to the feature-branch head and re-runs the code stage (the agent regenerates
 // the change), pushes, and the PR returns to a mergeable state. The mechanism is
 // regeneration via the agent — not a textual union merge in the supervisor.
 
@@ -143,7 +143,11 @@ func (s IssueStackSupervisor) refreshStuckChildPRs(ctx, parentCtx context.Contex
 		if strings.TrimSpace(node.BlockingReason) == "" || dependencyBlockedReason(node.BlockingReason) {
 			continue
 		}
-		key := auditKey(IssueStackAuditChildPRRefresh, node.ID, node.PipelineID, state)
+		keyParts := []string{state}
+		if state == issueStackMergeStateConflicting {
+			keyParts = append(keyParts, fmt.Sprintf("attempt:%d", node.RebaseRefixAttempts+1))
+		}
+		key := auditKey(append([]string{IssueStackAuditChildPRRefresh, node.ID, node.PipelineID}, keyParts...)...)
 		if s.hasAudit(stack, IssueStackAuditChildPRRefresh, node.ID, key) {
 			continue
 		}
@@ -183,7 +187,7 @@ func (s IssueStackSupervisor) refreshStuckChildPRs(ctx, parentCtx context.Contex
 }
 
 // rebaseAndRefix resets the node's worktree to the current feature-branch head
-// and re-runs the fix stage so the agent regenerates the node's change on the
+// and re-runs the code stage so the agent regenerates the node's change on the
 // merged base, then pushes (via the worker). It is the deterministic mechanic
 // behind the rebase_and_refix operator action; the caller owns the retry cap,
 // node status, and audit. It returns an error (routed to escalation) when the
@@ -220,13 +224,22 @@ func (s IssueStackSupervisor) rebaseAndRefix(ctx context.Context, stack *IssueSt
 	if err := FetchBranchRefs(ctx, worktree, branch, base); err != nil {
 		return err
 	}
-	// Reset the node's branch to the merged feature-branch head so the fix stage
+	// Reset the node's branch to the merged feature-branch head so the code stage
 	// regenerates the change on top of the sibling's already-merged edits.
 	if err := ResetHard(ctx, worktree, "refs/remotes/origin/"+base); err != nil {
 		return err
 	}
+	if err := ResetRemoteBranchForRegeneration(ctx, worktree, branch); err != nil {
+		return err
+	}
 	st.Status = PipelineStatusRunning
-	st.Stage = "fix"
+	st.Stage = "code"
+	st.RegenerateCode = true
+	st.Iteration = 0
+	st.Review = nil
+	st.Checks = nil
+	st.Approval = nil
+	st.MergeEligibility = nil
 	st.Error = ""
 	st.EndedAt = nil
 	st.WorkerPID = 0
@@ -237,7 +250,7 @@ func (s IssueStackSupervisor) rebaseAndRefix(ctx context.Context, stack *IssueSt
 	}
 	if err := s.WorkerStarter.StartWorker(ctx, node.PipelineID, true); err != nil {
 		st.Status = PipelineStatusFailed
-		st.Stage = "fix"
+		st.Stage = "code"
 		st.Error = "rebase-and-refix reset succeeded but worker resume failed: " + err.Error()
 		st.WorkerPID = 0
 		st.UpdatedAt = now

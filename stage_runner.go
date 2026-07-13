@@ -339,7 +339,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 
 	// ---- Step 4: code agent — skip if branch already has commits --------
 	codeDone := false
-	if state.Branch != "" {
+	if state.Branch != "" && !state.RegenerateCode {
 		if has, _ := branchHasCommitsWithRetry(ctx, gh, store, cfg, state, wt, "code", issue); has {
 			codeDone = true
 			log.Printf("pipeline %s: resuming past code stage (branch already has commits)", state.ID)
@@ -367,6 +367,12 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	if err := ensureRemoteBranchReady(ctx, gh, store, cfg, state, wt, "code", issue); err != nil {
 		fail("code", err.Error())
 		return
+	}
+	if state.RegenerateCode {
+		store.mu.Lock()
+		state.RegenerateCode = false
+		store.mu.Unlock()
+		persist()
 	}
 	setStage("review")
 

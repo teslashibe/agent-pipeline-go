@@ -24,20 +24,21 @@ type (
 
 // Worktree / git helpers.
 var (
-	CreateWorktree         = gitops.CreateWorktree
-	ListWorktrees          = gitops.ListWorktrees
-	ListLocalBranches      = gitops.ListLocalBranches
-	MergedBranches         = gitops.MergedBranches
-	CurrentBranch          = gitops.CurrentBranch
-	GitStatusShort         = gitops.GitStatusShort
-	GitRevParse            = gitops.GitRevParse
-	FetchBranchRefs        = gitops.FetchBranchRefs
-	ResetHard              = gitops.ResetHard
-	MergeTreeConflicts     = gitops.MergeTreeConflicts
-	LocalBranchExists      = gitops.LocalBranchExists
-	HasLocalChanges        = gitops.HasLocalChanges
-	CommitAndPush          = gitops.CommitAndPush
-	parseWorktreePorcelain = gitops.ParseWorktreePorcelain
+	CreateWorktree                   = gitops.CreateWorktree
+	ListWorktrees                    = gitops.ListWorktrees
+	ListLocalBranches                = gitops.ListLocalBranches
+	MergedBranches                   = gitops.MergedBranches
+	CurrentBranch                    = gitops.CurrentBranch
+	GitStatusShort                   = gitops.GitStatusShort
+	GitRevParse                      = gitops.GitRevParse
+	FetchBranchRefs                  = gitops.FetchBranchRefs
+	ResetHard                        = gitops.ResetHard
+	ResetRemoteBranchForRegeneration = gitops.ResetRemoteBranchForRegeneration
+	MergeTreeConflicts               = gitops.MergeTreeConflicts
+	LocalBranchExists                = gitops.LocalBranchExists
+	HasLocalChanges                  = gitops.HasLocalChanges
+	CommitAndPush                    = gitops.CommitAndPush
+	parseWorktreePorcelain           = gitops.ParseWorktreePorcelain
 )
 
 // Worker-process helpers.
