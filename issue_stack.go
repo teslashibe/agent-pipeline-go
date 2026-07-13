@@ -129,6 +129,19 @@ type IssueStack struct {
 	// the end of every reconcile tick. It lets an operator (and the daemon)
 	// observe liveness without parsing logs.
 	LastReconcileAt *time.Time `json:"last_reconcile_at,omitempty"`
+	// HeartbeatAt/HeartbeatTick are stamped only by the lock-owning `supervise`
+	// process after a successful tick. The cadence fields let a separate status
+	// process derive liveness even when supervise uses non-default flags.
+	HeartbeatAt              *time.Time `json:"heartbeat_at,omitempty"`
+	HeartbeatTick            uint64     `json:"heartbeat_tick"`
+	SupervisePID             int        `json:"supervise_pid"`
+	SuperviseIntervalSeconds float64    `json:"supervise_interval_seconds,omitempty"`
+	SuperviseJitterSeconds   float64    `json:"supervise_jitter_seconds,omitempty"`
+	// ConflictSkips and SoftContinues are durable resilience counters. Their
+	// taxonomy is intentionally small here; later hardening tickets may add
+	// more detailed classifications without changing this status contract.
+	ConflictSkips uint64 `json:"conflict_skips"`
+	SoftContinues uint64 `json:"soft_continues"`
 	// Escalation tracks blocked-tick counting and outward GitHub escalation
 	// state. It is persisted so deduplication survives process restarts.
 	Escalation *IssueStackEscalationState `json:"escalation,omitempty"`
