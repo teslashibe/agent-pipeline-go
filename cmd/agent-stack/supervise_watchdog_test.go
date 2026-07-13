@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -27,6 +28,124 @@ type fakeSuperviseChild struct {
 type watchdogSmokeStackService struct {
 	*sequenceStackService
 	store *pipeline.IssueStackDiskStore
+}
+
+// daemonSupervisorService makes the CLI daemon drive a real stack supervisor.
+// It deliberately embeds the normal test service for the unrelated command
+// methods, but Reconcile is the production supervisor boundary under test.
+type daemonSupervisorService struct {
+	*sequenceStackService
+	supervisor stack.IssueStackSupervisor
+}
+
+func (s *daemonSupervisorService) Reconcile(ctx context.Context, id string) (stack.IssueStackReconcileResult, error) {
+	s.calls++
+	return s.supervisor.Reconcile(ctx, id)
+}
+
+type daemonSmokeBranchManager struct {
+	errs  []error
+	calls int
+}
+
+func (f *daemonSmokeBranchManager) EnsureFeatureBranch(_ context.Context, _, _, _ string) error {
+	index := f.calls
+	f.calls++
+	if index < len(f.errs) {
+		return f.errs[index]
+	}
+	return nil
+}
+
+type daemonSmokeGitHub struct {
+	evidenceErrs  []error
+	evidenceCalls int
+	evidence      *stack.IssueStackPREvidence
+}
+
+func (f *daemonSmokeGitHub) CreateIssue(context.Context, string, string, string, []string) (*stack.Issue, error) {
+	return nil, nil
+}
+func (f *daemonSmokeGitHub) FindIssueByBodySignature(context.Context, string, string) (*stack.Issue, error) {
+	return nil, nil
+}
+func (f *daemonSmokeGitHub) GetPullRequestEvidence(_ context.Context, _ string, _ int) (*stack.IssueStackPREvidence, error) {
+	index := f.evidenceCalls
+	f.evidenceCalls++
+	if index < len(f.evidenceErrs) && f.evidenceErrs[index] != nil {
+		return nil, f.evidenceErrs[index]
+	}
+	return f.evidence, nil
+}
+func (f *daemonSmokeGitHub) MergePullRequest(context.Context, string, int, string) (*stack.IssueStackMergeEvidence, error) {
+	return &stack.IssueStackMergeEvidence{Merged: true}, nil
+}
+func (f *daemonSmokeGitHub) UpdatePullRequestBranch(context.Context, string, int) error { return nil }
+func (f *daemonSmokeGitHub) CommentIssue(context.Context, string, int, string) error    { return nil }
+func (f *daemonSmokeGitHub) CommentPR(context.Context, string, int, string) error       { return nil }
+func (f *daemonSmokeGitHub) CloseIssue(context.Context, string, int, string) error      { return nil }
+func (f *daemonSmokeGitHub) DeleteRemoteBranch(context.Context, string, string) error   { return nil }
+func (f *daemonSmokeGitHub) CompareBranch(context.Context, string, string, string) (*stack.BranchCompare, error) {
+	return &stack.BranchCompare{}, nil
+}
+
+type daemonSmokeWorkerStarter struct{}
+
+func (daemonSmokeWorkerStarter) StartWorker(context.Context, string, bool) error { return nil }
+
+type daemonSmokeFinalValidator struct{}
+
+func (daemonSmokeFinalValidator) ReconcileFinalValidation(context.Context, *stack.IssueStack, *stack.SupervisorReport, time.Time) error {
+	return nil
+}
+
+// newDaemonGHOpsSmoke creates a disk-backed stack containing a live node. The
+// command-level test then runs its real reconcile engine through supervise,
+// rather than calling IssueStackSupervisor.Reconcile directly.
+func newDaemonGHOpsSmoke(t *testing.T, dir, id string, branch *daemonSmokeBranchManager, gh *daemonSmokeGitHub, completedPipeline bool) *daemonSupervisorService {
+	t.Helper()
+	now := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
+	state, err := pipeline.NewIssueStack(pipeline.IssueStackCreateInput{
+		StackID: id, Repo: "owner/repo", BaseBranch: "main", FeatureBranch: "feature/smoke",
+		Nodes: []pipeline.IssueStackNodeInput{{IssueRef: "owner/repo#246"}},
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pipeline.SetIssueStackNodeStatus(state, "owner/repo#246", pipeline.IssueStackNodeUpdate{
+		Status: pipeline.IssueStackNodeRunning, PipelineID: "pipe-246", PRNumber: 246,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	stackStore := pipeline.NewIssueStackDiskStoreAt(dir)
+	if err := stackStore.WriteState(state); err != nil {
+		t.Fatal(err)
+	}
+	pipelineStore := pipeline.NewDiskStoreAt(filepath.Join(dir, "pipelines"))
+	if err := pipelineStore.EnsureDir(); err != nil {
+		t.Fatal(err)
+	}
+	pipelineStatus := pipeline.PipelineStatusRunning
+	if completedPipeline {
+		pipelineStatus = pipeline.PipelineStatusCompleted
+	}
+	if err := pipelineStore.WriteState(&pipeline.PipelineState{
+		ID: "pipe-246", Repo: "owner/repo", Issue: 246, Status: pipelineStatus, Stage: "code",
+		PRNumber: 246, Review: &pipeline.ReviewVerdict{AllMet: true},
+		Checks:   &pipeline.PipelineCheckSummary{Passed: true, Status: "passed"},
+		Approval: &pipeline.PipelineApprovalState{Status: pipeline.PipelineApprovalApproved},
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	return &daemonSupervisorService{
+		sequenceStackService: &sequenceStackService{},
+		supervisor: stack.IssueStackSupervisor{
+			Store: stackStore, BranchManager: branch, GitHub: gh, PipelineStore: pipelineStore,
+			Starter:       pipeline.PipelineStarterFunc(func(context.Context, pipeline.PipelineConfig) (string, error) { return "", nil }),
+			WorkerStarter: daemonSmokeWorkerStarter{}, FinalValidator: daemonSmokeFinalValidator{}, Now: func() time.Time { return now },
+			WorkerAlive: func(int) bool { return true },
+		},
+	}
 }
 
 func (s *watchdogSmokeStackService) Reconcile(_ context.Context, id string) (stack.IssueStackReconcileResult, error) {
@@ -183,7 +302,11 @@ func TestSupervisorResilienceSmokeKillSupervise(t *testing.T) {
 	store := pipeline.NewIssueStackDiskStoreAt(dir)
 	writeWatchdogState(t, store, id, pipeline.IssueStackStatusRunning, 0)
 
-	const backoff = 100 * time.Millisecond
+	// A generous backoff keeps the real-process smoke reliable under CI load,
+	// while the deadline below still enforces a single restart window rather
+	// than accepting an unbounded eventual recovery.
+	const backoff = 600 * time.Millisecond
+	const schedulingAllowance = 300 * time.Millisecond
 	superviseExecutable = func() (string, error) { return os.Args[0], nil }
 	superviseRespawnRandFloat = func() float64 { return 0.5 }
 	launched := make(chan int, 4)
@@ -253,16 +376,19 @@ func TestSupervisorResilienceSmokeKillSupervise(t *testing.T) {
 	if err := syscall.Kill(firstPID, syscall.SIGKILL); err != nil {
 		t.Fatalf("kill first supervise worker: %v", err)
 	}
-	secondPID := waitPID("replacement", time.Second)
+	secondPID := waitPID("replacement", backoff+schedulingAllowance)
 	if secondPID == firstPID {
 		t.Fatalf("watchdog reused killed pid %d", firstPID)
 	}
-	if elapsed := time.Since(killedAt); elapsed > time.Second {
-		t.Fatalf("replacement launch took %s, want one %s backoff window (plus CI scheduling allowance)", elapsed, backoff)
-	}
-	waitState("replacement heartbeat", 2*time.Second, func(state *pipeline.IssueStack) bool {
+	second := waitState("replacement heartbeat", backoff+schedulingAllowance, func(state *pipeline.IssueStack) bool {
 		return state.SupervisePID == secondPID && state.HeartbeatTick > first.HeartbeatTick
 	})
+	if elapsed := time.Since(killedAt); elapsed > backoff+schedulingAllowance {
+		t.Fatalf("replacement heartbeat took %s, want one %s restart-backoff window (+ %s scheduling allowance)", elapsed, backoff, schedulingAllowance)
+	}
+	if second.HeartbeatTick <= first.HeartbeatTick {
+		t.Fatalf("replacement heartbeat tick=%d, want > %d", second.HeartbeatTick, first.HeartbeatTick)
+	}
 
 	for attempt := 0; attempt < 50; attempt++ {
 		state, ok := store.ReadState(id)
@@ -287,6 +413,62 @@ func TestSupervisorResilienceSmokeKillSupervise(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("watchdog did not stop after completed state")
+	}
+}
+
+// TestSupervisorResilienceSmokeDaemonContinuesAfterKilledGHOps is AC2's
+// daemon-level smoke. Each subtest runs the actual supervise loop against the
+// real stack supervisor, with a running stack member and a one-shot `gh`
+// SIGKILL at the named production boundary. A later daemon tick must recover.
+func TestSupervisorResilienceSmokeDaemonContinuesAfterKilledGHOps(t *testing.T) {
+	withNoSleep(t)
+	for _, tc := range []struct {
+		name              string
+		completedPipeline bool
+		configure         func(*daemonSmokeBranchManager, *daemonSmokeGitHub)
+		calls             func(*daemonSmokeBranchManager, *daemonSmokeGitHub) int
+	}{
+		{
+			name: "ensure_feature_branch", configure: func(branch *daemonSmokeBranchManager, _ *daemonSmokeGitHub) {
+				branch.errs = []error{errors.New("gh api: signal: killed")}
+			}, calls: func(branch *daemonSmokeBranchManager, _ *daemonSmokeGitHub) int { return branch.calls },
+		},
+		{
+			name: "get_pull_request_evidence", completedPipeline: true, configure: func(_ *daemonSmokeBranchManager, gh *daemonSmokeGitHub) {
+				gh.evidenceErrs = []error{errors.New("gh pr view: signal: killed")}
+			}, calls: func(_ *daemonSmokeBranchManager, gh *daemonSmokeGitHub) int { return gh.evidenceCalls },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			id := "supervisor-resilience-" + tc.name
+			branch := &daemonSmokeBranchManager{}
+			gh := &daemonSmokeGitHub{evidence: &stack.IssueStackPREvidence{
+				Number: 246, BaseBranch: "feature/smoke", CIStatus: "passed", LocalVerificationStatus: "passed",
+				LinkedIssue: 246, ReviewPresent: true, ReviewAllMet: true, BranchFresh: true, Approved: true,
+			}}
+			tc.configure(branch, gh)
+			service := newDaemonGHOpsSmoke(t, dir, id, branch, gh, tc.completedPipeline)
+
+			var stdout, stderr bytes.Buffer
+			code := runSupervise(context.Background(), []string{
+				"-state-dir", dir, "-stack-id", id, "-interval", "1ms", "-jitter", "0", "-max-ticks", "2",
+			}, &stdout, &stderr, func(string) stackService { return service })
+			if code != 0 {
+				persisted, _ := pipeline.NewIssueStackDiskStoreAt(dir).ReadState(id)
+				t.Fatalf("supervise exit=%d stdout=%s stderr=%s state=%#v", code, stdout.String(), stderr.String(), persisted)
+			}
+			if service.calls != 2 || tc.calls(branch, gh) < 2 {
+				t.Fatalf("daemon did not continue to a recovery tick: reconcile=%d gh calls=%d stdout=%s", service.calls, tc.calls(branch, gh), stdout.String())
+			}
+			persisted, ok := pipeline.NewIssueStackDiskStoreAt(dir).ReadState(id)
+			if !ok || persisted == nil {
+				t.Fatal("persisted stack state missing")
+			}
+			if persisted.Status == pipeline.IssueStackStatusBlocked || persisted.SoftDefer != nil || persisted.HeartbeatTick != 2 {
+				t.Fatalf("killed gh operation did not recover while supervise was ticking: %#v", persisted)
+			}
+		})
 	}
 }
 

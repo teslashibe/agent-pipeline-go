@@ -147,10 +147,12 @@ go test ./cmd/agent-stack ./internal/stack \
 
 The watchdog smoke starts a real supervise worker subprocess, kills it with
 `SIGKILL`, and requires the replacement worker to advance the persisted
-heartbeat after one restart backoff. The stack smokes inject `signal: killed`
-once into `EnsureFeatureBranch` and `GetPullRequestEvidence`, then verify a
-later tick resumes without a durable block. The negative cases inject auth and
-invalid-configuration errors and require the stack or node to remain blocked.
+heartbeat within one configured restart-backoff window. The stack smokes run
+the actual `supervise` loop around a disk-backed running stack, inject
+`signal: killed` once into `EnsureFeatureBranch` and
+`GetPullRequestEvidence`, then verify the daemon reaches a later tick without
+a durable block. The negative cases inject auth and invalid-configuration
+errors and require the stack or node to remain blocked.
 
 These tests use disk-backed state plus fake GitHub/provider boundaries and are
 also included in CI's normal `go test ./...` step. The subprocess smoke is
