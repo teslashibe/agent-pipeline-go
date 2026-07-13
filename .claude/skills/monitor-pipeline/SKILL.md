@@ -21,9 +21,9 @@ Do not rely only on a background poller. Stay active in the chat:
 
 Use the current run's state directory and stack IDs. For each poll, check:
 
-- stack status via `agent-stack status`
+- stack status and top-level heartbeat fields via `agent-stack status`
 - pipeline JSON state files
-- worker processes (`agent-mcp-worker`, provider CLI process)
+- worker processes (`agent-mcp-worker`, provider CLI process) as diagnostics
 - PR status/checks if a PR exists
 - worktree cleanliness / active changes if no PR exists
 
@@ -44,6 +44,18 @@ PY
 pgrep -fl 'agent-mcp-worker|claude|codex|gemini|opencode' || true
 ```
 
+Read `heartbeat_age_seconds`, `heartbeat_stale_after_seconds`, and
+`heartbeat_stale` from the top level of the status result. A fresh heartbeat is
+the primary supervisor-liveness signal; `heartbeat_tick` should advance across
+successful ticks. A `null` stale value means liveness is unknown because the
+daemon has not published enough cadence data. Process listings and persisted
+PIDs are only supporting evidence and must not override a fresh heartbeat.
+
+Unattended stacks should run `agent-stack supervise --respawn`. Its first-party
+watchdog restarts unexpected supervise-worker exits while persisted state is
+still actionable, so routine monitoring does not manually stop and restart the
+daemon.
+
 ## Status Updates
 
 Keep updates short and specific:
@@ -52,13 +64,15 @@ Keep updates short and specific:
 - stage (`plan`, `code`, `review`, `fix`, `done`)
 - CI state if available
 - whether intervention is needed
+- heartbeat state (`fresh`, `stale`, or `unknown`)
 - next poll timing
 
 ## Intervene, Do Not Just Observe
 
-If any of these happen, act:
+If any of these happen, investigate and take the scoped recovery action:
 
-- worker is idle/stalled with no child process and no worktree changes
+- `heartbeat_stale` is true (inspect the supervise log, watchdog PID file, and
+  ownership locks; relaunch only after confirming the old owner is gone)
 - review loop fails concrete ACs
 - CI fails
 - PR conflicts
@@ -67,6 +81,9 @@ If any of these happen, act:
 - dependency node is blocked by a completed/manual-merged parent
 
 Use normal repo safety rules: do not discard user changes, do not force-push/main, and keep manual fixes scoped.
+Do not treat a missing process-listing match as proof the supervisor is dead, and
+do not blindly terminate/restart it. The heartbeat contract and watchdog own the
+normal liveness/restart path.
 
 ## Cadence
 

@@ -36,7 +36,8 @@ For full operator commands and recovery detail, read
 - Use a unique feature branch that is not checked out by another worktree.
 - Keep stack child PRs targeting the stack feature branch, not `main`.
 - Run `agent-stack preflight` before any submit/reconcile (see Preflight).
-- Prefer `agent-stack supervise` for unattended runs: it runs the reconcile loop
+- Prefer `agent-stack supervise --respawn` for unattended runs: the first-party
+  watchdog restarts unexpected non-terminal worker exits, and supervise runs the reconcile loop
   in-process (jittered tick, heartbeat, GitHub escalation on a persistent block,
   fail-open cleanup, graceful SIGTERM shutdown, terminal-status exit codes) and
   replaces the old `while true; reconcile; sleep 30` bash loop. `reconcile`
@@ -214,18 +215,26 @@ child pipeline configs persist the auto-commit handoff fallback.
 2. Supervise (primary path): run the reconcile loop in-process until terminal.
 
    ```bash
-   bin/agent-stack supervise -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+   bin/agent-stack supervise --respawn -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
    ```
 
-   `supervise` ticks on a jittered interval, stamps a `last_reconcile_at`
-   heartbeat, escalates to GitHub on a persistent block, runs fail-open cleanup,
-   and exits with a status-mapped code (0 completed, 1 failed, 2 blocked,
-   3 cancelled). For a single manual tick, `reconcile` still works:
+   `supervise` ticks on a jittered interval, publishes `heartbeat_at` and a
+   monotonically increasing `heartbeat_tick`, escalates to GitHub on a
+   persistent block, runs fail-open cleanup, and exits with a status-mapped code
+   (0 completed, 1 failed, 2 blocked, 3 cancelled). The watchdog respawns an
+   unexpected exit while state remains actionable. For a single manual tick,
+   `reconcile` still works:
 
    ```bash
    bin/agent-stack reconcile -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
    bin/agent-stack status    -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
    ```
+
+   Status derives `heartbeat_age_seconds`, `heartbeat_stale_after_seconds`, and
+   `heartbeat_stale`; stale means age is strictly greater than
+   `(2 * interval) + jitter`. Treat a fresh heartbeat as primary liveness
+   evidence. Process/PID checks are diagnostic only. If stale, inspect logs and
+   ownership locks before relaunching so two watchdogs never compete.
 
 3. For each runnable node, confirm the child config exists under
    `AGENT_STATE_DIR`, start or resume `agent-mcp-worker -pipeline <pipeline-id>`,

@@ -15,7 +15,8 @@
 #     -depends teslashibe/smore#1701:teslashibe/smore#1700
 set -uo pipefail
 
-BIN_DIR="$HOME/teslashibe/agent-pipeline-go/bin"
+PIPELINE_SOURCE_DIR="${AGENT_PIPELINE_SOURCE_DIR:-$HOME/teslashibe/agent-pipeline-go}"
+BIN_DIR="$PIPELINE_SOURCE_DIR/bin"
 STACK="$BIN_DIR/agent-stack"
 WORKER="$BIN_DIR/agent-mcp-worker"
 
@@ -26,12 +27,38 @@ shift 5
 [ "${1:-}" = "--" ] && shift   # drop the -- separator; rest are submit issue/depends args
 SUBMIT_ARGS=("$@")
 
+# Build the exact checkout this run will use, then verify the watchdog contract
+# before creating any run state. AGENT_PIPELINE_SOURCE_DIR supports mirrors and
+# non-default checkout layouts without silently building a different tree.
+if [ ! -f "$PIPELINE_SOURCE_DIR/go.mod" ] || \
+   ! grep -q '^module github.com/teslashibe/agent-pipeline-go$' "$PIPELINE_SOURCE_DIR/go.mod"; then
+  echo "[new-run] ERROR: AGENT_PIPELINE_SOURCE_DIR is not an agent-pipeline-go checkout: $PIPELINE_SOURCE_DIR" >&2
+  exit 1
+fi
+mkdir -p "$BIN_DIR"
+echo "[new-run] building agent-stack and agent-mcp-worker from $PIPELINE_SOURCE_DIR ..."
+(
+  cd "$PIPELINE_SOURCE_DIR" || exit 1
+  go build -o "$STACK" ./cmd/agent-stack &&
+    go build -o "$WORKER" ./cmd/agent-mcp-worker
+) || { echo "[new-run] ERROR: binary build failed" >&2; exit 1; }
+if [ ! -x "$STACK" ] || [ ! -x "$WORKER" ]; then
+  echo "[new-run] ERROR: expected executable binaries at $STACK and $WORKER" >&2
+  exit 1
+fi
+if ! "$STACK" supervise -h 2>&1 | grep -q -- '--respawn'; then
+  echo "[new-run] ERROR: $STACK does not support supervise --respawn; update the checkout and retry" >&2
+  exit 1
+fi
+echo "[new-run] binaries verified (supervise --respawn available)"
+
 ROOT="$HOME/.agent-pipeline/$RUN_NAME"
 STACKS="$ROOT/stacks"; PIPES="$ROOT/pipelines"; WT="$ROOT/worktrees"
 mkdir -p "$STACKS" "$PIPES" "$WT"
 
 # --- env.sh: the mirrored defaults ---------------------------------------
 cat > "$ROOT/env.sh" <<EOF
+export AGENT_PIPELINE_SOURCE_DIR=$PIPELINE_SOURCE_DIR
 export AGENT_REPO_DIR=$REPO_DIR
 export AGENT_STATE_DIR=$PIPES
 export AGENT_WORKTREE_PARENT=$WT
@@ -78,13 +105,13 @@ set -uo pipefail
 source "$ROOT/env.sh"
 LOG="$ROOT/supervise.log"
 exec >>"\$LOG" 2>&1
-echo "[\$(date +%FT%T%z)] supervise start — claude/opus/high, 7 review iters, child auto-merge -> $FEATURE_BRANCH"
-"$STACK" supervise -state-dir "$STACKS" -stack-id "$STACK_ID" -interval 30s
-echo "[\$(date +%FT%T%z)] supervise exited code=\$?"
+echo "[\$(date +%FT%T%z)] supervise watchdog start — claude/opus/high, 7 review iters, child auto-merge -> $FEATURE_BRANCH"
+"$STACK" supervise --respawn -state-dir "$STACKS" -stack-id "$STACK_ID" -interval 30s
+echo "[\$(date +%FT%T%z)] supervise watchdog exited code=\$?"
 EOF
 chmod +x "$ROOT/run-supervise.sh"
 nohup bash "$ROOT/run-supervise.sh" >/dev/null 2>&1 &
-echo "[new-run] supervisor launched (pid $!) -> $ROOT/supervise.log"
+echo "[new-run] supervisor watchdog launched (pid $!) -> $ROOT/supervise.log"
 sleep 3
 echo "[new-run] first status:"
 "$STACK" status -state-dir "$STACKS" -stack-id "$STACK_ID" 2>/dev/null | python3 -c "import json,sys;s=json.load(sys.stdin)['state'];print('  stack',s['stack_id'],'status=',s['status'],'nodes=',len(s['nodes']))" 2>/dev/null || true
