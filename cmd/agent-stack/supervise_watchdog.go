@@ -56,15 +56,20 @@ type superviseWatchdogOptions struct {
 }
 
 func superviseRespawnRequested(args []string) bool {
+	// Keep this pre-parse dispatch aligned with flag.Bool: when an operator
+	// repeats the flag, the final occurrence wins. This matters because the
+	// parent must choose watchdog versus worker before either flag set parses
+	// the complete argument list.
+	requested := false
 	for _, arg := range args {
 		switch arg {
 		case "-respawn", "--respawn", "-respawn=true", "--respawn=true":
-			return true
+			requested = true
 		case "-respawn=false", "--respawn=false":
-			return false
+			requested = false
 		}
 	}
-	return false
+	return requested
 }
 
 func runSuperviseWatchdog(ctx context.Context, args []string, stdout, stderr io.Writer) int {

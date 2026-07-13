@@ -22,6 +22,15 @@ type fakeSuperviseChild struct {
 	signal func(os.Signal) error
 }
 
+func TestSuperviseRespawnRequestedHonorsFinalFlagValue(t *testing.T) {
+	if superviseRespawnRequested([]string{"-respawn=false", "--respawn"}) != true {
+		t.Fatal("final true respawn flag must select watchdog mode")
+	}
+	if superviseRespawnRequested([]string{"--respawn", "-respawn=false"}) != false {
+		t.Fatal("final false respawn flag must select worker mode")
+	}
+}
+
 func (c fakeSuperviseChild) Wait() error { return c.wait() }
 func (c fakeSuperviseChild) Signal(signal os.Signal) error {
 	if c.signal == nil {
