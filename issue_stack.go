@@ -143,6 +143,9 @@ type IssueStack struct {
 	// more detailed classifications without changing this status contract.
 	ConflictSkips uint64 `json:"conflict_skips"`
 	SoftContinues uint64 `json:"soft_continues"`
+	// SoftDefer tracks the current consecutive stack/daemon infrastructure
+	// defers. It is reset after a successful operation and survives restarts.
+	SoftDefer *IssueStackSoftDeferState `json:"soft_defer,omitempty"`
 	// LastConflictSkipAt identifies the most recent reconcile tick that declined
 	// to persist stale state after an out-of-band mutation (normally extend).
 	// ConflictSkips provides the durable count; the timestamp and audit event make
@@ -156,6 +159,13 @@ type IssueStack struct {
 	// backlog. It is persisted so the final PR body and audit can cite it and
 	// so the sweep runs exactly once.
 	Sweep *IssueStackSweepReport `json:"sweep,omitempty"`
+}
+
+type IssueStackSoftDeferState struct {
+	Consecutive int                       `json:"consecutive"`
+	Operation   string                    `json:"operation,omitempty"`
+	Class       SupervisorInfraErrorClass `json:"class,omitempty"`
+	Hint        string                    `json:"hint,omitempty"`
 }
 
 // IssueStackSweepReport is the outcome of the end-of-run follow-up sweep &
@@ -343,13 +353,14 @@ type IssueStackNode struct {
 	// GHOpsDeferAttempts counts consecutive transient GitHub evidence/merge
 	// deadlines deferred on this node. After the cap, the gate fails closed so
 	// unattended stacks cannot soft-loop forever (#230/#232 follow-up).
-	GHOpsDeferAttempts int        `json:"gh_ops_defer_attempts,omitempty"`
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
-	StartedAt          *time.Time `json:"started_at,omitempty"`
-	CompletedAt        *time.Time `json:"completed_at,omitempty"`
-	FinalFollowUp      bool       `json:"final_follow_up,omitempty"`
-	FinalFindingID     string     `json:"final_finding_id,omitempty"`
+	GHOpsDeferAttempts  int        `json:"gh_ops_defer_attempts,omitempty"`
+	GHOpsDeferOperation string     `json:"gh_ops_defer_operation,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+	StartedAt           *time.Time `json:"started_at,omitempty"`
+	CompletedAt         *time.Time `json:"completed_at,omitempty"`
+	FinalFollowUp       bool       `json:"final_follow_up,omitempty"`
+	FinalFindingID      string     `json:"final_finding_id,omitempty"`
 }
 
 type IssueStackFinalValidation struct {

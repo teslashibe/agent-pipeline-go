@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -185,6 +186,75 @@ func TestSupervisePersistsResilienceCounters(t *testing.T) {
 	persisted, _ = store.ReadState("stack-counters")
 	if persisted.ConflictSkips != 1 || persisted.HeartbeatTick != 1 {
 		t.Fatalf("conflict counters = conflict %d heartbeat %d, want 1/1", persisted.ConflictSkips, persisted.HeartbeatTick)
+	}
+}
+
+func TestSuperviseSoftContinuesTransientTaxonomyAndCaps(t *testing.T) {
+	transients := []error{
+		errors.New("worker: signal: killed"),
+		errors.New("worker: exit status 137"),
+		errors.New("HTTP 502 Bad Gateway"),
+		errors.New("HTTP 503 Service Unavailable"),
+		errors.New("HTTP 403: secondary rate limit"),
+		errors.New("fatal: Unable to create '.git/index.lock': File exists"),
+	}
+	for _, transient := range transients {
+		t.Run(transient.Error(), func(t *testing.T) {
+			withNoSleep(t)
+			dir := t.TempDir()
+			store := pipeline.NewIssueStackDiskStoreAt(dir)
+			now := time.Now()
+			if err := store.WriteState(&pipeline.IssueStack{StackID: "stack-soft", Repo: "owner/repo", Status: pipeline.IssueStackStatusRunning, CreatedAt: now, UpdatedAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			svc := &sequenceStackService{errors: []error{transient}, statuses: []string{pipeline.IssueStackStatusRunning}}
+			var stdout, stderr bytes.Buffer
+			if code := runSupervise(context.Background(), []string{"-state-dir", dir, "-stack-id", "stack-soft", "-max-ticks", "2"}, &stdout, &stderr, func(string) stackService { return svc }); code != 0 {
+				t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+			}
+			state, _ := store.ReadState("stack-soft")
+			if state.Status == pipeline.IssueStackStatusBlocked || state.SoftContinues != 1 || state.SoftDefer != nil {
+				t.Fatalf("state after recovery = %#v", state)
+			}
+		})
+	}
+
+	withNoSleep(t)
+	dir := t.TempDir()
+	store := pipeline.NewIssueStackDiskStoreAt(dir)
+	now := time.Now()
+	if err := store.WriteState(&pipeline.IssueStack{StackID: "stack-cap", Repo: "owner/repo", Status: pipeline.IssueStackStatusRunning, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	errs := make([]error, superviseSoftDeferMax)
+	for i := range errs {
+		errs[i] = errors.New("HTTP 503 Service Unavailable")
+	}
+	var stdout, stderr bytes.Buffer
+	code := runSupervise(context.Background(), []string{"-state-dir", dir, "-stack-id", "stack-cap", "-max-ticks", fmt.Sprint(superviseSoftDeferMax)}, &stdout, &stderr, func(string) stackService { return &sequenceStackService{errors: errs} })
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderr.String())
+	}
+	state, _ := store.ReadState("stack-cap")
+	if state.Status != pipeline.IssueStackStatusBlocked || state.SoftDefer == nil || state.SoftDefer.Consecutive != superviseSoftDeferMax {
+		t.Fatalf("capped state = %#v", state)
+	}
+	if !strings.Contains(state.BlockingReason, "remediation:") || !strings.Contains(stderr.String(), "category=infra") {
+		t.Fatalf("missing infra escalation/remediation: state=%q stderr=%s", state.BlockingReason, stderr.String())
+	}
+}
+
+func TestSuperviseFailClosedErrors(t *testing.T) {
+	for _, err := range []error{
+		pipeline.NewIssueStackError(pipeline.IssueStackErrorNotFound, "issue stack missing", nil),
+		pipeline.NewIssueStackError(pipeline.IssueStackErrorValidationFailed, "invalid stack id", nil),
+		errors.New("HTTP 401 unauthorized"),
+	} {
+		var stdout, stderr bytes.Buffer
+		code := runSupervise(context.Background(), []string{"-stack-id", "bad"}, &stdout, &stderr, func(string) stackService { return &sequenceStackService{errors: []error{err}} })
+		if code == 0 {
+			t.Fatalf("error %v unexpectedly soft-continued: %s", err, stderr.String())
+		}
 	}
 }
 
