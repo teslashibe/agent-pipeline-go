@@ -47,31 +47,103 @@ func TestIssueStackSupervisorFeatureBranchInfraDefersAreCapped(t *testing.T) {
 	}
 }
 
-func TestIssueStackSupervisorFeatureBranchAuthFailsClosed(t *testing.T) {
+func TestSupervisorResilienceSmokeEnsureFeatureBranchKilledRecoversNextTick(t *testing.T) {
 	now := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
-	stack := issueStackSupervisorFixture(t, now)
-	markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
-	store := newMemoryIssueStackStore(stack)
+	state := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, state, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(state)
+	branch := &fakeIssueStackBranchManager{errs: []error{errors.New("gh api: signal: killed"), nil}}
 	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
-	supervisor.BranchManager = &fakeIssueStackBranchManager{err: errors.New("HTTP 401 unauthorized")}
-	result, err := supervisor.Reconcile(context.Background(), stack.StackID)
+	supervisor.BranchManager = branch
+
+	first, err := supervisor.Reconcile(context.Background(), state.StackID)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("first Reconcile: %v", err)
 	}
-	if result.Status != IssueStackStatusBlocked || result.State.SoftDefer != nil {
-		t.Fatalf("auth failure did not fail closed: %#v", result.State)
+	if first.Status == IssueStackStatusBlocked || first.State.SoftDefer == nil || string(first.State.SoftDefer.Class) != "killed" {
+		t.Fatalf("killed branch operation durably blocked instead of deferring: %#v", first.State)
+	}
+	second, err := supervisor.Reconcile(context.Background(), state.StackID)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if second.Status == IssueStackStatusBlocked || second.State.SoftDefer != nil || len(branch.calls) != 2 {
+		t.Fatalf("branch operation did not recover on next tick: calls=%d state=%#v", len(branch.calls), second.State)
 	}
 }
 
-func TestIssueStackSupervisorEvidenceAndMergeAuthFailuresBlockDurably(t *testing.T) {
+func TestIssueStackSupervisorFeatureBranchAuthAndInvalidFailClosed(t *testing.T) {
+	now := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "auth", err: errors.New("HTTP 401 unauthorized")},
+		{name: "invalid", err: errors.New("invalid config: feature branch is required")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := issueStackSupervisorFixture(t, now)
+			markNodeRunning(t, state, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+			store := newMemoryIssueStackStore(state)
+			supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{}}, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+			supervisor.BranchManager = &fakeIssueStackBranchManager{err: tc.err}
+			result, err := supervisor.Reconcile(context.Background(), state.StackID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Status != IssueStackStatusBlocked || result.State.SoftDefer != nil {
+				t.Fatalf("%s failure did not fail closed: %#v", tc.name, result.State)
+			}
+		})
+	}
+}
+
+func TestSupervisorResilienceSmokeGetPullRequestEvidenceKilledRecoversNextTick(t *testing.T) {
+	now := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
+	state := issueStackSupervisorFixture(t, now)
+	markNodeRunning(t, state, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+	store := newMemoryIssueStackStore(state)
+	gh := &fakeIssueStackGitHub{
+		prs:          map[int]*IssueStackPREvidence{10: issueStackPassingPR(10, state.FeatureBranch)},
+		evidenceErrs: []error{errors.New("gh pr view: signal: killed"), nil},
+	}
+	supervisor := issueStackSupervisorForTest(store, &mutablePipelineStateReader{states: map[string]*PipelineState{
+		"pipe-88": completedPipelineState("pipe-88", 88, 10, now),
+	}}, &fakePipelineStarter{}, gh, now)
+
+	first, err := supervisor.Reconcile(context.Background(), state.StackID)
+	if err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	firstNode := issueStackNodeByID(first.State, "teslashibe/agent-pipeline-go#88")
+	if first.Status == IssueStackStatusBlocked || firstNode == nil || firstNode.Status == IssueStackNodeBlocked || firstNode.GHOpsDeferAttempts != 1 {
+		t.Fatalf("killed evidence operation durably blocked instead of deferring: stack=%#v node=%#v", first.State, firstNode)
+	}
+	second, err := supervisor.Reconcile(context.Background(), state.StackID)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	secondNode := issueStackNodeByID(second.State, "teslashibe/agent-pipeline-go#88")
+	if second.Status == IssueStackStatusBlocked || secondNode == nil || secondNode.Status == IssueStackNodeBlocked || secondNode.GHOpsDeferAttempts != 0 {
+		t.Fatalf("evidence operation did not recover on next tick: calls=%v stack=%#v node=%#v", gh.evidenceCalls, second.State, secondNode)
+	}
+	if len(gh.evidenceCalls) < 2 {
+		t.Fatalf("evidence calls = %v, want retry on later tick", gh.evidenceCalls)
+	}
+}
+
+func TestIssueStackSupervisorEvidenceAndMergeAuthAndInvalidFailuresBlockDurably(t *testing.T) {
 	now := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name        string
 		evidenceErr error
 		mergeErr    error
+		want        string
 	}{
-		{name: "evidence", evidenceErr: errors.New("HTTP 401 unauthorized")},
-		{name: "merge", mergeErr: errors.New("HTTP 401 unauthorized")},
+		{name: "evidence_auth", evidenceErr: errors.New("HTTP 401 unauthorized"), want: "401"},
+		{name: "evidence_invalid", evidenceErr: errors.New("invalid config: PR number is required"), want: "invalid config"},
+		{name: "merge_auth", mergeErr: errors.New("HTTP 401 unauthorized"), want: "401"},
+		{name: "merge_invalid", mergeErr: errors.New("invalid config: merge method is required"), want: "invalid config"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := issueStackSupervisorFixture(t, now)
@@ -94,8 +166,8 @@ func TestIssueStackSupervisorEvidenceAndMergeAuthFailuresBlockDurably(t *testing
 			if result.Status != IssueStackStatusBlocked || node == nil || node.Status != IssueStackNodeBlocked {
 				t.Fatalf("auth failure was not durably blocked: stack=%#v node=%#v", result.State, node)
 			}
-			if !strings.Contains(node.BlockingReason, "401") {
-				t.Fatalf("blocking reason = %q, want auth error", node.BlockingReason)
+			if !strings.Contains(node.BlockingReason, tc.want) {
+				t.Fatalf("blocking reason = %q, want injected failure", node.BlockingReason)
 			}
 		})
 	}
@@ -650,10 +722,14 @@ func (r *mutablePipelineStateReader) WriteState(state *PipelineState, _ int) err
 type fakeIssueStackBranchManager struct {
 	calls []string
 	err   error
+	errs  []error
 }
 
 func (f *fakeIssueStackBranchManager) EnsureFeatureBranch(_ context.Context, repo, baseBranch, featureBranch string) error {
 	f.calls = append(f.calls, repo+":"+baseBranch+":"+featureBranch)
+	if index := len(f.calls) - 1; index < len(f.errs) {
+		return f.errs[index]
+	}
 	return f.err
 }
 
@@ -714,6 +790,8 @@ type fakeIssueStackGitHub struct {
 	compares          map[string]*BranchCompare
 	compareErr        error
 	evidenceErr       error
+	evidenceErrs      []error
+	evidenceCalls     []int
 	mergeErr          error
 }
 
@@ -789,13 +867,20 @@ func (f *fakeIssueStackGitHub) FindIssueByBodySignature(_ context.Context, repo,
 }
 
 func (f *fakeIssueStackGitHub) GetPullRequestEvidence(_ context.Context, _ string, number int) (*IssueStackPREvidence, error) {
+	f.evidenceCalls = append(f.evidenceCalls, number)
 	if f.onGetPREvidence != nil {
 		f.onGetPREvidence()
+	}
+	if index := len(f.evidenceCalls) - 1; index < len(f.evidenceErrs) && f.evidenceErrs[index] != nil {
+		return nil, f.evidenceErrs[index]
+	}
+	if f.evidenceErr != nil {
+		return nil, f.evidenceErr
 	}
 	if f.prs == nil {
 		return nil, nil
 	}
-	return f.prs[number], f.evidenceErr
+	return f.prs[number], nil
 }
 
 func (f *fakeIssueStackGitHub) MergePullRequest(_ context.Context, _ string, number int, _ string) (*IssueStackMergeEvidence, error) {

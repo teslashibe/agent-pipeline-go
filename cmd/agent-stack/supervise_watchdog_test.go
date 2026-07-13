@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -15,11 +16,44 @@ import (
 	"time"
 
 	pipeline "github.com/teslashibe/agent-pipeline-go"
+	"github.com/teslashibe/agent-pipeline-go/internal/stack"
 )
 
 type fakeSuperviseChild struct {
 	wait   func() error
 	signal func(os.Signal) error
+}
+
+type watchdogSmokeStackService struct {
+	*sequenceStackService
+	store *pipeline.IssueStackDiskStore
+}
+
+func (s *watchdogSmokeStackService) Reconcile(_ context.Context, id string) (stack.IssueStackReconcileResult, error) {
+	state, ok := s.store.ReadState(id)
+	if !ok || state == nil {
+		return stack.IssueStackReconcileResult{}, errors.New("watchdog smoke stack state not found")
+	}
+	return stack.IssueStackReconcileResult{
+		OK: true, StackID: id, Status: state.Status, State: state,
+	}, nil
+}
+
+// TestSuperviseWatchdogProcessHelper is the real supervise worker launched by
+// TestSupervisorResilienceSmokeKillSupervise. It is inert during ordinary test
+// runs and needs no provider or GitHub access.
+func TestSuperviseWatchdogProcessHelper(t *testing.T) {
+	if os.Getenv("AGENT_TEST_SUPERVISE_PROCESS_HELPER") != "1" {
+		return
+	}
+	dir := os.Getenv("AGENT_TEST_SUPERVISE_STATE_DIR")
+	id := os.Getenv("AGENT_TEST_SUPERVISE_STACK_ID")
+	store := pipeline.NewIssueStackDiskStoreAt(dir)
+	service := &watchdogSmokeStackService{sequenceStackService: &sequenceStackService{}, store: store}
+	code := runSuperviseWorker(context.Background(), []string{
+		"-state-dir", dir, "-stack-id", id, "-interval", "10ms", "-jitter", "0",
+	}, io.Discard, os.Stderr, func(string) stackService { return service })
+	os.Exit(code)
 }
 
 func TestSuperviseRespawnRequestedHonorsFinalFlagValue(t *testing.T) {
@@ -132,6 +166,127 @@ func TestSuperviseWatchdogRespawnsUntilTerminalAndCleansPID(t *testing.T) {
 	}
 	if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
 		t.Fatalf("pid file remains after clean exit: %v", err)
+	}
+}
+
+// TestSupervisorResilienceSmokeKillSupervise is AC1's integration smoke. It
+// launches an actual supervise worker subprocess, SIGKILLs it after a persisted
+// heartbeat, and proves the watchdog restores ticking after one configured
+// restart backoff.
+func TestSupervisorResilienceSmokeKillSupervise(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("SIGKILL supervise smoke requires unix process semantics")
+	}
+	saveWatchdogSeams(t)
+	dir := t.TempDir()
+	id := "supervisor-resilience-kill"
+	store := pipeline.NewIssueStackDiskStoreAt(dir)
+	writeWatchdogState(t, store, id, pipeline.IssueStackStatusRunning, 0)
+
+	const backoff = 100 * time.Millisecond
+	superviseExecutable = func() (string, error) { return os.Args[0], nil }
+	superviseRespawnRandFloat = func() float64 { return 0.5 }
+	launched := make(chan int, 4)
+	superviseStartChild = func(_ string, _ []string, stdout, stderr io.Writer) (superviseChild, error) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSuperviseWatchdogProcessHelper$")
+		cmd.Env = append(os.Environ(),
+			"AGENT_TEST_SUPERVISE_PROCESS_HELPER=1",
+			"AGENT_TEST_SUPERVISE_STATE_DIR="+dir,
+			"AGENT_TEST_SUPERVISE_STACK_ID="+id,
+		)
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+		if err := cmd.Start(); err != nil {
+			return nil, err
+		}
+		launched <- cmd.Process.Pid
+		return execSuperviseChild{cmd: cmd}, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan int, 1)
+	go func() {
+		result <- superviseWatchdogLoop(ctx, superviseWatchdogOptions{
+			stateDir: dir, stackID: id, interval: 10 * time.Millisecond,
+			respawnBackoff: backoff, respawnMaxBackoff: backoff,
+		}, io.Discard, io.Discard)
+	}()
+
+	var childPIDs []int
+	t.Cleanup(func() {
+		for _, pid := range childPIDs {
+			if process, err := os.FindProcess(pid); err == nil {
+				_ = process.Kill()
+			}
+		}
+	})
+	waitPID := func(label string, timeout time.Duration) int {
+		t.Helper()
+		select {
+		case pid := <-launched:
+			childPIDs = append(childPIDs, pid)
+			return pid
+		case <-time.After(timeout):
+			t.Fatalf("timed out waiting for %s supervise worker", label)
+			return 0
+		}
+	}
+	waitState := func(label string, timeout time.Duration, ready func(*pipeline.IssueStack) bool) *pipeline.IssueStack {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if state, ok := store.ReadState(id); ok && state != nil && ready(state) {
+				return state
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s state", label)
+		return nil
+	}
+
+	firstPID := waitPID("first", 2*time.Second)
+	first := waitState("first heartbeat", 2*time.Second, func(state *pipeline.IssueStack) bool {
+		return state.SupervisePID == firstPID && state.HeartbeatTick > 0
+	})
+	killedAt := time.Now()
+	if err := syscall.Kill(firstPID, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill first supervise worker: %v", err)
+	}
+	secondPID := waitPID("replacement", time.Second)
+	if secondPID == firstPID {
+		t.Fatalf("watchdog reused killed pid %d", firstPID)
+	}
+	if elapsed := time.Since(killedAt); elapsed > time.Second {
+		t.Fatalf("replacement launch took %s, want one %s backoff window (plus CI scheduling allowance)", elapsed, backoff)
+	}
+	waitState("replacement heartbeat", 2*time.Second, func(state *pipeline.IssueStack) bool {
+		return state.SupervisePID == secondPID && state.HeartbeatTick > first.HeartbeatTick
+	})
+
+	for attempt := 0; attempt < 50; attempt++ {
+		state, ok := store.ReadState(id)
+		if ok && state != nil {
+			expected := state.Version
+			state.Status = pipeline.IssueStackStatusCompleted
+			if err := store.WriteStateCAS(state, expected); err == nil {
+				break
+			} else if !errors.Is(err, pipeline.ErrIssueStackVersionConflict) {
+				t.Fatalf("complete smoke stack: %v", err)
+			}
+		}
+		if attempt == 49 {
+			t.Fatal("could not mark smoke stack completed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case code := <-result:
+		if code != 0 {
+			t.Fatalf("watchdog exit = %d, want 0", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("watchdog did not stop after completed state")
 	}
 }
 

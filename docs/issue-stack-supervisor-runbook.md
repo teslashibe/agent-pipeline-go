@@ -134,6 +134,28 @@ go vet ./...
 go build ./...
 ```
 
+### Supervisor resilience smokes
+
+Run the process-death, transient `gh` kill, and fail-closed regression smokes
+without a live provider or GitHub login:
+
+```bash
+go test ./cmd/agent-stack ./internal/stack \
+  -run 'SupervisorResilienceSmoke|AuthAndInvalid' \
+  -count=1
+```
+
+The watchdog smoke starts a real supervise worker subprocess, kills it with
+`SIGKILL`, and requires the replacement worker to advance the persisted
+heartbeat after one restart backoff. The stack smokes inject `signal: killed`
+once into `EnsureFeatureBranch` and `GetPullRequestEvidence`, then verify a
+later tick resumes without a durable block. The negative cases inject auth and
+invalid-configuration errors and require the stack or node to remain blocked.
+
+These tests use disk-backed state plus fake GitHub/provider boundaries and are
+also included in CI's normal `go test ./...` step. The subprocess smoke is
+skipped on platforms without Unix `SIGKILL` semantics.
+
 ## Providers (Claude vs Codex)
 
 Claude and Codex are first-class provider paths, not interchangeable enum
