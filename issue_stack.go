@@ -281,7 +281,16 @@ func (s *IssueStack) NormalizeSupervisorPolicy() {
 	if strings.TrimSpace(sup.Policy.Merge.ChildPRs) == "" && sup.AllowSupervisorAutoApproval {
 		sup.Policy.Merge.ChildPRs = SupervisorMergeSupervisor
 	}
+	// Capture pre-Normalize session-limit policy so an unset value can default
+	// to failover for unattended stacks after Normalize fills sleep (#228).
+	beforeOnSessionLimit := strings.TrimSpace(sup.Policy.Providers.OnSessionLimit)
 	sup.Policy.Normalize()
+	if beforeOnSessionLimit == "" {
+		sup.Policy.Providers.OnSessionLimit = SupervisorOnSessionLimitFailover
+		if len(sup.Policy.Providers.Failover) == 0 {
+			sup.Policy.Providers.Failover = []string{"claude", "codex", "gemini"}
+		}
+	}
 	// Keep the legacy field as the single source of truth for the merge gate:
 	// supervisor authority over child PRs == auto-approval.
 	sup.AllowSupervisorAutoApproval = sup.Policy.SupervisorAutoApproves()

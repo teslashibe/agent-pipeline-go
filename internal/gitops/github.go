@@ -82,11 +82,18 @@ func (g *GHClient) CreateIssue(ctx context.Context, repo, title, body string, la
 	if strings.TrimSpace(title) == "" {
 		return nil, errors.New("gh: issue title is required")
 	}
-	args := []string{"issue", "create", "-R", repo, "--title", title, "--body", body}
+	argsWithLabels := []string{"issue", "create", "-R", repo, "--title", title, "--body", body}
 	for _, label := range sortedLabels(labels) {
-		args = append(args, "--label", label)
+		argsWithLabels = append(argsWithLabels, "--label", label)
 	}
-	out, err := g.run(ctx, args...)
+	out, err := g.run(ctx, argsWithLabels...)
+	if err != nil && len(labels) > 0 && isMissingLabelError(err, out) {
+		// Soft-fail missing agent labels: create the issue without labels rather
+		// than dropping the follow-up entirely (#231).
+		argsWithoutLabels := []string{"issue", "create", "-R", repo, "--title", title, "--body", body}
+		out, err = g.run(ctx, argsWithoutLabels...)
+		labels = nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -100,6 +107,19 @@ func (g *GHClient) CreateIssue(ctx context.Context, repo, title, body string, la
 		return &Issue{Number: number, Title: title, Body: body, HTMLURL: url, URL: url, Labels: labels}, nil
 	}
 	return issue, nil
+}
+
+// isMissingLabelError reports whether a gh issue create failure is solely due to
+// one or more labels not existing in the repo (#231).
+func isMissingLabelError(err error, out string) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error() + "\n" + out)
+	return strings.Contains(msg, "label") &&
+		(strings.Contains(msg, "not found") ||
+			strings.Contains(msg, "could not add label") ||
+			strings.Contains(msg, "could not add labels"))
 }
 
 // FindIssueByBodySignature returns an existing issue whose body contains the
