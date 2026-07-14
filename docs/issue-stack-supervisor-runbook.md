@@ -859,6 +859,20 @@ Do not rewrite model output, delete failed attempts, or claim the review passed 
 
 After all child nodes are complete and merged into the feature branch, the final loop validates the integrated branch.
 
+Before opening the final PR, enabled stacks pass two distinct gates in order:
+
+1. Production-readiness: required QA/runtime lanes plus `final_review`.
+2. Adversarial final: the shared `validate-branch` audit against the integrated
+   feature branch, every child issue, and the optional epic.
+
+`production_ready` is not evidence that the adversarial gate ran. With
+`adversarial_final.require_before_final_pr=true`, the supervisor does not open or
+ready the final PR until the adversarial verdict is `PASS`, or every finding in
+`PASS WITH RISKS` has an explicit `accept-residual` record. On an unaccepted
+finding, the supervisor fixes every high/medium/low item on the feature branch,
+pushes, and re-runs the same audit. This loop has no attempt cap; timeouts marked
+`resume` remain pending for the next reconcile tick.
+
 Before opening the final PR:
 
 - Fetch the feature branch and verify the local checkout is at the latest remote commit.
@@ -911,7 +925,9 @@ The equivalent MCP tool is `agent_branch_validate`. The validator:
 - Surfaces the report back to the caller (CLI stdout / MCP result) and persists a
   copy under the state dir.
 
-Use it as the final gate before the final PR, merge, tag, or release handoff.
+The supervisor uses this same core service when `adversarial_final` is enabled;
+the command remains useful for an on-demand audit. Use it as the final gate
+before the final PR, merge, tag, or release handoff.
 
 ## Auto-Approval Policy
 

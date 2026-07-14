@@ -64,6 +64,8 @@ const (
 	IssueStackAuditFinalFinding        = "final_finding"
 	IssueStackAuditFinalFollowUp       = "final_follow_up"
 	IssueStackAuditFinalPR             = "final_pr"
+	IssueStackAuditAdversarialFinal    = "adversarial_final"
+	IssueStackAuditAdversarialFix      = "adversarial_fix"
 	IssueStackAuditOperator            = "operator_action"
 	IssueStackAuditOperatorAdvice      = "operator_advice"
 	IssueStackAuditOperatorExtend      = "operator_extend"
@@ -83,6 +85,7 @@ const IssueStackActorOperator = "operator"
 const (
 	IssueStackFinalPhaseChildNodes      = "child_nodes"
 	IssueStackFinalPhaseValidation      = "final_validation"
+	IssueStackFinalPhaseAdversarial     = "adversarial_final"
 	IssueStackFinalPhaseFollowUp        = "follow_up"
 	IssueStackFinalPhaseFinalPR         = "final_pr"
 	IssueStackFinalPhaseProductionReady = "production_ready"
@@ -113,6 +116,7 @@ type IssueStack struct {
 	Repo            string                     `json:"repo"`
 	BaseBranch      string                     `json:"base_branch"`
 	FeatureBranch   string                     `json:"feature_branch"`
+	EpicIssueRef    string                     `json:"epic_issue_ref,omitempty"`
 	Provider        Provider                   `json:"provider,omitempty"`
 	Status          string                     `json:"status"`
 	Version         int                        `json:"version,omitempty"`
@@ -378,6 +382,51 @@ type IssueStackFinalValidation struct {
 	AcceptedResidualRisks []IssueStackAcceptedResidual `json:"accepted_residual_risks,omitempty"`
 	FinalPR               *IssueStackFinalPullRequest  `json:"final_pr,omitempty"`
 	Evidence              []IssueStackFinalEvidence    `json:"evidence,omitempty"`
+	Adversarial           *IssueStackAdversarialFinal  `json:"adversarial,omitempty"`
+}
+
+const (
+	IssueStackAdversarialPending   = "pending"
+	IssueStackAdversarialRunning   = "running"
+	IssueStackAdversarialFixing    = "fixing"
+	IssueStackAdversarialPass      = "pass"
+	IssueStackAdversarialRisks     = "pass_with_risks"
+	IssueStackAdversarialFail      = "fail"
+	IssueStackAdversarialHumanGate = "human_gate"
+	IssueStackAdversarialSkipped   = "skipped"
+)
+
+type IssueStackAdversarialFinal struct {
+	Status            string                          `json:"status,omitempty"`
+	Verdict           string                          `json:"verdict,omitempty"`
+	Summary           string                          `json:"summary,omitempty"`
+	Provider          string                          `json:"provider,omitempty"`
+	Model             string                          `json:"model,omitempty"`
+	Effort            string                          `json:"effort,omitempty"`
+	ReportID          string                          `json:"report_id,omitempty"`
+	ReportPath        string                          `json:"report_path,omitempty"`
+	FeatureSHA        string                          `json:"feature_sha,omitempty"`
+	Issues            []string                        `json:"issues,omitempty"`
+	Findings          []IssueStackAdversarialFinding  `json:"findings,omitempty"`
+	Commands          []BranchValidationCommandResult `json:"commands,omitempty"`
+	ACChecklist       []BranchValidationACItem        `json:"ac_checklist,omitempty"`
+	AcceptedResiduals []IssueStackAcceptedResidual    `json:"accepted_residuals,omitempty"`
+	Iteration         int                             `json:"iteration,omitempty"`
+	FixIteration      int                             `json:"fix_iteration,omitempty"`
+	StartedAt         time.Time                       `json:"started_at,omitempty"`
+	FinishedAt        *time.Time                      `json:"finished_at,omitempty"`
+	UpdatedAt         time.Time                       `json:"updated_at,omitempty"`
+}
+
+type IssueStackAdversarialFinding struct {
+	ID           string   `json:"id"`
+	Signature    string   `json:"signature,omitempty"`
+	Severity     string   `json:"severity"`
+	Issues       []string `json:"issues,omitempty"`
+	Files        []string `json:"files,omitempty"`
+	Risk         string   `json:"risk"`
+	SuggestedFix string   `json:"suggested_fix,omitempty"`
+	Status       string   `json:"status,omitempty"`
 }
 
 type IssueStackFinalCodexReview struct {
@@ -474,6 +523,7 @@ type IssueStackCreateInput struct {
 	Repo          string
 	BaseBranch    string
 	FeatureBranch string
+	EpicIssueRef  string
 	Nodes         []IssueStackNodeInput
 }
 
@@ -503,12 +553,20 @@ func NewIssueStack(input IssueStackCreateInput, now time.Time) (*IssueStack, err
 		Repo:          strings.TrimSpace(input.Repo),
 		BaseBranch:    strings.TrimSpace(input.BaseBranch),
 		FeatureBranch: strings.TrimSpace(input.FeatureBranch),
+		EpicIssueRef:  strings.TrimSpace(input.EpicIssueRef),
 		Status:        IssueStackStatusPending,
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
 	if err := validateIssueStackRequiredFields(stack); err != nil {
 		return nil, err
+	}
+	if stack.EpicIssueRef != "" {
+		ref, err := ParseIssueRef(stack.EpicIssueRef)
+		if err != nil {
+			return nil, fmt.Errorf("issue stack: epic issue: %w", err)
+		}
+		stack.EpicIssueRef = IssueStackNodeID(ref)
 	}
 	if len(input.Nodes) == 0 {
 		return nil, errors.New("issue stack: at least one node is required")
@@ -843,6 +901,27 @@ func AcceptIssueStackResidualRisk(stack *IssueStack, findingID, actor, reason st
 		stack.Version++
 		stack.appendAudit(IssueStackAuditFinalFinding, "", "", finding.Status, "accepted residual risk "+findingID, now)
 		return nil
+	}
+	if adv := stack.FinalValidation.Adversarial; adv != nil {
+		for i := range adv.Findings {
+			finding := &adv.Findings[i]
+			if finding.ID != findingID {
+				continue
+			}
+			if finding.Status == IssueStackFinalFindingResolved {
+				return fmt.Errorf("issue stack: adversarial finding %q is already resolved", findingID)
+			}
+			finding.Status = IssueStackFinalFindingAccepted
+			adv.AcceptedResiduals = upsertAcceptedResidual(adv.AcceptedResiduals, IssueStackAcceptedResidual{
+				FindingID: findingID, Signature: finding.Signature, Actor: strings.TrimSpace(actor),
+				Reason: strings.TrimSpace(reason), AcceptedAt: now,
+			})
+			adv.UpdatedAt = now
+			stack.UpdatedAt = now
+			stack.Version++
+			stack.appendAudit(IssueStackAuditAdversarialFinal, "", "", finding.Status, "accepted adversarial residual "+findingID, now)
+			return nil
+		}
 	}
 	return fmt.Errorf("issue stack: final finding %q not found", findingID)
 }

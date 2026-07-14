@@ -27,8 +27,97 @@ func clearPolicyEnv(t *testing.T) {
 		"AGENT_STACK_WORKER_START_TIMEOUT_SECONDS", "AGENT_STACK_WORKER_START_MAX_ATTEMPTS",
 		"AGENT_STACK_REBASE_REFIX_MAX_ATTEMPTS",
 		"AGENT_STACK_PROVIDER_ACCOUNTS", "AGENT_STACK_ACCOUNT_ROTATION",
+		"AGENT_STACK_ADVERSARIAL_ENABLED", "AGENT_STACK_ADVERSARIAL_PROVIDER",
+		"AGENT_STACK_ADVERSARIAL_MODEL", "AGENT_STACK_ADVERSARIAL_EFFORT",
+		"AGENT_STACK_ADVERSARIAL_TIMEOUT_SECONDS", "AGENT_STACK_ADVERSARIAL_ON_FAIL",
+		"AGENT_STACK_ADVERSARIAL_ON_PASS_WITH_RISKS", "AGENT_STACK_ADVERSARIAL_FOCUS",
+		"AGENT_STACK_ADVERSARIAL_COMMANDS", "AGENT_STACK_ADVERSARIAL_INCLUDE_EPIC",
+		"AGENT_STACK_ADVERSARIAL_REQUIRE_BEFORE_FINAL_PR", "AGENT_STACK_ADVERSARIAL_FIX_LOOP_ENABLED",
+		"AGENT_STACK_ADVERSARIAL_FIX_SEVERITIES", "AGENT_STACK_ADVERSARIAL_FIX_MAX_ITERATIONS",
+		"AGENT_STACK_ADVERSARIAL_FIX_ON_PROVIDER_TIMEOUT", "AGENT_STACK_ADVERSARIAL_FIX_REQUIRE_PASS",
 	} {
 		t.Setenv(k, "")
+	}
+}
+
+func TestSupervisorPolicyAdversarialFinalFileAndEnv(t *testing.T) {
+	clearPolicyEnv(t)
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	raw := `adversarial_final:
+  enabled: true
+  provider: codex
+  model: terra
+  effort: high
+  timeout_seconds: 14400
+  on_fail: follow_up
+  on_pass_with_risks: human_gate
+  focus: [correctness, edge cases]
+  commands: [go test ./...]
+  include_epic: true
+  require_before_final_pr: true
+  fix_loop:
+    enabled: true
+    severities: [high, medium, low]
+    max_iterations: 0
+    on_provider_timeout: resume
+    require_pass_to_open_final_pr: true
+`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ResolveSupervisorPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.AdversarialFinal.Enabled || p.AdversarialFinal.Model != "terra" || p.AdversarialFinal.FixLoop.MaxIterations != 0 {
+		t.Fatalf("adversarial policy = %+v", p.AdversarialFinal)
+	}
+	if got := p.AdversarialFinal.FixLoop.Severities; len(got) != 4 {
+		t.Fatalf("severities=%v", got)
+	}
+	t.Setenv("AGENT_STACK_ADVERSARIAL_MODEL", "stronger")
+	t.Setenv("AGENT_STACK_ADVERSARIAL_COMMANDS", "go test ./...,go vet ./...")
+	p, err = ResolveSupervisorPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.AdversarialFinal.Model != "stronger" || len(p.AdversarialFinal.Commands) != 2 {
+		t.Fatalf("env overlay=%+v", p.AdversarialFinal)
+	}
+}
+
+func TestSupervisorPolicyAdversarialExplicitFalseIsPreserved(t *testing.T) {
+	clearPolicyEnv(t)
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	raw := `adversarial_final:
+  enabled: true
+  include_epic: false
+  require_before_final_pr: false
+  fix_loop:
+    enabled: false
+    require_pass_to_open_final_pr: false
+`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ResolveSupervisorPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.AdversarialFinal.IncludeEpic || p.AdversarialFinal.RequireBeforeFinalPR || p.AdversarialFinal.FixLoop.Enabled || p.AdversarialFinal.FixLoop.RequirePassToOpenFinalPR {
+		t.Fatalf("explicit false values were overwritten: %+v", p.AdversarialFinal)
+	}
+	data, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundTrip SupervisorPolicy
+	if err := json.Unmarshal(data, &roundTrip); err != nil {
+		t.Fatal(err)
+	}
+	roundTrip.Normalize()
+	if roundTrip.AdversarialFinal.RequireBeforeFinalPR || roundTrip.AdversarialFinal.FixLoop.Enabled {
+		t.Fatalf("round-trip false values overwritten: %+v", roundTrip.AdversarialFinal)
 	}
 }
 
@@ -68,6 +157,12 @@ func TestDefaultSupervisorPolicy(t *testing.T) {
 	}
 	if p.FinalReview.Model != "" || p.FinalReview.Timeout != "" || len(p.FinalReview.Failover) != 0 {
 		t.Errorf("final_review model/timeout/failover should default empty, got %+v", p.FinalReview)
+	}
+	if p.AdversarialFinal.Enabled {
+		t.Errorf("adversarial_final.enabled default = true, want false for backward compatibility")
+	}
+	if p.AdversarialFinal.Provider != DefaultAdversarialProvider || p.AdversarialFinal.Effort != DefaultAdversarialEffort || p.AdversarialFinal.FixLoop.MaxIterations != 0 {
+		t.Errorf("adversarial_final defaults = %+v", p.AdversarialFinal)
 	}
 	// providers.failover defaults empty; on_session_limit defaults to sleep (#200).
 	if len(p.Providers.Failover) != 0 {

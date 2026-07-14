@@ -84,6 +84,7 @@ FLAGS:
   -repo            GitHub repo as owner/name (required)
   -base-branch     base branch the feature branch targets (required)
   -feature-branch  integration feature branch for the stack (required)
+  -epic-issue      optional epic issue ref included in adversarial final audit
   -issue           issue ref owner/name#N or GitHub issue URL; repeatable (required)
   -depends         dependency edge dependent:dependency; repeatable
   -provider        provider preset (claude, codex, gemini, opencode)
@@ -319,6 +320,7 @@ FLAGS:
   -command                validation command to run; repeatable
   -provider               provider preset (codex recommended for PR Main Audit)
   -model                  validation model alias
+  -effort                 validation reasoning effort
   -state-dir              branch validation report directory
   -stage-timeout-minutes  validation stage timeout in minutes
 

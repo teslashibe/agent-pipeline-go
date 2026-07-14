@@ -347,6 +347,11 @@ func applyFinalValidationPhase(stack *IssueStack, now time.Time) {
 	}
 	switch stack.FinalValidation.Phase {
 	case IssueStackFinalPhaseProductionReady:
+		if adversarialGateRequiredAndOpen(stack) {
+			stack.Status = IssueStackStatusValidating
+			stack.CompletedAt = nil
+			return
+		}
 		stack.Status = IssueStackStatusCompleted
 		stack.BlockingReason = ""
 		if stack.CompletedAt == nil {
@@ -364,4 +369,29 @@ func applyFinalValidationPhase(stack *IssueStack, now time.Time) {
 		stack.BlockingReason = ""
 		stack.CompletedAt = nil
 	}
+}
+
+func adversarialGateRequiredAndOpen(stack *IssueStack) bool {
+	if stack == nil || !stack.Supervisor.Policy.AdversarialFinal.Enabled || !stack.Supervisor.Policy.AdversarialFinal.RequireBeforeFinalPR {
+		return false
+	}
+	if stack.FinalValidation == nil || stack.FinalValidation.Adversarial == nil {
+		return true
+	}
+	adv := stack.FinalValidation.Adversarial
+	if adv.Verdict == BranchValidationPass {
+		return false
+	}
+	if adv.Verdict != BranchValidationPassWithRisks {
+		return true
+	}
+	if len(adv.Findings) == 0 {
+		return false
+	}
+	for _, finding := range adv.Findings {
+		if finding.Status != IssueStackFinalFindingAccepted && finding.Status != IssueStackFinalFindingResolved {
+			return true
+		}
+	}
+	return false
 }
