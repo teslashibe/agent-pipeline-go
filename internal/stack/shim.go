@@ -196,6 +196,8 @@ const (
 	BranchValidationFail                   = pipeline.BranchValidationFail
 	SupervisorAdversarialOnFailFollowUp    = pipeline.SupervisorAdversarialOnFailFollowUp
 	SupervisorAdversarialRisksFollowUp     = pipeline.SupervisorAdversarialRisksFollowUp
+	SupervisorAdversarialRisksHumanGate    = pipeline.SupervisorAdversarialRisksHumanGate
+	SupervisorAdversarialRisksAccept       = pipeline.SupervisorAdversarialRisksAccept
 	IssueStackAdversarialPending           = pipeline.IssueStackAdversarialPending
 	IssueStackAdversarialRunning           = pipeline.IssueStackAdversarialRunning
 	IssueStackAdversarialFixing            = pipeline.IssueStackAdversarialFixing

@@ -131,9 +131,50 @@ func TestAdversarialPassWithRisksRequiresExplicitAcceptance(t *testing.T) {
 	}
 }
 
+func TestAdversarialPassWithRisksPolicyModesOverrideFixLoop(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name        string
+		policy      string
+		wantHuman   bool
+		wantFixes   int
+		wantCleared bool
+	}{
+		{name: "human gate", policy: SupervisorAdversarialRisksHumanGate, wantHuman: true},
+		{name: "accept", policy: SupervisorAdversarialRisksAccept, wantCleared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stack := finalValidationReadyStack(t, now)
+			stack.Supervisor.Policy.AdversarialFinal = SupervisorAdversarialFinalPolicy{
+				Enabled: true, OnPassWithRisks: tc.policy,
+			}
+			stack.Supervisor.Policy.Normalize()
+			fv := &IssueStackFinalValidation{Adversarial: &IssueStackAdversarialFinal{
+				Verdict: BranchValidationPassWithRisks, Status: IssueStackAdversarialRisks,
+				Findings: []IssueStackAdversarialFinding{{ID: "risk", Signature: "risk", Severity: "low", Risk: "residual", Status: IssueStackFinalFindingOpen}},
+			}}
+			fixer := &fakeAdversarialFixer{}
+			cleared, err := (IssueStackFinalValidationService{AdversarialFixer: fixer}).reconcileAdversarialFinal(context.Background(), stack, fv, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cleared != tc.wantCleared || fixer.calls != tc.wantFixes {
+				t.Fatalf("cleared=%v fixes=%d", cleared, fixer.calls)
+			}
+			if tc.wantHuman && fv.Adversarial.Status != IssueStackAdversarialHumanGate {
+				t.Fatalf("status=%q, want human gate", fv.Adversarial.Status)
+			}
+			if tc.wantCleared && fv.Adversarial.Findings[0].Status != IssueStackFinalFindingAccepted {
+				t.Fatalf("accepted policy left finding %#v", fv.Adversarial.Findings[0])
+			}
+		})
+	}
+}
+
 func TestAdversarialOnFailFollowUpTracksFindingsWithoutSkippingFixLoop(t *testing.T) {
 	now := time.Now()
 	stack := finalValidationReadyStack(t, now)
+	initialNodes := len(stack.Nodes)
 	stack.Supervisor.Policy.AdversarialFinal = SupervisorAdversarialFinalPolicy{Enabled: true, OnFail: SupervisorAdversarialOnFailFollowUp}
 	stack.Supervisor.Policy.Normalize()
 	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{{Verdict: BranchValidationFail, ProviderUsed: "codex", Findings: []BranchValidationFinding{{Severity: "medium", Risk: "tracked blocker"}}}}}
@@ -145,7 +186,7 @@ func TestAdversarialOnFailFollowUpTracksFindingsWithoutSkippingFixLoop(t *testin
 	if len(gh.createdIssues) != 1 || len(stack.FollowUpIssues) != 1 {
 		t.Fatalf("created=%v tracked=%v", gh.createdIssues, stack.FollowUpIssues)
 	}
-	if len(stack.Nodes) != 2 || stack.FinalValidation.Phase != IssueStackFinalPhaseAdversarial {
+	if len(stack.Nodes) != initialNodes+1 || stack.FinalValidation.Phase != IssueStackFinalPhaseAdversarial {
 		t.Fatalf("tracking issue must not replace fix loop: nodes=%d phase=%s", len(stack.Nodes), stack.FinalValidation.Phase)
 	}
 }

@@ -97,6 +97,29 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 		action := policy.OnFail
 		if adv.Verdict == BranchValidationPassWithRisks {
 			action = policy.OnPassWithRisks
+			// A risk verdict has its own policy. Resolve human-gated and
+			// policy-accepted residuals before considering the fix loop: otherwise
+			// the default-enabled fixer silently overrides the selected mode.
+			switch action {
+			case pipeline.SupervisorAdversarialRisksHumanGate:
+				adv.Status = pipeline.IssueStackAdversarialHumanGate
+				adv.UpdatedAt = now
+				stack.BlockingReason = "adversarial final PASS WITH RISKS requires explicit residual acceptance"
+				stack.AppendAudit(IssueStackAuditAdversarialFinal, "", "", adv.Status,
+					"adversarial PASS WITH RISKS routed to human_gate; awaiting explicit residual acceptance", now)
+				return false, nil
+			case pipeline.SupervisorAdversarialRisksAccept:
+				for i := range adv.Findings {
+					if adv.Findings[i].Status != pipeline.IssueStackFinalFindingResolved {
+						adv.Findings[i].Status = pipeline.IssueStackFinalFindingAccepted
+					}
+				}
+				adv.Status = pipeline.IssueStackAdversarialRisks
+				adv.UpdatedAt = now
+				stack.AppendAudit(IssueStackAuditAdversarialFinal, "", "", adv.Status,
+					"adversarial PASS WITH RISKS accepted by configured policy", now)
+				return true, nil
+			}
 		}
 		if !policy.FixLoop.Enabled {
 			if action == pipeline.SupervisorAdversarialOnFailHumanGate || action == pipeline.SupervisorAdversarialRisksHumanGate || action == pipeline.SupervisorAdversarialRisksAccept {

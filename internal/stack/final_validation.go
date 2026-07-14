@@ -263,8 +263,23 @@ func (s IssueStackFinalValidationService) createAdversarialTrackingIssues(ctx co
 		if issue == nil || issue.Number <= 0 {
 			return errors.New("adversarial final: created follow-up did not include an issue number")
 		}
-		upsertIssueStackFollowUp(stack, IssueStackFollowUpIssue{Signature: finding.Signature, Repo: stack.Repo, IssueNumber: issue.Number, URL: firstNonEmptyIntake(issue.HTMLURL, issue.URL), Title: title, CreatedAt: now}, now)
-		stack.AppendAudit(IssueStackAuditFinalFollowUp, "", "", fv.Adversarial.Status, fmt.Sprintf("created adversarial tracking issue #%d for %s", issue.Number, finding.ID), now)
+		ref := ticketRefFromIssue(issue, stack.Repo, issue.Number)
+		node, _, err := InsertIssueStackFinalFollowUp(stack, ref, finding.ID, now)
+		if err != nil {
+			return fmt.Errorf("adversarial final: insert tracking follow-up: %w", err)
+		}
+		upsertIssueStackFollowUp(stack, IssueStackFollowUpIssue{
+			Signature: finding.Signature, Repo: ref.Repo, IssueNumber: ref.IssueNumber,
+			URL: firstNonEmptyIntake(ref.URL, issue.HTMLURL, issue.URL), Title: title,
+			NodeID: node.ID, CreatedAt: now,
+		}, now)
+		// InsertIssueStackFinalFollowUp uses follow_up for ordinary production
+		// findings. This tracking node belongs to the still-active adversarial
+		// loop, so retain that observable phase; node scheduling will temporarily
+		// move the stack back to running until the new work merges.
+		fv.Phase = IssueStackFinalPhaseAdversarial
+		fv.UpdatedAt = now
+		stack.AppendAudit(IssueStackAuditFinalFollowUp, node.ID, "", fv.Adversarial.Status, fmt.Sprintf("created adversarial tracking issue #%d for %s", issue.Number, finding.ID), now)
 	}
 	return nil
 }
