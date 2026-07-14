@@ -142,6 +142,7 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer, new
 	repo := fs.String("repo", "", "GitHub repo as owner/name")
 	baseBranch := fs.String("base-branch", "", "base branch")
 	featureBranch := fs.String("feature-branch", "", "feature branch")
+	epicIssue := fs.String("epic-issue", "", "optional epic issue ref included in adversarial final audit")
 	provider := fs.String("provider", string(pipeline.DefaultIssueStackProvider), "provider")
 	stateDir := fs.String("state-dir", "", "stack state directory")
 	stackID := fs.String("stack-id", "", "stack ID")
@@ -162,6 +163,7 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer, new
 		Repo:          *repo,
 		BaseBranch:    *baseBranch,
 		FeatureBranch: *featureBranch,
+		EpicIssueRef:  *epicIssue,
 		Issues:        []string(issues),
 		Depends:       []string(depends),
 		Provider:      pipeline.Provider(*provider),
@@ -260,6 +262,7 @@ func runValidateBranch(ctx context.Context, args []string, stdout, stderr io.Wri
 	baseBranch := fs.String("base-branch", "", "base branch/ref for comparison")
 	provider := fs.String("provider", "", "provider")
 	model := fs.String("model", "", "validation model alias")
+	effort := fs.String("effort", "", "validation reasoning effort")
 	stateDir := fs.String("state-dir", "", "branch validation report directory")
 	stageTimeoutMinutes := fs.Int("stage-timeout-minutes", 0, "validation stage timeout in minutes")
 	fs.Var(&issues, "issue", "issue ref owner/repo#number or number; repeatable")
@@ -278,6 +281,7 @@ func runValidateBranch(ctx context.Context, args []string, stdout, stderr io.Wri
 		Commands:   []string(commands),
 		Provider:   pipeline.Provider(*provider),
 		Model:      *model,
+		Effort:     *effort,
 		StateDir:   *stateDir,
 	}
 	if *stageTimeoutMinutes > 0 {

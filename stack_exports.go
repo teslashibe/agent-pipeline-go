@@ -9,6 +9,7 @@ import "time"
 
 var (
 	ApplyFinalValidationPhase       = applyFinalValidationPhase
+	AdversarialGateRequiredAndOpen  = adversarialGateRequiredAndOpen
 	ContainsLane                    = containsLane
 	CriticalQARuntimeFinding        = criticalQARuntimeFinding
 	ExtractJSONObjects              = extractJSONObjects

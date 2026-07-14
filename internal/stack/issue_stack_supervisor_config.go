@@ -172,13 +172,15 @@ func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, ti
 			// Final validation's QA lanes and provider review run under the
 			// final-review timeout class, not the tick timeout: a multi-minute
 			// review must never be SIGKILLed by a tick-sized bound (#172).
-			QARunner:       DefaultIssueStackFinalQARunner{RepoDir: repoDir, Timeout: timeouts.FinalReview},
-			Reviewer:       ProviderIssueStackFinalReviewer{RepoDir: repoDir, StageTimeout: timeouts.FinalReview},
-			GitHub:         issueStackFinalGHClient{GH: gh},
-			BranchPreparer: finalValidationBranchPreparer{RepoDir: repoDir},
-			Store:          store,
-			RepoDir:        repoDir,
-			StageTimeout:   timeouts.FinalReview,
+			QARunner:             DefaultIssueStackFinalQARunner{RepoDir: repoDir, Timeout: timeouts.FinalReview},
+			Reviewer:             ProviderIssueStackFinalReviewer{RepoDir: repoDir, StageTimeout: timeouts.FinalReview},
+			GitHub:               issueStackFinalGHClient{GH: gh},
+			BranchPreparer:       finalValidationBranchPreparer{RepoDir: repoDir},
+			Store:                store,
+			RepoDir:              repoDir,
+			StageTimeout:         timeouts.FinalReview,
+			AdversarialValidator: BranchValidationService{GitHub: gh, Store: NewBranchValidationDiskStoreAt(""), RepoDir: repoDir},
+			AdversarialFixer:     ProviderIssueStackAdversarialFixer{RepoDir: repoDir},
 		}, Operator: providerOperatorInvoker{}, Now: now, Timeout: timeouts.Tick,
 		StageTimeout:              timeouts.Stage,
 		FinalReviewTimeout:        timeouts.FinalReview,

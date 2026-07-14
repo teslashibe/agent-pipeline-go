@@ -112,7 +112,8 @@ One tick runs to convergence, in order (`issue_stack_supervisor.go:119-170`):
    base; bounded by `rebase_refix.max_attempts`, then escalates) (#206).
 10. Follow-up issue creation (`PlanHardeningTickets` → `createFollowUpIssues`).
 11. `updateIssueStackStatus`, then `startRunnable`.
-12. `reconcileFinalValidation`.
+12. `reconcileFinalValidation` (production-readiness, the optional shared
+    adversarial audit/fix loop, then final PR).
 13. Persist via `Store.WriteState`.
 
 **Idempotency** is the defining property: every side-effecting action is guarded
@@ -193,8 +194,9 @@ defers the stack fails closed with `category=infra` and a class-specific
 remediation hint, allowing the normal escalation machinery to notify an operator.
 `reconcileFinalValidation` gates on `IssueStackReadyForFinalValidation` (all nodes
 completed + merged into the feature branch) before delegating to the final
-validator. Final phases (`issue_stack.go:53-60`): `child_nodes → final_validation
-→ follow_up → final_pr → production_ready | blocked`. See
+validator. Final phases (`issue_stack.go`): `child_nodes → final_validation →
+follow_up → adversarial_final → final_pr → production_ready | blocked`; the
+adversarial phase is skipped only when its policy block is disabled. See
 [`cleanup-validation.md`](./cleanup-validation.md) for final validation itself.
 
 While final validation runs — from all-nodes-merged until a terminal phase — the

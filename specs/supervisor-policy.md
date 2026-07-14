@@ -50,6 +50,24 @@ final_review:
   model: ""                 # reviewer model override (optional)
   timeout: ""               # reviewer stage timeout, e.g. 20m (optional)
   failover: []              # ordered providers tried on a rate-limit failure
+adversarial_final:
+  enabled: false            # compatibility default; recommended true for new stacks
+  provider: codex
+  model: ""
+  effort: high
+  timeout_seconds: 14400
+  on_fail: block            # block | follow_up | human_gate
+  on_pass_with_risks: human_gate  # human_gate | accept | follow_up
+  focus: []
+  commands: []
+  include_epic: true
+  require_before_final_pr: true
+  fix_loop:
+    enabled: true
+    severities: [high, medium, low]
+    max_iterations: 0       # always normalized to 0 (unlimited)
+    on_provider_timeout: resume  # resume | human_gate
+    require_pass_to_open_final_pr: true
 providers:
   failover: []              # ordered providers the coding stages fail over to (#200)
   on_session_limit: sleep   # sleep (reset-aware wait) | failover
@@ -81,6 +99,10 @@ providers:
 | `final_review.provider` | `codex` | final-validation reviewer provider |
 | `final_review.model` / `final_review.timeout` | empty | optional reviewer overrides |
 | `final_review.failover` | empty | ordered failover providers (issue #173) |
+| `adversarial_final.enabled` | `false` | backward-compatible; `true` recommended for new stacks |
+| `adversarial_final.provider` / `effort` | `codex` / `high` | independent of `final_review` |
+| `adversarial_final.timeout_seconds` | `14400` | one audit/fix provider-call budget |
+| `adversarial_final.fix_loop.max_iterations` | `0` | unlimited; nonzero values normalize to zero |
 | `providers.failover` | empty | ordered stage-level provider failover chain (#200) |
 | `providers.on_session_limit` | `sleep` | `sleep` (reset-aware wait) or `failover` (#200) |
 | `providers.accounts` | empty | per-provider credential-account pools, account names only (#203) |
@@ -165,6 +187,29 @@ Claude).
 - **Env overrides.** `AGENT_STACK_FINAL_REVIEW_PROVIDER`,
   `AGENT_STACK_FINAL_REVIEW_MODEL`, `AGENT_STACK_FINAL_REVIEW_TIMEOUT`, and
   `AGENT_STACK_FINAL_REVIEW_FAILOVER` (comma-separated) overlay the policy block.
+
+## Adversarial final plane (issue #247)
+
+`final_review` remains the production-readiness review. After it is clean,
+`adversarial_final` calls the same core `BranchValidationService` used by
+`agent-stack validate-branch`, against the integrated feature branch and every
+stack issue (plus `epic_issue_ref` when configured). The persisted report records
+the verdict, findings, acceptance-criteria checklist, commands, feature SHA, and
+provider/model/effort; audit events record each start, verdict, and fix attempt.
+
+With `require_before_final_pr`, neither final-PR creation/readiness nor
+`production_ready` may occur before `PASS`, or `PASS WITH RISKS` after explicit
+per-finding `accept-residual`. Open findings enter the write-enabled fix loop:
+every high, medium, and low finding is fixed on the feature branch, pushed, and
+the identical audit is rerun. The loop is resumable and deliberately unlimited;
+a provider timeout with `resume` leaves pending state for the next tick. The
+final PR remains human-merged.
+
+Environment overrides use the `AGENT_STACK_ADVERSARIAL_*` prefix: `ENABLED`,
+`PROVIDER`, `MODEL`, `EFFORT`, `TIMEOUT_SECONDS`, `ON_FAIL`,
+`ON_PASS_WITH_RISKS`, `FOCUS`, `COMMANDS`, `INCLUDE_EPIC`,
+`REQUIRE_BEFORE_FINAL_PR`, plus `FIX_LOOP_ENABLED`, `FIX_SEVERITIES`,
+`FIX_MAX_ITERATIONS`, `FIX_ON_PROVIDER_TIMEOUT`, and `FIX_REQUIRE_PASS`.
 
 ## Authority semantics
 

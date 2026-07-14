@@ -58,6 +58,12 @@ boundary.
   `agent_branch_validate` MCP tool) runs an adversarial, read-only validation of
   a feature branch against a list of GitHub issues and returns a
   `PASS`/`PASS WITH RISKS`/`FAIL` report before merge/tag/release.
+- Stack completion has two separate gates when `adversarial_final.enabled=true`:
+  production-readiness (`final_review` plus QA/runtime gates), followed by the
+  shared adversarial `validate-branch` audit. The final PR is not opened until
+  the adversarial audit passes (or every remaining risk is explicitly accepted).
+  A failed/risky audit runs an unlimited high/medium/low fix → push → re-audit
+  loop. The compatibility default is disabled; new stacks should enable it.
 - For live pipeline operation, read the project skills. They are mirrored so
   Claude Code auto-loads them from
   [`.claude/skills/`](./.claude/skills) and Cursor from
