@@ -96,6 +96,13 @@ findings (`finalValidationHasBlockingHumanFindings`,
 `finalValidationReviewBlocksRelease`) set phase `Blocked` and request human input.
 See [`issue-stack.md`](./issue-stack.md) for how this fits the reconcile tick.
 
+When `supervisor.policy.adversarial_final.enabled` is true, a second gate follows
+the clean production-readiness result and precedes final-PR creation. It reuses
+`BranchValidationService` above, persists its verdict/findings on
+`final_validation.adversarial`, and runs an unlimited fix/push/re-audit loop for
+all high/medium/low findings. `production_ready` is never a substitute for this
+gate. Disabled policy preserves the historical production-readiness-only flow.
+
 ## Persistence (`branch_validation_store.go`)
 
 `BranchValidationStore { WriteReport }`; `BranchValidationDiskStore` writes one

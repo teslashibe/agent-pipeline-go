@@ -487,7 +487,13 @@ func (s IssueStackSupervisor) reconcileFinalValidation(ctx context.Context, stac
 	// tick deadline, so applying the final-review class means a multi-minute
 	// review is never SIGKILLed by a tick-sized bound yet still stops on an
 	// operator cancel (#172).
-	reviewCtx, cancel := s.finalReviewContext(ctx)
+	timeout := s.FinalReviewTimeout
+	if stack.Supervisor.Policy.AdversarialFinal.Enabled {
+		if adversarialTimeout := time.Duration(stack.Supervisor.Policy.AdversarialFinal.TimeoutSeconds) * time.Second; adversarialTimeout > timeout {
+			timeout = adversarialTimeout
+		}
+	}
+	reviewCtx, cancel := context.WithTimeout(ctx, firstPositiveDuration(timeout, DefaultIssueStackFinalReviewTimeout))
 	defer cancel()
 	return validator.ReconcileFinalValidation(reviewCtx, stack, report, now)
 }

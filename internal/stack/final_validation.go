@@ -45,13 +45,16 @@ func (p finalValidationBranchPreparer) PrepareFinalBranch(ctx context.Context, s
 }
 
 type IssueStackFinalValidationService struct {
-	QARunner       IssueStackFinalQARunner
-	Reviewer       IssueStackFinalReviewer
-	GitHub         IssueStackFinalGitHub
-	BranchPreparer FinalValidationBranchPreparer
-	Store          IssueStackStore
-	RepoDir        string
-	StageTimeout   time.Duration
+	QARunner                 IssueStackFinalQARunner
+	Reviewer                 IssueStackFinalReviewer
+	GitHub                   IssueStackFinalGitHub
+	BranchPreparer           FinalValidationBranchPreparer
+	Store                    IssueStackStore
+	RepoDir                  string
+	StageTimeout             time.Duration
+	AdversarialValidator     IssueStackAdversarialValidator
+	AdversarialFixer         IssueStackAdversarialFixer
+	BranchValidationStateDir string
 	// WriteGuard, when set by the supervisor for the current tick, routes final
 	// state persists through the shared optimistic-concurrency guard so a
 	// mid-review `agent-stack extend` is not clobbered (#211). Nil in standalone
@@ -184,7 +187,49 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 		return nil
 	}
 
-	pr, err := s.openFinalPR(ctx, stack, fv, now)
+	if stack.Supervisor.Policy.AdversarialFinal.Enabled {
+		if !stack.Supervisor.Policy.AdversarialFinal.RequireBeforeFinalPR && fv.FinalPR == nil {
+			if _, err := s.openFinalPR(ctx, stack, fv, now, false); err != nil {
+				return err
+			}
+		}
+		fv.Phase = IssueStackFinalPhaseAdversarial
+		applyFinalValidationPhase(stack, now)
+		cleared, err := s.reconcileAdversarialFinal(ctx, stack, fv, now)
+		if err != nil {
+			return err
+		}
+		if !cleared {
+			action := stack.Supervisor.Policy.AdversarialFinal.OnFail
+			if fv.Adversarial != nil && fv.Adversarial.Verdict == BranchValidationPassWithRisks {
+				action = stack.Supervisor.Policy.AdversarialFinal.OnPassWithRisks
+			}
+			if stack.Supervisor.Policy.AdversarialFinal.FixLoop.Enabled && (action == SupervisorAdversarialOnFailFollowUp || action == SupervisorAdversarialRisksFollowUp) {
+				if err := s.createAdversarialTrackingIssues(ctx, stack, fv, now); err != nil {
+					return err
+				}
+			}
+			if fv.Adversarial != nil && fv.Adversarial.Status == IssueStackAdversarialHumanGate {
+				fv.Phase = IssueStackFinalPhaseBlocked
+				stack.BlockingReason = "adversarial final requires human input"
+			} else if !stack.Supervisor.Policy.AdversarialFinal.FixLoop.Enabled && fv.Adversarial != nil {
+				if action == SupervisorAdversarialOnFailFollowUp || action == SupervisorAdversarialRisksFollowUp {
+					materializeAdversarialFollowUps(fv)
+					if _, err := s.createFollowUpIssues(ctx, stack, fv, now); err != nil {
+						return err
+					}
+					fv.Phase = IssueStackFinalPhaseFollowUp
+				} else {
+					fv.Phase = IssueStackFinalPhaseBlocked
+					stack.BlockingReason = "adversarial final failed and automatic fix loop is disabled"
+				}
+			}
+			applyFinalValidationPhase(stack, now)
+			return nil
+		}
+	}
+
+	pr, err := s.openFinalPR(ctx, stack, fv, now, true)
 	if err != nil {
 		return err
 	}
@@ -195,6 +240,51 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	stack.UpdatedAt = now
 	stack.AppendAudit(IssueStackAuditFinalPR, "", "", fv.Phase, fmt.Sprintf("final PR ready: #%d %s", pr.Number, pr.URL), now)
 	return nil
+}
+
+func (s IssueStackFinalValidationService) createAdversarialTrackingIssues(ctx context.Context, stack *IssueStack, fv *IssueStackFinalValidation, now time.Time) error {
+	if stack == nil || fv == nil || fv.Adversarial == nil {
+		return nil
+	}
+	gh := s.GitHub
+	if gh == nil {
+		gh = issueStackFinalGHClient{GH: NewGH("")}
+	}
+	for _, finding := range fv.Adversarial.Findings {
+		if finding.Status == IssueStackFinalFindingAccepted || finding.Status == IssueStackFinalFindingResolved || issueStackFollowUpBySignature(stack, finding.Signature) != nil {
+			continue
+		}
+		title := "Adversarial final: " + finding.Risk
+		body := fmt.Sprintf("Stack: %s\nFeature branch: %s\nSeverity: %s\n\n%s\n\nSuggested fix: %s\n", stack.StackID, stack.FeatureBranch, finding.Severity, finding.Risk, finding.SuggestedFix)
+		issue, err := gh.CreateIssue(ctx, stack.Repo, title, body, []string{"agent:follow-up", "adversarial-final"})
+		if err != nil {
+			return err
+		}
+		if issue == nil || issue.Number <= 0 {
+			return errors.New("adversarial final: created follow-up did not include an issue number")
+		}
+		upsertIssueStackFollowUp(stack, IssueStackFollowUpIssue{Signature: finding.Signature, Repo: stack.Repo, IssueNumber: issue.Number, URL: firstNonEmptyIntake(issue.HTMLURL, issue.URL), Title: title, CreatedAt: now}, now)
+		stack.AppendAudit(IssueStackAuditFinalFollowUp, "", "", fv.Adversarial.Status, fmt.Sprintf("created adversarial tracking issue #%d for %s", issue.Number, finding.ID), now)
+	}
+	return nil
+}
+
+func materializeAdversarialFollowUps(fv *IssueStackFinalValidation) {
+	if fv == nil || fv.Adversarial == nil {
+		return
+	}
+	for _, finding := range fv.Adversarial.Findings {
+		if finding.Status == IssueStackFinalFindingAccepted || finding.Status == IssueStackFinalFindingResolved {
+			continue
+		}
+		fv.Findings = mergeFinalFindings(fv.Findings, []IssueStackFinalFinding{{
+			ID: finding.ID, Signature: finding.Signature, Kind: IssueStackFinalFindingConcrete,
+			Severity: finding.Severity, Title: finding.Risk, Detail: finding.Risk,
+			UserStories:        []string{"As a release owner, I want the adversarial finding fixed, so that the integrated branch is safe to merge."},
+			AcceptanceCriteria: []string{firstNonEmptyIntake(finding.SuggestedFix, "The adversarial finding is fixed."), "The adversarial branch audit no longer reports this finding."},
+			RecommendedAction:  finding.SuggestedFix, Status: IssueStackFinalFindingOpen,
+		}})
+	}
 }
 
 // reconcileDuplicateMigrations detects colliding goose migration versions on the
@@ -391,9 +481,9 @@ func (s IssueStackFinalValidationService) createFollowUpIssues(ctx context.Conte
 	return created, nil
 }
 
-func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack *IssueStack, fv *IssueStackFinalValidation, now time.Time) (*IssueStackFinalPullRequest, error) {
+func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack *IssueStack, fv *IssueStackFinalValidation, now time.Time, makeReady bool) (*IssueStackFinalPullRequest, error) {
 	if fv.FinalPR != nil && fv.FinalPR.Number > 0 {
-		if !fv.FinalPR.Ready {
+		if makeReady && !fv.FinalPR.Ready {
 			gh := s.GitHub
 			if gh == nil {
 				gh = issueStackFinalGHClient{GH: NewGH("")}
@@ -435,12 +525,12 @@ func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack
 	if err := s.persistFinalState(stack); err != nil {
 		return finalPR, err
 	}
-	if pr != nil && pr.Number > 0 {
+	if makeReady && pr != nil && pr.Number > 0 {
 		if err := gh.ReadyPR(ctx, stack.Repo, pr.Number); err != nil {
 			return finalPR, err
 		}
 	}
-	finalPR.Ready = true
+	finalPR.Ready = makeReady
 	finalPR.Body = RenderIssueStackFinalPRBody(stack)
 	fv.UpdatedAt = now
 	_ = s.persistFinalState(stack)
@@ -994,6 +1084,12 @@ func RenderIssueStackFinalPRBody(stack *IssueStack) string {
 		}
 		if fv.Codex != nil {
 			fmt.Fprintf(&b, "- Codex final validation: clean=%v; %s\n", fv.Codex.Clean, fv.Codex.Summary)
+		}
+		if fv.Adversarial != nil {
+			fmt.Fprintf(&b, "- Adversarial final: verdict=%s; provider=%s; model=%s; %s\n", fv.Adversarial.Verdict, fv.Adversarial.Provider, fv.Adversarial.Model, fv.Adversarial.Summary)
+			for _, finding := range fv.Adversarial.Findings {
+				fmt.Fprintf(&b, "  - %s [%s/%s]: %s\n", finding.ID, finding.Severity, finding.Status, finding.Risk)
+			}
 		}
 		b.WriteString("\n## Follow-up findings\n\n")
 		if len(fv.Findings) == 0 {

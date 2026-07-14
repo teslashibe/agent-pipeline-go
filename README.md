@@ -69,8 +69,10 @@ flowchart TD
     TICK --> ESC[escalate to GitHub<br/>after N blocked ticks]
     MERGE --> ALLDONE{all children<br/>merged?}
     ALLDONE -- no --> TICK
-    ALLDONE -- yes --> FV[final validation<br/>QA lanes + adversarial review]
-    FV -- clean --> FINALPR[open final PR<br/>feature → base]
+    ALLDONE -- yes --> FV[production readiness<br/>QA lanes + final_review]
+    FV -- clean --> ADV[adversarial_final<br/>shared branch audit + fix loop]
+    ADV -- pass / accepted risks --> FINALPR[open final PR<br/>feature → base]
+    ADV -- findings --> ADV
     FV -- findings --> FOLLOWUP[file follow-up issues<br/>/ accept residuals]
     FINALPR --> HUMAN([human merges final PR])
 ```

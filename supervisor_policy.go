@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -38,6 +39,11 @@ type SupervisorPolicy struct {
 	// run. See specs/supervisor-policy.md.
 	FinalReview SupervisorFinalReviewPolicy `json:"final_review" yaml:"final_review"`
 
+	// AdversarialFinal is the independent, read-only integrated-branch audit and
+	// write-enabled fix loop that runs after production-readiness and before the
+	// final PR. It deliberately does not inherit FinalReview settings.
+	AdversarialFinal SupervisorAdversarialFinalPolicy `json:"adversarial_final" yaml:"adversarial_final"`
+
 	// Providers declares a stage-level provider failover chain and the
 	// session-limit behaviour so a Claude weekly/session cap (or Codex quota)
 	// fails the coding stages over to another provider mid-run instead of
@@ -49,6 +55,10 @@ type SupervisorPolicy struct {
 	// explicit false back to the default true. It carries no json/yaml tag,
 	// so both codecs ignore it and it never serializes into stack state.
 	cleanupFinalPRClosesIssuesSet bool
+	adversarialIncludeEpicSet     bool
+	adversarialRequireFinalPRSet  bool
+	adversarialFixEnabledSet      bool
+	adversarialFixRequirePassSet  bool
 }
 
 // SupervisorMergePolicy governs who holds merge authority.
@@ -114,6 +124,33 @@ type SupervisorFinalReviewPolicy struct {
 	Model    string   `json:"model,omitempty" yaml:"model,omitempty"`
 	Timeout  string   `json:"timeout,omitempty" yaml:"timeout,omitempty"`
 	Failover []string `json:"failover,omitempty" yaml:"failover,omitempty"`
+}
+
+// SupervisorAdversarialFinalPolicy governs the required integrated-branch
+// adversarial gate. Enabled defaults false so persisted/pre-feature stacks keep
+// their production-readiness-only completion path; operators should enable it
+// for new stacks.
+type SupervisorAdversarialFinalPolicy struct {
+	Enabled              bool                               `json:"enabled" yaml:"enabled"`
+	Provider             string                             `json:"provider,omitempty" yaml:"provider,omitempty"`
+	Model                string                             `json:"model,omitempty" yaml:"model,omitempty"`
+	Effort               string                             `json:"effort,omitempty" yaml:"effort,omitempty"`
+	TimeoutSeconds       int                                `json:"timeout_seconds,omitempty" yaml:"timeout_seconds,omitempty"`
+	OnFail               string                             `json:"on_fail,omitempty" yaml:"on_fail,omitempty"`
+	OnPassWithRisks      string                             `json:"on_pass_with_risks,omitempty" yaml:"on_pass_with_risks,omitempty"`
+	Focus                []string                           `json:"focus,omitempty" yaml:"focus,omitempty"`
+	Commands             []string                           `json:"commands,omitempty" yaml:"commands,omitempty"`
+	IncludeEpic          bool                               `json:"include_epic" yaml:"include_epic"`
+	RequireBeforeFinalPR bool                               `json:"require_before_final_pr" yaml:"require_before_final_pr"`
+	FixLoop              SupervisorAdversarialFixLoopPolicy `json:"fix_loop" yaml:"fix_loop"`
+}
+
+type SupervisorAdversarialFixLoopPolicy struct {
+	Enabled                  bool     `json:"enabled" yaml:"enabled"`
+	Severities               []string `json:"severities,omitempty" yaml:"severities,omitempty"`
+	MaxIterations            int      `json:"max_iterations" yaml:"max_iterations"`
+	OnProviderTimeout        string   `json:"on_provider_timeout,omitempty" yaml:"on_provider_timeout,omitempty"`
+	RequirePassToOpenFinalPR bool     `json:"require_pass_to_open_final_pr" yaml:"require_pass_to_open_final_pr"`
 }
 
 // SupervisorProvidersPolicy governs stage-level provider failover. Failover is
@@ -233,6 +270,19 @@ const (
 // DefaultFinalReviewProvider is the reviewer used when neither the policy nor
 // an env override names one.
 const DefaultFinalReviewProvider = "codex"
+
+const (
+	SupervisorAdversarialOnFailBlock     = "block"
+	SupervisorAdversarialOnFailFollowUp  = "follow_up"
+	SupervisorAdversarialOnFailHumanGate = "human_gate"
+	SupervisorAdversarialRisksHumanGate  = "human_gate"
+	SupervisorAdversarialRisksAccept     = "accept"
+	SupervisorAdversarialRisksFollowUp   = "follow_up"
+	SupervisorAdversarialTimeoutResume   = "resume"
+	DefaultAdversarialProvider           = "codex"
+	DefaultAdversarialEffort             = "high"
+	DefaultAdversarialTimeoutSeconds     = 4 * 60 * 60
+)
 
 // Stage-level session-limit behaviour values (#200). Sleep is the default and
 // preserves the existing reset-aware wait; failover switches to the next
@@ -375,6 +425,45 @@ func (p *SupervisorPolicy) Normalize() {
 	if strings.TrimSpace(p.FinalReview.Provider) == "" {
 		p.FinalReview.Provider = DefaultFinalReviewProvider
 	}
+	if strings.TrimSpace(p.AdversarialFinal.Provider) == "" {
+		p.AdversarialFinal.Provider = DefaultAdversarialProvider
+	}
+	if strings.TrimSpace(p.AdversarialFinal.Effort) == "" {
+		p.AdversarialFinal.Effort = DefaultAdversarialEffort
+	}
+	if p.AdversarialFinal.TimeoutSeconds <= 0 {
+		p.AdversarialFinal.TimeoutSeconds = DefaultAdversarialTimeoutSeconds
+	}
+	p.AdversarialFinal.OnFail = normalizeToken(p.AdversarialFinal.OnFail, SupervisorAdversarialOnFailBlock,
+		SupervisorAdversarialOnFailBlock, SupervisorAdversarialOnFailFollowUp, SupervisorAdversarialOnFailHumanGate)
+	p.AdversarialFinal.OnPassWithRisks = normalizeToken(p.AdversarialFinal.OnPassWithRisks, SupervisorAdversarialRisksHumanGate,
+		SupervisorAdversarialRisksHumanGate, SupervisorAdversarialRisksAccept, SupervisorAdversarialRisksFollowUp)
+	p.AdversarialFinal.Focus = dedupeAccountNames(p.AdversarialFinal.Focus)
+	p.AdversarialFinal.Commands = dedupeAccountNames(p.AdversarialFinal.Commands)
+	// The safety booleans default true whenever the block is enabled. This keeps
+	// zero-value legacy state disabled while making an opted-in block fail closed.
+	if p.AdversarialFinal.Enabled {
+		if !p.adversarialRequireFinalPRSet {
+			p.AdversarialFinal.RequireBeforeFinalPR = true
+		}
+		if !p.adversarialFixEnabledSet {
+			p.AdversarialFinal.FixLoop.Enabled = true
+		}
+		if !p.adversarialFixRequirePassSet {
+			p.AdversarialFinal.FixLoop.RequirePassToOpenFinalPR = true
+		}
+		if !p.adversarialIncludeEpicSet {
+			p.AdversarialFinal.IncludeEpic = true
+		}
+	}
+	p.AdversarialFinal.FixLoop.Severities = normalizeAdversarialSeverities(p.AdversarialFinal.FixLoop.Severities)
+	// The adversarial loop is intentionally unlimited. Retain the field in the
+	// serialized contract for clarity, but normalize every value to the sole
+	// supported sentinel (zero) so no configuration can silently complete a
+	// stack with open findings.
+	p.AdversarialFinal.FixLoop.MaxIterations = 0
+	p.AdversarialFinal.FixLoop.OnProviderTimeout = normalizeToken(p.AdversarialFinal.FixLoop.OnProviderTimeout,
+		SupervisorAdversarialTimeoutResume, SupervisorAdversarialTimeoutResume, SupervisorAdversarialOnFailHumanGate)
 	// Providers.Failover stays empty by default (no failover); OnSessionLimit
 	// defaults to sleep so behaviour is unchanged unless an operator opts in.
 	if strings.TrimSpace(p.Providers.OnSessionLimit) == "" {
@@ -430,7 +519,31 @@ func LoadSupervisorPolicyFile(path string) (SupervisorPolicy, error) {
 	if strings.Contains(string(raw), "final_pr_closes_issues") {
 		p.cleanupFinalPRClosesIssuesSet = true
 	}
+	p.markAdversarialPresence(raw)
 	return p, nil
+}
+
+// UnmarshalJSON preserves explicit false values in the adversarial safety
+// booleans when persisted stack policy is normalized after a state read.
+func (p *SupervisorPolicy) UnmarshalJSON(data []byte) error {
+	type plain SupervisorPolicy
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*p = SupervisorPolicy(decoded)
+	p.markAdversarialPresence(data)
+	return nil
+}
+
+func (p *SupervisorPolicy) markAdversarialPresence(raw []byte) {
+	text := string(raw)
+	p.adversarialIncludeEpicSet = strings.Contains(text, "include_epic")
+	p.adversarialRequireFinalPRSet = strings.Contains(text, "require_before_final_pr")
+	if i := strings.Index(text, "fix_loop"); i >= 0 {
+		p.adversarialFixEnabledSet = strings.Contains(text[i:], "enabled")
+	}
+	p.adversarialFixRequirePassSet = strings.Contains(text, "require_pass_to_open_final_pr")
 }
 
 // ResolveSupervisorPolicy layers defaults -> file -> env, with env winning over
@@ -602,6 +715,72 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 		}
 		p.FinalReview.Failover = out
 	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			p.AdversarialFinal.Enabled = b
+		}
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_PROVIDER"); v != "" {
+		p.AdversarialFinal.Provider = v
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_MODEL"); v != "" {
+		p.AdversarialFinal.Model = v
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_EFFORT"); v != "" {
+		p.AdversarialFinal.Effort = v
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_TIMEOUT_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			p.AdversarialFinal.TimeoutSeconds = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_ON_FAIL"); v != "" {
+		p.AdversarialFinal.OnFail = v
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_ON_PASS_WITH_RISKS"); v != "" {
+		p.AdversarialFinal.OnPassWithRisks = v
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_FOCUS"); v != "" {
+		p.AdversarialFinal.Focus = splitPolicyList(v)
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_COMMANDS"); v != "" {
+		p.AdversarialFinal.Commands = splitPolicyList(v)
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_INCLUDE_EPIC"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			p.AdversarialFinal.IncludeEpic = b
+			p.adversarialIncludeEpicSet = true
+		}
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_REQUIRE_BEFORE_FINAL_PR"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			p.AdversarialFinal.RequireBeforeFinalPR = b
+			p.adversarialRequireFinalPRSet = true
+		}
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_FIX_LOOP_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			p.AdversarialFinal.FixLoop.Enabled = b
+			p.adversarialFixEnabledSet = true
+		}
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_FIX_SEVERITIES"); v != "" {
+		p.AdversarialFinal.FixLoop.Severities = splitPolicyList(v)
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_FIX_MAX_ITERATIONS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			p.AdversarialFinal.FixLoop.MaxIterations = n
+		}
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_FIX_ON_PROVIDER_TIMEOUT"); v != "" {
+		p.AdversarialFinal.FixLoop.OnProviderTimeout = v
+	}
+	if v := envTrim("AGENT_STACK_ADVERSARIAL_FIX_REQUIRE_PASS"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			p.AdversarialFinal.FixLoop.RequirePassToOpenFinalPR = b
+			p.adversarialFixRequirePassSet = true
+		}
+	}
 	if v := envTrim("AGENT_STACK_PROVIDERS_FAILOVER"); v != "" {
 		parts := strings.Split(v, ",")
 		out := make([]string, 0, len(parts))
@@ -623,6 +802,40 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 	if v := envTrim("AGENT_STACK_ACCOUNT_ROTATION"); v != "" {
 		p.Providers.AccountRotation = v
 	}
+}
+
+func splitPolicyList(v string) []string {
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func normalizeToken(value, fallback string, allowed ...string) string {
+	v := strings.ToLower(strings.TrimSpace(value))
+	for _, candidate := range allowed {
+		if v == candidate {
+			return v
+		}
+	}
+	return fallback
+}
+
+func normalizeAdversarialSeverities(values []string) []string {
+	seen := map[string]bool{"critical": true, "high": true, "medium": true, "low": true}
+	out := []string{"high", "medium", "low", "critical"}
+	for _, v := range values {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if v == "critical" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // ParseProviderAccountsEnv parses the AGENT_STACK_PROVIDER_ACCOUNTS override

@@ -73,7 +73,9 @@ validation has not yet reached a terminal phase.
 Lifecycle: `pending → running → validating → completed | blocked`. A stack leaves
 `running` only when every child node is terminal; it then stays `validating`
 (never straight to `completed`) until the final-validation phase reaches
-`production_ready` (→ `completed`) or `blocked` (→ `blocked`). This guarantees a
+`production_ready` (→ `completed`) or `blocked` (→ `blocked`). When the dedicated
+adversarial gate is enabled, `production_ready` is unreachable until its shared
+branch audit passes (or every remaining risk is explicitly accepted). This guarantees a
 reconcile loop keyed on stack status never exits before final validation runs
 (#172).
 

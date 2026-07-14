@@ -33,6 +33,7 @@ type BranchValidationRequest struct {
 	Commands     []string      `json:"commands,omitempty"`
 	Provider     Provider      `json:"provider,omitempty"`
 	Model        string        `json:"model,omitempty"`
+	Effort       string        `json:"effort,omitempty"`
 	StageTimeout time.Duration `json:"stage_timeout,omitempty"`
 	ReportID     string        `json:"report_id,omitempty"`
 	StateDir     string        `json:"state_dir,omitempty"`
@@ -67,19 +68,22 @@ type BranchValidationACItem struct {
 
 // BranchValidationReport is the structured result surfaced back to the caller.
 type BranchValidationReport struct {
-	Verdict     string                          `json:"verdict"`
-	Summary     string                          `json:"summary"`
-	Repo        string                          `json:"repo"`
-	FeatureRef  string                          `json:"feature_ref"`
-	FeatureSHA  string                          `json:"feature_sha,omitempty"`
-	BaseRef     string                          `json:"base_ref,omitempty"`
-	Issues      []string                        `json:"issues,omitempty"`
-	Findings    []BranchValidationFinding       `json:"findings"`
-	Commands    []BranchValidationCommandResult `json:"commands"`
-	ACChecklist []BranchValidationACItem        `json:"ac_checklist"`
-	RawOutput   string                          `json:"raw_output,omitempty"`
-	ReportID    string                          `json:"report_id,omitempty"`
-	GeneratedAt time.Time                       `json:"generated_at"`
+	Verdict      string                          `json:"verdict"`
+	Summary      string                          `json:"summary"`
+	Repo         string                          `json:"repo"`
+	FeatureRef   string                          `json:"feature_ref"`
+	FeatureSHA   string                          `json:"feature_sha,omitempty"`
+	BaseRef      string                          `json:"base_ref,omitempty"`
+	Issues       []string                        `json:"issues,omitempty"`
+	Findings     []BranchValidationFinding       `json:"findings"`
+	Commands     []BranchValidationCommandResult `json:"commands"`
+	ACChecklist  []BranchValidationACItem        `json:"ac_checklist"`
+	RawOutput    string                          `json:"raw_output,omitempty"`
+	ReportID     string                          `json:"report_id,omitempty"`
+	ProviderUsed string                          `json:"provider_used,omitempty"`
+	ModelUsed    string                          `json:"model_used,omitempty"`
+	EffortUsed   string                          `json:"effort_used,omitempty"`
+	GeneratedAt  time.Time                       `json:"generated_at"`
 }
 
 // BranchValidationIssue is a gathered GitHub issue with its parsed acceptance
@@ -168,6 +172,7 @@ func (s BranchValidationService) Validate(ctx context.Context, req BranchValidat
 		BaseBranch:   featureRef,
 		RepoDir:      repoDir,
 		PlanModel:    req.Model,
+		PlanEffort:   req.Effort,
 		StageTimeout: req.StageTimeout,
 	}
 	res, err := RunProviderStageFunc(ctx, cfg, "plan", repoDir, prompt)
@@ -187,6 +192,9 @@ func (s BranchValidationService) Validate(ctx context.Context, req BranchValidat
 	report.BaseRef = strings.TrimSpace(req.BaseRef)
 	report.Issues = issueRefs(gathered)
 	report.ReportID = firstNonEmptyIntake(req.ReportID, defaultBranchValidationReportID)
+	report.ProviderUsed = string(cfg.Provider)
+	report.ModelUsed = strings.TrimSpace(req.Model)
+	report.EffortUsed = strings.TrimSpace(req.Effort)
 	if !branchValidationPromptPinnedToFeature(raw, report, featureSHA) {
 		report.Verdict = BranchValidationFail
 		report.Findings = append(report.Findings, BranchValidationFinding{

@@ -121,6 +121,7 @@ type IssueStackSubmitRequest struct {
 	Repo          string           `json:"repo"`
 	BaseBranch    string           `json:"base_branch"`
 	FeatureBranch string           `json:"feature_branch"`
+	EpicIssueRef  string           `json:"epic_issue_ref,omitempty"`
 	Issues        []string         `json:"issues"`
 	Depends       []string         `json:"depends,omitempty"`
 	Provider      Provider         `json:"provider,omitempty"`
@@ -239,6 +240,7 @@ func (s IssueStackService) Submit(ctx context.Context, req IssueStackSubmitReque
 		Repo:          req.Repo,
 		BaseBranch:    req.BaseBranch,
 		FeatureBranch: req.FeatureBranch,
+		EpicIssueRef:  req.EpicIssueRef,
 		Nodes:         nodes,
 	}, now)
 	if err != nil {
