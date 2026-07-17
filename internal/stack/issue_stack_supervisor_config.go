@@ -9,6 +9,18 @@ import (
 	"time"
 )
 
+type providerIssueStackBriefPlanner struct {
+	GitHub *GHClient
+}
+
+func (p providerIssueStackBriefPlanner) PlanImplementationBrief(ctx context.Context, cfg PipelineConfig) (string, error) {
+	gh := p.GitHub
+	if gh == nil {
+		gh = NewGH("")
+	}
+	return PlanImplementationBriefForStack(ctx, gh, cfg)
+}
+
 // issue_stack_supervisor_config.go holds the supervisor config/env accessors and
 // collaborator construction (pipeline starter, worker starter, branch manager,
 // and defaultIssueStackSupervisor wiring).
@@ -168,6 +180,7 @@ func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, ti
 	return IssueStackSupervisor{
 		Store: store, BranchManager: IssueStackGitBranchManager{GitHub: gh}, FinalBranchPreparer: finalBranchPreparer, GitHub: NewGitHubEvidenceClient(gh),
 		PipelineStore: pipelineStore, Starter: IssueStackDiskPipelineStarter{Store: pipelineStore, Worker: worker},
+		BriefPlanner:  providerIssueStackBriefPlanner{GitHub: gh},
 		WorkerStarter: worker, FinalValidator: IssueStackFinalValidationService{
 			// Final validation's QA lanes and provider review run under the
 			// final-review timeout class, not the tick timeout: a multi-minute

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,50 @@ import (
 	pipeline "github.com/teslashibe/agent-pipeline-go"
 	"github.com/teslashibe/agent-pipeline-go/internal/stack"
 )
+
+func TestRunSubmitPolicyFileUsesFreshStageGateDefaults(t *testing.T) {
+	t.Setenv("AGENT_STACK_PLAN_GATE", "")
+	t.Setenv("AGENT_STACK_CODE_GATE", "")
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	if err := os.WriteFile(path, []byte("review:\n  max_iterations: 9\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeStackService{}
+	factory := func(string) stackService { return fake }
+	var stdout, stderr bytes.Buffer
+	code := runSubmit(context.Background(), []string{
+		"-repo", "teslashibe/agent-pipeline-go", "-base-branch", "main",
+		"-feature-branch", "feature/stage-gates", "-issue", "88", "-policy", path,
+	}, &stdout, &stderr, factory)
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%s", code, stderr.String())
+	}
+	if fake.submitReq.Policy.Review.MaxIterations != 9 ||
+		fake.submitReq.Policy.StageGates.PlanGate != pipeline.SupervisorPlanGateRunning ||
+		fake.submitReq.Policy.StageGates.CodeGate != pipeline.SupervisorCodeGateMerged {
+		t.Fatalf("policy=%#v", fake.submitReq.Policy)
+	}
+}
+
+func TestRunSubmitPolicyFilePreservesExplicitStageGates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	raw := "stage_gates:\n  plan_gate: submitted\n  code_gate: merged\n"
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeStackService{}
+	var stdout, stderr bytes.Buffer
+	code := runSubmit(context.Background(), []string{
+		"-repo", "teslashibe/agent-pipeline-go", "-base-branch", "main",
+		"-feature-branch", "feature/explicit", "-issue", "88", "-policy", path,
+	}, &stdout, &stderr, func(string) stackService { return fake })
+	if code != 0 {
+		t.Fatalf("code=%d stderr=%s", code, stderr.String())
+	}
+	if fake.submitReq.Policy.StageGates.PlanGate != pipeline.SupervisorPlanGateSubmitted {
+		t.Fatalf("policy=%#v", fake.submitReq.Policy)
+	}
+}
 
 type fakeStackService struct {
 	submitReq     stack.IssueStackSubmitRequest

@@ -38,6 +38,9 @@ type PipelineConfig struct {
 	Repo        string   `json:"repo"` // "owner/name"
 	IssueNumber int      `json:"issue_number"`
 	BaseBranch  string   `json:"base_branch"` // default "main"
+	// InitialPlan is a previously generated, auditable implementation brief.
+	// When set, the pipeline reuses it and does not invoke the planning stage.
+	InitialPlan string `json:"initial_plan,omitempty"`
 
 	// PipelineID, when set, is used as the pipeline ID instead of generating a
 	// new one. The MCP server sets this so the detached worker writes state to

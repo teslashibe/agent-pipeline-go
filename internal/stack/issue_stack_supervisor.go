@@ -52,6 +52,12 @@ type IssueStackWorkerStarter interface {
 	StartWorker(ctx context.Context, pipelineID string, resume bool) error
 }
 
+// IssueStackBriefPlanner runs the read-only implementation-brief stage without
+// creating a coding worktree or branch.
+type IssueStackBriefPlanner interface {
+	PlanImplementationBrief(ctx context.Context, cfg PipelineConfig) (string, error)
+}
+
 type IssueStackFinalValidator interface {
 	ReconcileFinalValidation(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error
 }
@@ -94,6 +100,7 @@ type IssueStackSupervisor struct {
 	GitHub                    IssueStackGitHubClient
 	PipelineStore             PipelineStateReader
 	Starter                   PipelineStarter
+	BriefPlanner              IssueStackBriefPlanner
 	WorkerStarter             IssueStackWorkerStarter
 	FinalValidator            IssueStackFinalValidator
 	Operator                  OperatorInvoker

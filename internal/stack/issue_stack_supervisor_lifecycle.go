@@ -632,6 +632,9 @@ func (s IssueStackSupervisor) startRunnable(ctx, parentCtx context.Context, stac
 		s.persistBlocked(stack, "", "issue stack supervisor: pipeline starter is required", now)
 		return nil
 	}
+	if err := s.planEarlyBriefs(parentCtx, stack, report, now); err != nil {
+		return err
+	}
 	for _, runnable := range issueStackRunnableNodes(stack) {
 		node := issueStackNodeByIDMutable(stack, runnable.ID)
 		if node == nil || node.Status != IssueStackNodePending {
@@ -643,6 +646,7 @@ func (s IssueStackSupervisor) startRunnable(ctx, parentCtx context.Context, stac
 			continue
 		}
 		cfg := s.pipelineConfigForNode(stack, node)
+		cfg.InitialPlan = node.ImplementationBrief
 		// Start under the worker-start timeout class (derived from parentCtx, not
 		// the short tick ctx) so worktree creation on a large repo is not killed by
 		// the tick deadline (#205).
@@ -687,6 +691,73 @@ func (s IssueStackSupervisor) startRunnable(ctx, parentCtx context.Context, stac
 	return nil
 }
 
+func (s IssueStackSupervisor) planEarlyBriefs(ctx context.Context, stack *IssueStack, report *SupervisorReport, now time.Time) error {
+	if strings.TrimSpace(stack.PlanningMode) != "implementation_brief" ||
+		stack.Supervisor.Policy.StageGates.PlanGate == "merged" || s.BriefPlanner == nil {
+		return nil
+	}
+	for i := range stack.Nodes {
+		node := &stack.Nodes[i]
+		if node.Status != IssueStackNodePending || strings.TrimSpace(node.ImplementationBrief) != "" {
+			continue
+		}
+		if node.ImplementationBriefStatus == "running" {
+			// A running marker is written before provider invocation. Seeing it
+			// again means the process restarted mid-call; recover it once as a
+			// failed attempt so the normal bounded retry path can proceed.
+			node.ImplementationBriefStatus = "failed"
+			node.ImplementationBriefError = "planning interrupted before completion"
+			stack.AppendAudit("implementation_brief_recovered", node.ID, "", "failed", node.ImplementationBriefError, now)
+		}
+		if node.ImplementationBriefStatus == "failed" && node.ImplementationBriefAttempts >= 3 {
+			continue
+		}
+		if stack.Supervisor.Policy.StageGates.PlanGate == "running" && !dependenciesStarted(stack, node) {
+			continue
+		}
+		node.ImplementationBriefStatus = "running"
+		node.ImplementationBriefAttempts++
+		node.ImplementationBriefError = ""
+		node.UpdatedAt = now
+		stack.AppendAudit("implementation_brief_started", node.ID, "", "running", "read-only planning started without coding worktree", now)
+		if err := s.persistSideEffect(stack); err != nil {
+			return err
+		}
+		cfg := s.pipelineConfigForNode(stack, node)
+		brief, err := s.BriefPlanner.PlanImplementationBrief(ctx, cfg)
+		if err != nil {
+			node.ImplementationBriefStatus = "failed"
+			node.ImplementationBriefError = err.Error()
+			node.UpdatedAt = now
+			stack.AppendAudit("implementation_brief_failed", node.ID, "", "failed", err.Error(), now)
+			report.Decisions = append(report.Decisions, s.decision(SupervisorDecisionQueueStart, "plan_implementation_brief", node.Repo, node.IssueNumber, "", 0, err.Error(), now))
+			if err := s.persistSideEffect(stack); err != nil {
+				return err
+			}
+			continue
+		}
+		node.ImplementationBrief = strings.TrimSpace(brief)
+		node.ImplementationBriefStatus = "completed"
+		node.ImplementationBriefAt = &now
+		node.UpdatedAt = now
+		stack.AppendAudit("implementation_brief_completed", node.ID, "", "completed", "persisted for reuse after dependency merge", now)
+		if err := s.persistSideEffect(stack); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func dependenciesStarted(stack *IssueStack, node *IssueStackNode) bool {
+	for _, depID := range node.Dependencies {
+		dep := issueStackNodeByIDMutable(stack, depID)
+		if dep == nil || (dep.Status == IssueStackNodePending && strings.TrimSpace(dep.PipelineID) == "") {
+			return false
+		}
+	}
+	return true
+}
+
 func issueStackRunnableNodes(stack *IssueStack) []IssueStackNode {
 	if stack == nil {
 		return nil
@@ -727,10 +798,16 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 	if pipelineID == "" {
 		pipelineID = "agent-pipe-" + sanitizeIssueStackID(stack.StackID+"-"+node.ID)
 	}
+	planningMode := strings.TrimSpace(stack.PlanningMode)
+	if planningMode == "" {
+		// Persisted stacks created before PlanningMode was stored used
+		// implementation_brief for every child pipeline.
+		planningMode = PlanningModeImplementationBrief
+	}
 	cfg := PipelineConfig{
 		Provider: provider, Repo: node.Repo, IssueNumber: node.IssueNumber,
 		BaseBranch: stack.FeatureBranch, PipelineID: pipelineID,
-		PlanningMode: "implementation_brief",
+		PlanningMode: planningMode,
 		RepoDir:      strings.TrimSpace(s.RepoDir), WorktreeParent: strings.TrimSpace(s.WorktreeParent),
 		RulesDir: strings.TrimSpace(s.RulesDir), InjectAll: s.InjectAll,
 		RemoveWorktree:            s.RemoveWorktree,

@@ -9,6 +9,56 @@ import (
 	"time"
 )
 
+func TestIssueStackServiceSubmitDefaultsPlanningModeAndStageGates(t *testing.T) {
+	t.Setenv("AGENT_STACK_PLANNING_MODE", "")
+	service := IssueStackService{Store: NewIssueStackDiskStoreAt(t.TempDir())}
+	result, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		Repo: "teslashibe/agent-pipeline-go", BaseBranch: "main",
+		FeatureBranch: "feature/stage-gates", Issues: []string{"teslashibe/agent-pipeline-go#88"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.State.PlanningMode != PlanningModeImplementationBrief ||
+		result.State.Supervisor.Policy.StageGates.PlanGate != SupervisorPlanGateRunning ||
+		result.State.Supervisor.Policy.StageGates.CodeGate != SupervisorCodeGateMerged {
+		t.Fatalf("submitted defaults=%#v", result.State)
+	}
+
+	explicit, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		StackID: "explicit-planning", Repo: "teslashibe/agent-pipeline-go", BaseBranch: "main",
+		FeatureBranch: "feature/explicit", Issues: []string{"teslashibe/agent-pipeline-go#89"},
+		PlanningMode: PlanningModeFull,
+		Policy: SupervisorPolicy{StageGates: SupervisorStageGatePolicy{
+			PlanGate: SupervisorPlanGateSubmitted, CodeGate: SupervisorCodeGateMerged,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicit.State.PlanningMode != PlanningModeFull ||
+		explicit.State.Supervisor.Policy.StageGates.PlanGate != SupervisorPlanGateSubmitted {
+		t.Fatalf("explicit state=%#v", explicit.State)
+	}
+}
+
+func TestIssueStackServicePartialPolicyGetsNewStageGateDefaults(t *testing.T) {
+	service := IssueStackService{Store: NewIssueStackDiskStoreAt(t.TempDir())}
+	result, err := service.Submit(context.Background(), IssueStackSubmitRequest{
+		Repo: "teslashibe/agent-pipeline-go", BaseBranch: "main", FeatureBranch: "feature/partial",
+		Issues: []string{"teslashibe/agent-pipeline-go#88"},
+		Policy: SupervisorPolicy{Review: SupervisorReviewPolicy{MaxIterations: 9}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.State.Supervisor.Policy.Review.MaxIterations != 9 ||
+		result.State.Supervisor.Policy.StageGates.PlanGate != SupervisorPlanGateRunning ||
+		result.State.Supervisor.Policy.StageGates.CodeGate != SupervisorCodeGateMerged {
+		t.Fatalf("partial policy=%#v", result.State.Supervisor.Policy)
+	}
+}
+
 // AC 1: a stack submitted with a policy persists it in stack state and status
 // returns it.
 func TestIssueStackServiceSubmitPersistsSupervisorPolicy(t *testing.T) {

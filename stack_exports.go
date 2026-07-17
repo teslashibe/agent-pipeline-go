@@ -9,6 +9,7 @@ import "time"
 
 var (
 	ApplyFinalValidationPhase       = applyFinalValidationPhase
+	PlanImplementationBriefForStack = PlanImplementationBrief
 	AdversarialGateRequiredAndOpen  = adversarialGateRequiredAndOpen
 	ContainsLane                    = containsLane
 	CriticalQARuntimeFinding        = criticalQARuntimeFinding

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -125,6 +126,7 @@ type IssueStackSubmitRequest struct {
 	Issues        []string         `json:"issues"`
 	Depends       []string         `json:"depends,omitempty"`
 	Provider      Provider         `json:"provider,omitempty"`
+	PlanningMode  string           `json:"planning_mode,omitempty"`
 	Policy        SupervisorPolicy `json:"policy,omitempty"`
 	// Force allows overwriting an existing non-terminal stack. Without it,
 	// Submit refuses to clobber a live stack and lose node progress (#157).
@@ -247,7 +249,18 @@ func (s IssueStackService) Submit(ctx context.Context, req IssueStackSubmitReque
 		return IssueStackSubmitResult{}, NewIssueStackError(IssueStackErrorValidationFailed, err.Error(), err)
 	}
 	stack.Provider = provider
+	stack.PlanningMode = strings.TrimSpace(req.PlanningMode)
+	if stack.PlanningMode == "" {
+		stack.PlanningMode = strings.TrimSpace(os.Getenv("AGENT_STACK_PLANNING_MODE"))
+	}
+	if stack.PlanningMode == "" {
+		stack.PlanningMode = "implementation_brief"
+	}
 	stack.Supervisor.Policy = req.Policy
+	if reflect.DeepEqual(req.Policy, SupervisorPolicy{}) {
+		stack.Supervisor.Policy = DefaultSupervisorPolicy()
+	}
+	stack.Supervisor.Policy.NormalizeForNewSubmission()
 	stack.NormalizeSupervisorPolicy()
 	autoCommit := issueStackAutoCommitProviderChangesFromEnv()
 	attachIssueStackPipelineConfigs(stack, provider, autoCommit)

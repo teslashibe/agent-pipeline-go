@@ -18,6 +18,7 @@ import (
 type SupervisorPolicy struct {
 	Merge      SupervisorMergePolicy      `json:"merge" yaml:"merge"`
 	Review     SupervisorReviewPolicy     `json:"review" yaml:"review"`
+	StageGates SupervisorStageGatePolicy  `json:"stage_gates,omitempty" yaml:"stage_gates,omitempty"`
 	Escalation SupervisorEscalationPolicy `json:"escalation" yaml:"escalation"`
 	Operator   SupervisorOperatorPolicy   `json:"operator" yaml:"operator"`
 	Cleanup    SupervisorCleanupPolicy    `json:"cleanup" yaml:"cleanup"`
@@ -83,6 +84,21 @@ type SupervisorEscalationPolicy struct {
 	AfterBlockedTicks int    `json:"after_blocked_ticks" yaml:"after_blocked_ticks"`
 	Channel           string `json:"channel,omitempty" yaml:"channel,omitempty"`
 	Mention           string `json:"mention,omitempty" yaml:"mention,omitempty"`
+}
+
+const (
+	SupervisorPlanGateSubmitted = "submitted"
+	SupervisorPlanGateRunning   = "running"
+	SupervisorPlanGateMerged    = "merged"
+	SupervisorCodeGateMerged    = "merged"
+)
+
+// SupervisorStageGatePolicy controls when dependency-aware planning and coding
+// may start. It applies only to implementation_brief planning; full and skip
+// retain the legacy all-dependencies-merged launch behavior.
+type SupervisorStageGatePolicy struct {
+	PlanGate string `json:"plan_gate,omitempty" yaml:"plan_gate,omitempty"`
+	CodeGate string `json:"code_gate,omitempty" yaml:"code_gate,omitempty"`
 }
 
 // SupervisorOperatorPolicy governs the agent-operator recovery step (issue
@@ -328,8 +344,12 @@ func NormalizeSweepFollowUps(v string) string {
 // file or env override is present.
 func DefaultSupervisorPolicy() SupervisorPolicy {
 	p := SupervisorPolicy{
-		Merge:    SupervisorMergePolicy{ChildPRs: SupervisorMergeSupervisor, FinalPR: SupervisorMergeHuman},
-		Review:   SupervisorReviewPolicy{MaxIterations: 7, DeferredACs: SupervisorDeferredACsBlock},
+		Merge:  SupervisorMergePolicy{ChildPRs: SupervisorMergeSupervisor, FinalPR: SupervisorMergeHuman},
+		Review: SupervisorReviewPolicy{MaxIterations: 7, DeferredACs: SupervisorDeferredACsBlock},
+		StageGates: SupervisorStageGatePolicy{
+			PlanGate: SupervisorPlanGateRunning,
+			CodeGate: SupervisorCodeGateMerged,
+		},
 		Operator: SupervisorOperatorPolicy{Mode: SupervisorOperatorModeAct},
 	}
 	p.AdversarialFinal.Enabled = true
@@ -356,6 +376,16 @@ func (p *SupervisorPolicy) Normalize() {
 	if strings.TrimSpace(p.Review.DeferredACs) == "" {
 		p.Review.DeferredACs = SupervisorDeferredACsBlock
 	}
+	if strings.TrimSpace(p.StageGates.CodeGate) == "" && strings.TrimSpace(p.StageGates.PlanGate) == "" {
+		// An absent block identifies persisted pre-stage-gate stacks. Keep their
+		// strict dependency behavior instead of silently enabling early planning.
+		p.StageGates.PlanGate = SupervisorPlanGateMerged
+		p.StageGates.CodeGate = SupervisorCodeGateMerged
+	}
+	p.StageGates.PlanGate = normalizeToken(p.StageGates.PlanGate, SupervisorPlanGateRunning,
+		SupervisorPlanGateSubmitted, SupervisorPlanGateRunning, SupervisorPlanGateMerged)
+	p.StageGates.CodeGate = normalizeToken(p.StageGates.CodeGate, SupervisorCodeGateMerged,
+		SupervisorCodeGateMerged)
 	if p.Escalation.AfterBlockedTicks < 0 {
 		p.Escalation.AfterBlockedTicks = 0
 	}
@@ -509,6 +539,22 @@ func (p *SupervisorPolicy) Normalize() {
 	}
 }
 
+// NormalizeForNewSubmission applies current defaults before the compatibility
+// normalizer. This explicitly distinguishes a newly submitted partial policy
+// from a persisted legacy policy whose absent stage_gates must remain strict.
+func (p *SupervisorPolicy) NormalizeForNewSubmission() {
+	if p == nil {
+		return
+	}
+	if strings.TrimSpace(p.StageGates.PlanGate) == "" && strings.TrimSpace(p.StageGates.CodeGate) == "" {
+		p.StageGates = SupervisorStageGatePolicy{
+			PlanGate: SupervisorPlanGateRunning,
+			CodeGate: SupervisorCodeGateMerged,
+		}
+	}
+	p.Normalize()
+}
+
 // SupervisorAutoApproves reports whether the policy grants the supervisor
 // authority to auto-approve/merge child PRs.
 func (p SupervisorPolicy) SupervisorAutoApproves() bool {
@@ -569,8 +615,9 @@ func ResolveSupervisorPolicy(path string) (SupervisorPolicy, error) {
 		}
 		p = loaded
 	}
+	p.NormalizeForNewSubmission()
 	applySupervisorPolicyEnv(&p)
-	p.Normalize()
+	p.NormalizeForNewSubmission()
 	return p, nil
 }
 
@@ -595,6 +642,12 @@ func applySupervisorPolicyEnv(p *SupervisorPolicy) {
 	}
 	if v := envTrim("AGENT_STACK_DEFERRED_ACS"); v != "" {
 		p.Review.DeferredACs = v
+	}
+	if v := envTrim("AGENT_STACK_PLAN_GATE"); v != "" {
+		p.StageGates.PlanGate = v
+	}
+	if v := envTrim("AGENT_STACK_CODE_GATE"); v != "" {
+		p.StageGates.CodeGate = v
 	}
 	if v := envTrim("AGENT_STACK_ESCALATION_AFTER_BLOCKED_TICKS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
