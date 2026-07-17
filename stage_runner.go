@@ -9,6 +9,35 @@ import (
 	"time"
 )
 
+const implementationBriefPromptSuffix = "\n\nReturn a concise implementation brief: files/seams to change, ordered implementation steps, compatibility constraints, and validation commands. Do not produce a broad architecture essay."
+
+// PlanImplementationBrief executes only the read-only planning stage. It does
+// not create a worktree or branch and is therefore safe before dependency merge.
+func PlanImplementationBrief(ctx context.Context, gh *GHClient, cfg PipelineConfig) (string, error) {
+	issue, err := gh.FetchIssue(ctx, cfg.Repo, cfg.IssueNumber)
+	if err != nil {
+		return "", fmt.Errorf("fetch issue #%d: %w", cfg.IssueNumber, err)
+	}
+	prompt := buildPlanPrompt(cfg.Repo, issue) + implementationBriefPromptSuffix
+	prompt = injectRules(prompt, cfg, "plan")
+	// Standalone planning is intentionally non-persisting, but runStage's
+	// cancellation seam expects a store. Use an empty in-memory store rather
+	// than attaching pipeline state or creating a coding pipeline/worktree.
+	result, err := runStandalonePlanningStage(ctx, cfg, prompt)
+	if err != nil {
+		return "", err
+	}
+	brief := strings.TrimSpace(result.Result)
+	if brief == "" {
+		return "", errors.New("implementation brief was empty")
+	}
+	return brief, nil
+}
+
+func runStandalonePlanningStage(ctx context.Context, cfg PipelineConfig, prompt string) (*StageResult, error) {
+	return runStage(ctx, cfg, NewPipelineStore(), "", "plan", cfg.RepoDir, prompt)
+}
+
 // RunPipeline executes the plan -> code -> review/fix loop -> PR pipeline
 // asynchronously in the current process. Prefer RunPipelineDetached (which
 // spawns a worker subprocess) for production use; this entry point is kept for
@@ -296,7 +325,10 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		return
 	}
 
-	plan := state.Plan
+	plan := strings.TrimSpace(state.Plan)
+	if plan == "" {
+		plan = strings.TrimSpace(cfg.InitialPlan)
+	}
 	if plan == "" {
 		switch normalizePlanningMode(cfg.PlanningMode, PlanningModeFull) {
 		case PlanningModeSkip:
@@ -304,7 +336,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		default:
 			planPrompt := buildPlanPrompt(cfg.Repo, issue)
 			if cfg.PlanningMode == PlanningModeImplementationBrief {
-				planPrompt += "\n\nReturn a concise implementation brief: files/seams to change, ordered implementation steps, compatibility constraints, and validation commands. Do not produce a broad architecture essay."
+				planPrompt += implementationBriefPromptSuffix
 			}
 			planPrompt = injectRules(planPrompt, cfg, "plan")
 			planResult, err := runStage(ctx, cfg, store, state.ID, "plan", wt.Path, planPrompt)

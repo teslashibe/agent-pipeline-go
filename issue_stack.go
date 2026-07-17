@@ -118,6 +118,7 @@ type IssueStack struct {
 	FeatureBranch   string                     `json:"feature_branch"`
 	EpicIssueRef    string                     `json:"epic_issue_ref,omitempty"`
 	Provider        Provider                   `json:"provider,omitempty"`
+	PlanningMode    string                     `json:"planning_mode,omitempty"`
 	Status          string                     `json:"status"`
 	Version         int                        `json:"version,omitempty"`
 	Nodes           []IssueStackNode           `json:"nodes"`
@@ -330,23 +331,28 @@ func (s *IssueStack) NormalizeSupervisorPolicy() {
 }
 
 type IssueStackNode struct {
-	ID             string                    `json:"id"`
-	IssueRef       string                    `json:"issue_ref"`
-	Repo           string                    `json:"repo"`
-	IssueNumber    int                       `json:"issue_number"`
-	Status         string                    `json:"status"`
-	Dependencies   []string                  `json:"dependencies,omitempty"`
-	PipelineID     string                    `json:"pipeline_id,omitempty"`
-	PipelineConfig *IssueStackPipelineConfig `json:"pipeline_config,omitempty"`
-	PRNumber       int                       `json:"pr_number,omitempty"`
-	PRURL          string                    `json:"pr_url,omitempty"`
-	Merged         bool                      `json:"merged"`
-	MergedBranch   string                    `json:"merged_branch,omitempty"`
-	MergeState     string                    `json:"merge_state,omitempty"`
-	Error          string                    `json:"error,omitempty"`
-	BlockingReason string                    `json:"blocking_reason,omitempty"`
-	BlockedTicks   int                       `json:"blocked_ticks,omitempty"`
-	StartAttempts  int                       `json:"start_attempts,omitempty"`
+	ID                          string                    `json:"id"`
+	IssueRef                    string                    `json:"issue_ref"`
+	Repo                        string                    `json:"repo"`
+	IssueNumber                 int                       `json:"issue_number"`
+	Status                      string                    `json:"status"`
+	Dependencies                []string                  `json:"dependencies,omitempty"`
+	ImplementationBrief         string                    `json:"implementation_brief,omitempty"`
+	ImplementationBriefStatus   string                    `json:"implementation_brief_status,omitempty"`
+	ImplementationBriefAt       *time.Time                `json:"implementation_brief_at,omitempty"`
+	ImplementationBriefError    string                    `json:"implementation_brief_error,omitempty"`
+	ImplementationBriefAttempts int                       `json:"implementation_brief_attempts,omitempty"`
+	PipelineID                  string                    `json:"pipeline_id,omitempty"`
+	PipelineConfig              *IssueStackPipelineConfig `json:"pipeline_config,omitempty"`
+	PRNumber                    int                       `json:"pr_number,omitempty"`
+	PRURL                       string                    `json:"pr_url,omitempty"`
+	Merged                      bool                      `json:"merged"`
+	MergedBranch                string                    `json:"merged_branch,omitempty"`
+	MergeState                  string                    `json:"merge_state,omitempty"`
+	Error                       string                    `json:"error,omitempty"`
+	BlockingReason              string                    `json:"blocking_reason,omitempty"`
+	BlockedTicks                int                       `json:"blocked_ticks,omitempty"`
+	StartAttempts               int                       `json:"start_attempts,omitempty"`
 	// RebaseRefixAttempts counts how many times the supervisor has rebased-and-
 	// refixed this node's conflicting child PR (#206). Reset to zero when merged.
 	RebaseRefixAttempts int `json:"rebase_refix_attempts,omitempty"`

@@ -9,6 +9,8 @@ import pipeline "github.com/teslashibe/agent-pipeline-go"
 
 type (
 	PipelineCheckSummary             = pipeline.PipelineCheckSummary
+	SupervisorStageGatePolicy        = pipeline.SupervisorStageGatePolicy
+	SupervisorReviewPolicy           = pipeline.SupervisorReviewPolicy
 	PipelineApprovalState            = pipeline.PipelineApprovalState
 	ReviewVerdict                    = pipeline.ReviewVerdict
 	QARuntimeFinding                 = pipeline.QARuntimeFinding
@@ -82,6 +84,16 @@ type (
 	TicketRef                        = pipeline.TicketRef
 	UIReviewConfig                   = pipeline.UIReviewConfig
 	WorkerStarterConfig              = pipeline.WorkerStarterConfig
+)
+
+const (
+	PlanningModeImplementationBrief = pipeline.PlanningModeImplementationBrief
+	PlanningModeFull                = pipeline.PlanningModeFull
+	PlanningModeSkip                = pipeline.PlanningModeSkip
+	SupervisorPlanGateSubmitted     = pipeline.SupervisorPlanGateSubmitted
+	SupervisorPlanGateRunning       = pipeline.SupervisorPlanGateRunning
+	SupervisorPlanGateMerged        = pipeline.SupervisorPlanGateMerged
+	SupervisorCodeGateMerged        = pipeline.SupervisorCodeGateMerged
 )
 
 var ClassifySupervisorInfraError = pipeline.ClassifySupervisorInfraError
@@ -280,6 +292,7 @@ var (
 	FetchBranchRefs                   = pipeline.FetchBranchRefs
 	ParseProviderAccountsEnv          = pipeline.ParseProviderAccountsEnv
 	NewBranchValidationDiskStoreAt    = pipeline.NewBranchValidationDiskStoreAt
+	PlanImplementationBriefForStack   = pipeline.PlanImplementationBriefForStack
 
 	// unexported core helpers mapped to the names the moved code uses
 	applyFinalValidationPhase       = pipeline.ApplyFinalValidationPhase

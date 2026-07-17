@@ -2,6 +2,25 @@
 
 ## Default unattended policy
 
+### Stage-level dependency gates
+
+New stacks persist `stage_gates.plan_gate=running` and
+`stage_gates.code_gate=merged`. With `planning_mode=implementation_brief`, a
+dependent may run its read-only brief once all dependencies have started. The
+brief and its status/timestamps/errors are persisted and audited on the node.
+This phase never creates a pipeline, coding worktree, or branch.
+
+The normal child pipeline remains blocked until every dependency PR is merged
+into the feature branch. It then starts from the current feature branch with
+the persisted brief as `initial_plan`, skipping the provider planning stage.
+`plan_gate=submitted` permits briefs immediately after stack submission;
+`plan_gate=merged` preserves strict dependency behavior. Full and skip planning
+always retain the strict legacy launch gate. Persisted stacks with no
+`stage_gates` block normalize to `merged/merged` for backward compatibility.
+Environment overrides are `AGENT_STACK_PLAN_GATE` and
+`AGENT_STACK_CODE_GATE`; policy YAML/JSON, CLI submit policy files, and MCP
+submit policy payloads use the same `stage_gates` object.
+
 Fresh stacks default to supervisor merges for child PRs and human merge for the
 final PR. Review allows seven iterations and blocks deferred acceptance
 criteria. Operator automation runs in `act` mode through Codex using
