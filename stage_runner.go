@@ -298,25 +298,33 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 
 	plan := state.Plan
 	if plan == "" {
-		planPrompt := buildPlanPrompt(cfg.Repo, issue)
-		planPrompt = injectRules(planPrompt, cfg, "plan")
-		planResult, err := runStage(ctx, cfg, store, state.ID, "plan", wt.Path, planPrompt)
-		if err != nil {
-			if cancelled() {
+		switch normalizePlanningMode(cfg.PlanningMode, PlanningModeFull) {
+		case PlanningModeSkip:
+			plan = "Implement the issue exactly as specified. Treat its acceptance criteria, constraints, and referenced repository guidance as the implementation plan."
+		default:
+			planPrompt := buildPlanPrompt(cfg.Repo, issue)
+			if cfg.PlanningMode == PlanningModeImplementationBrief {
+				planPrompt += "\n\nReturn a concise implementation brief: files/seams to change, ordered implementation steps, compatibility constraints, and validation commands. Do not produce a broad architecture essay."
+			}
+			planPrompt = injectRules(planPrompt, cfg, "plan")
+			planResult, err := runStage(ctx, cfg, store, state.ID, "plan", wt.Path, planPrompt)
+			if err != nil {
+				if cancelled() {
+					return
+				}
+				if reason, ok := limitPauseReason("plan run", err); ok {
+					pause("plan", reason)
+					return
+				}
+				if reason, ok := authPauseReason("plan run", cfg.IssueNumber, state.ID, err); ok {
+					pause("plan", reason)
+					return
+				}
+				fail("plan", classifiedReason("plan run", err))
 				return
 			}
-			if reason, ok := limitPauseReason("plan run", err); ok {
-				pause("plan", reason)
-				return
-			}
-			if reason, ok := authPauseReason("plan run", cfg.IssueNumber, state.ID, err); ok {
-				pause("plan", reason)
-				return
-			}
-			fail("plan", classifiedReason("plan run", err))
-			return
+			plan = strings.TrimSpace(planResult.Result)
 		}
-		plan = strings.TrimSpace(planResult.Result)
 		if plan == "" {
 			fail("plan", "plan agent returned empty result")
 			return

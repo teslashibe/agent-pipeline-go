@@ -124,20 +124,20 @@ func TestSupervisorPolicyAdversarialExplicitFalseIsPreserved(t *testing.T) {
 func TestDefaultSupervisorPolicy(t *testing.T) {
 	clearPolicyEnv(t)
 	p := DefaultSupervisorPolicy()
-	if p.Merge.ChildPRs != SupervisorMergeHuman {
-		t.Errorf("merge.child_prs default = %q, want %q", p.Merge.ChildPRs, SupervisorMergeHuman)
+	if p.Merge.ChildPRs != SupervisorMergeSupervisor {
+		t.Errorf("merge.child_prs default = %q, want %q", p.Merge.ChildPRs, SupervisorMergeSupervisor)
 	}
 	if p.Merge.FinalPR != SupervisorMergeHuman {
 		t.Errorf("merge.final_pr default = %q, want %q", p.Merge.FinalPR, SupervisorMergeHuman)
 	}
-	if p.Review.MaxIterations != 5 {
-		t.Errorf("review.max_iterations default = %d, want 5", p.Review.MaxIterations)
+	if p.Review.MaxIterations != 7 {
+		t.Errorf("review.max_iterations default = %d, want 7", p.Review.MaxIterations)
 	}
 	if p.Review.DeferredACs != SupervisorDeferredACsBlock {
 		t.Errorf("review.deferred_acs default = %q, want %q", p.Review.DeferredACs, SupervisorDeferredACsBlock)
 	}
-	if p.Operator.Mode != SupervisorOperatorModeOff {
-		t.Errorf("operator.mode default = %q, want %q", p.Operator.Mode, SupervisorOperatorModeOff)
+	if p.Operator.Mode != SupervisorOperatorModeAct {
+		t.Errorf("operator.mode default = %q, want %q", p.Operator.Mode, SupervisorOperatorModeAct)
 	}
 	// AC 5 cleanup defaults.
 	if p.Cleanup.OnNodeMerge != SupervisorCleanupDeleteRemoteBranch {
@@ -155,11 +155,11 @@ func TestDefaultSupervisorPolicy(t *testing.T) {
 	if p.FinalReview.Provider != DefaultFinalReviewProvider {
 		t.Errorf("final_review.provider default = %q, want %q", p.FinalReview.Provider, DefaultFinalReviewProvider)
 	}
-	if p.FinalReview.Model != "" || p.FinalReview.Timeout != "" || len(p.FinalReview.Failover) != 0 {
-		t.Errorf("final_review model/timeout/failover should default empty, got %+v", p.FinalReview)
+	if p.FinalReview.Model != DefaultAgentModel || p.FinalReview.Timeout != "" || len(p.FinalReview.Failover) != 0 {
+		t.Errorf("final_review model/timeout/failover defaults wrong, got %+v", p.FinalReview)
 	}
-	if p.AdversarialFinal.Enabled {
-		t.Errorf("adversarial_final.enabled default = true, want false for backward compatibility")
+	if !p.AdversarialFinal.Enabled {
+		t.Errorf("adversarial_final.enabled default = false, want true")
 	}
 	if p.AdversarialFinal.Provider != DefaultAdversarialProvider || p.AdversarialFinal.Effort != DefaultAdversarialEffort || p.AdversarialFinal.FixLoop.MaxIterations != 0 {
 		t.Errorf("adversarial_final defaults = %+v", p.AdversarialFinal)

@@ -492,6 +492,7 @@ type IssueStackPipelineConfig struct {
 	BaseBranch                string   `json:"base_branch"`
 	PipelineID                string   `json:"pipeline_id"`
 	AutoCommitProviderChanges bool     `json:"auto_commit_provider_changes,omitempty"`
+	PlanningMode              string   `json:"planning_mode,omitempty"`
 }
 
 type IssueStackAuditEvent struct {

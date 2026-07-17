@@ -72,6 +72,7 @@ type WorkspacePipelineDefaults struct {
 	CodeModel           string `yaml:"code_model,omitempty"`
 	ReviewModel         string `yaml:"review_model,omitempty"`
 	FixModel            string `yaml:"fix_model,omitempty"`
+	PlanningMode        string `yaml:"planning_mode,omitempty"`
 	Effort              string `yaml:"effort,omitempty"`
 	PlanEffort          string `yaml:"plan_effort,omitempty"`
 	CodeEffort          string `yaml:"code_effort,omitempty"`
@@ -269,6 +270,11 @@ func (p WorkspacePipelineDefaults) Validate() error {
 	}
 	if p.MaxReviewIterations <= 0 {
 		return fmt.Errorf("max_review_iterations must be greater than 0")
+	}
+	switch strings.ToLower(strings.TrimSpace(p.PlanningMode)) {
+	case "", PlanningModeAuto, PlanningModeFull, PlanningModeImplementationBrief, PlanningModeSkip:
+	default:
+		return fmt.Errorf("planning_mode must be auto, full, implementation_brief, or skip")
 	}
 	switch strings.ToLower(strings.TrimSpace(p.DeferredACs)) {
 	case "", DeferredACsBlock, DeferredACsAllow:

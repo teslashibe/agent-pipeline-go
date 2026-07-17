@@ -1,5 +1,16 @@
 # Provider spec — provider seam, per-stage model/effort, env overrides
 
+## Current defaults
+
+New issue pipelines use Codex with `gpt-5.6-sol` and `low` effort for plan,
+code, review, and fix. The stage timeout is four hours and review permits seven
+iterations. Workspace issue pipelines default `planning_mode` to
+`implementation_brief`; supported values are `auto`, `full`,
+`implementation_brief`, and `skip`. `auto` currently resolves to the concise
+implementation brief. `skip` bypasses the planning agent but supplies the code
+stage with an issue-driven implementation instruction, so the code prompt never
+receives an empty plan.
+
 > **Living per-subsystem spec.** Current, code-verified behavior of the provider
 > seam over `codegen-go`, per-stage model/effort resolution, and the
 > `AGENT_STACK_*` env overrides. Read this before touching provider selection or

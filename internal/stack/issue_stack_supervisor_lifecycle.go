@@ -730,7 +730,8 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 	cfg := PipelineConfig{
 		Provider: provider, Repo: node.Repo, IssueNumber: node.IssueNumber,
 		BaseBranch: stack.FeatureBranch, PipelineID: pipelineID,
-		RepoDir: strings.TrimSpace(s.RepoDir), WorktreeParent: strings.TrimSpace(s.WorktreeParent),
+		PlanningMode: "implementation_brief",
+		RepoDir:      strings.TrimSpace(s.RepoDir), WorktreeParent: strings.TrimSpace(s.WorktreeParent),
 		RulesDir: strings.TrimSpace(s.RulesDir), InjectAll: s.InjectAll,
 		RemoveWorktree:            s.RemoveWorktree,
 		AutoCommitProviderChanges: s.AutoCommitProviderChanges || (node.PipelineConfig != nil && node.PipelineConfig.AutoCommitProviderChanges),
@@ -751,6 +752,9 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 		// cross-provider failover (#203).
 		ProviderAccounts: stackProviderAccounts(stack.Supervisor.Policy.Providers.Accounts),
 		AccountRotation:  strings.TrimSpace(stack.Supervisor.Policy.Providers.AccountRotation),
+	}
+	if node.PipelineConfig != nil && strings.TrimSpace(node.PipelineConfig.PlanningMode) != "" {
+		cfg.PlanningMode = node.PipelineConfig.PlanningMode
 	}
 	return applyIssueStackPipelineEnv(cfg)
 }

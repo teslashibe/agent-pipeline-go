@@ -20,7 +20,13 @@ workspaces:
     pipeline:
       provider: codex
       base_branch: main
-      max_review_iterations: 5
+      plan_model: gpt-5.6-sol
+      code_model: gpt-5.6-sol
+      review_model: gpt-5.6-sol
+      fix_model: gpt-5.6-sol
+      effort: low
+      planning_mode: implementation_brief
+      max_review_iterations: 7
     release:
       auto_release: false
       require_approval: true
@@ -55,7 +61,13 @@ workspaces:
       # branches are opt-in via feature_branch_key (#84).
       feature_branches:
         agent-harness-v1: feature/agent-harness-v1
-      max_review_iterations: 5
+      plan_model: gpt-5.6-sol
+      code_model: gpt-5.6-sol
+      review_model: gpt-5.6-sol
+      fix_model: gpt-5.6-sol
+      effort: low
+      planning_mode: implementation_brief
+      max_review_iterations: 7
     release:
       auto_release: false
       require_approval: true

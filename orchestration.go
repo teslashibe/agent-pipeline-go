@@ -236,6 +236,7 @@ func pipelineConfigForPacket(packet ScopePacket, issue TicketRef, workspace Work
 		CodeModel:                 workspace.Pipeline.CodeModel,
 		ReviewModel:               workspace.Pipeline.ReviewModel,
 		FixModel:                  workspace.Pipeline.FixModel,
+		PlanningMode:              normalizePlanningMode(workspace.Pipeline.PlanningMode, PlanningModeImplementationBrief),
 		Effort:                    workspace.Pipeline.Effort,
 		PlanEffort:                workspace.Pipeline.PlanEffort,
 		CodeEffort:                workspace.Pipeline.CodeEffort,

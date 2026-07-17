@@ -220,8 +220,8 @@ type SupervisorTimeoutPolicy struct {
 // worktree/fetch setup is not killed by a tick-sized bound (#205).
 const (
 	DefaultSupervisorTickSeconds        = 5
-	DefaultSupervisorStageSeconds       = 30 * 60
-	DefaultSupervisorFinalReviewSeconds = 30 * 60
+	DefaultSupervisorStageSeconds       = 4 * 60 * 60
+	DefaultSupervisorFinalReviewSeconds = 4 * 60 * 60
 	DefaultSupervisorWorkerStartSeconds = 5 * 60
 	// DefaultSupervisorWorkerStartMaxAttempts is the retry cap for worker-start
 	// timeouts before a node escalates (#205).
@@ -248,13 +248,13 @@ const (
 	SupervisorOperatorModeDaemon = "daemon"
 )
 
-// Operator provider/model/effort defaults (issue #156): claude/opus/high.
+// Operator defaults use Codex because gpt-5.6-sol is a Codex model.
 const (
-	DefaultOperatorProvider        = "claude"
-	DefaultOperatorModel           = "opus"
-	DefaultOperatorEffort          = "high"
-	DefaultOperatorActionsPerNode  = 3
-	DefaultOperatorActionsPerStack = 10
+	DefaultOperatorProvider        = "codex"
+	DefaultOperatorModel           = DefaultAgentModel
+	DefaultOperatorEffort          = DefaultAgentEffort
+	DefaultOperatorActionsPerNode  = 5
+	DefaultOperatorActionsPerStack = 30
 )
 
 // DefaultRebaseRefixMaxAttempts bounds rebase-and-refix cycles for a conflicting
@@ -280,7 +280,7 @@ const (
 	SupervisorAdversarialRisksFollowUp   = "follow_up"
 	SupervisorAdversarialTimeoutResume   = "resume"
 	DefaultAdversarialProvider           = "codex"
-	DefaultAdversarialEffort             = "high"
+	DefaultAdversarialEffort             = DefaultAgentEffort
 	DefaultAdversarialTimeoutSeconds     = 4 * 60 * 60
 )
 
@@ -327,7 +327,12 @@ func NormalizeSweepFollowUps(v string) string {
 // DefaultSupervisorPolicy returns the fully-defaulted policy applied when no
 // file or env override is present.
 func DefaultSupervisorPolicy() SupervisorPolicy {
-	p := SupervisorPolicy{}
+	p := SupervisorPolicy{
+		Merge:    SupervisorMergePolicy{ChildPRs: SupervisorMergeSupervisor, FinalPR: SupervisorMergeHuman},
+		Review:   SupervisorReviewPolicy{MaxIterations: 7, DeferredACs: SupervisorDeferredACsBlock},
+		Operator: SupervisorOperatorPolicy{Mode: SupervisorOperatorModeAct},
+	}
+	p.AdversarialFinal.Enabled = true
 	p.Normalize()
 	return p
 }
@@ -425,8 +430,14 @@ func (p *SupervisorPolicy) Normalize() {
 	if strings.TrimSpace(p.FinalReview.Provider) == "" {
 		p.FinalReview.Provider = DefaultFinalReviewProvider
 	}
+	if strings.TrimSpace(p.FinalReview.Model) == "" {
+		p.FinalReview.Model = DefaultAgentModel
+	}
 	if strings.TrimSpace(p.AdversarialFinal.Provider) == "" {
 		p.AdversarialFinal.Provider = DefaultAdversarialProvider
+	}
+	if strings.TrimSpace(p.AdversarialFinal.Model) == "" {
+		p.AdversarialFinal.Model = DefaultAgentModel
 	}
 	if strings.TrimSpace(p.AdversarialFinal.Effort) == "" {
 		p.AdversarialFinal.Effort = DefaultAdversarialEffort
@@ -550,7 +561,7 @@ func (p *SupervisorPolicy) markAdversarialPresence(raw []byte) {
 // file values, and returns the normalized policy. An empty path skips the file
 // layer.
 func ResolveSupervisorPolicy(path string) (SupervisorPolicy, error) {
-	var p SupervisorPolicy
+	p := DefaultSupervisorPolicy()
 	if strings.TrimSpace(path) != "" {
 		loaded, err := LoadSupervisorPolicyFile(path)
 		if err != nil {

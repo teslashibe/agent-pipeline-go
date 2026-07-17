@@ -6,6 +6,30 @@ import (
 	"time"
 )
 
+const (
+	PlanningModeAuto                = "auto"
+	PlanningModeFull                = "full"
+	PlanningModeImplementationBrief = "implementation_brief"
+	PlanningModeSkip                = "skip"
+	DefaultAgentModel               = "gpt-5.6-sol"
+	DefaultAgentEffort              = "low"
+)
+
+func normalizePlanningMode(mode, fallback string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case PlanningModeAuto:
+		return PlanningModeImplementationBrief
+	case PlanningModeFull:
+		return PlanningModeFull
+	case PlanningModeImplementationBrief:
+		return PlanningModeImplementationBrief
+	case PlanningModeSkip:
+		return PlanningModeSkip
+	default:
+		return fallback
+	}
+}
+
 // PipelineConfig defines per-step models and loop bounds for a pipeline run.
 // JSON tags enable serialization to disk so a detached worker subprocess can
 // resume a pipeline across MCP server restarts.
@@ -31,6 +55,11 @@ type PipelineConfig struct {
 	ReviewModel string `json:"review_model,omitempty"`
 	FixModel    string `json:"fix_model,omitempty"`
 
+	// PlanningMode controls how much planning precedes implementation:
+	// auto, full, implementation_brief, or skip. Empty preserves legacy
+	// persisted runs as full; new issue pipelines default it explicitly.
+	PlanningMode string `json:"planning_mode,omitempty"`
+
 	// Effort controls adaptive reasoning depth for Claude Code (low/medium/high/xhigh/max).
 	// A single Effort value applies to all stages; per-stage overrides take precedence.
 	Effort       string `json:"effort,omitempty"`
@@ -45,8 +74,8 @@ type PipelineConfig struct {
 	DeferredACs string `json:"deferred_acs,omitempty"`
 
 	// Loop bounds.
-	MaxReviewIterations int           `json:"max_review_iterations,omitempty"` // default 3
-	StageTimeout        time.Duration `json:"stage_timeout,omitempty"`         // default 60m per stage
+	MaxReviewIterations int           `json:"max_review_iterations,omitempty"` // default 7
+	StageTimeout        time.Duration `json:"stage_timeout,omitempty"`         // default 4h per stage
 	Timeout             time.Duration `json:"timeout,omitempty"`               // default 4h pipeline-wide
 
 	// Rate-limit retry. When a stage hits a provider rate limit the worker
@@ -107,12 +136,28 @@ func defaultConfig(cfg *PipelineConfig) {
 		cfg.BaseBranch = "main"
 	}
 	cfg.Provider = normalizeProvider(cfg.Provider)
+	cfg.PlanningMode = normalizePlanningMode(cfg.PlanningMode, PlanningModeFull)
+	if cfg.PlanModel == "" {
+		cfg.PlanModel = DefaultAgentModel
+	}
+	if cfg.CodeModel == "" {
+		cfg.CodeModel = DefaultAgentModel
+	}
+	if cfg.ReviewModel == "" {
+		cfg.ReviewModel = DefaultAgentModel
+	}
+	if cfg.FixModel == "" {
+		cfg.FixModel = DefaultAgentModel
+	}
+	if cfg.Effort == "" {
+		cfg.Effort = DefaultAgentEffort
+	}
 	if cfg.MaxReviewIterations <= 0 {
-		cfg.MaxReviewIterations = 5
+		cfg.MaxReviewIterations = 7
 	}
 	cfg.DeferredACs = normalizeDeferredACsPolicy(cfg.DeferredACs)
 	if cfg.StageTimeout <= 0 {
-		cfg.StageTimeout = 60 * time.Minute
+		cfg.StageTimeout = 4 * time.Hour
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 4 * time.Hour

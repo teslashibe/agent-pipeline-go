@@ -1,5 +1,18 @@
 # Issue-stack spec — DAG orchestration, reconcile loop, supervisor
 
+## Default unattended policy
+
+Fresh stacks default to supervisor merges for child PRs and human merge for the
+final PR. Review allows seven iterations and blocks deferred acceptance
+criteria. Operator automation runs in `act` mode through Codex using
+`gpt-5.6-sol` at low effort, bounded to five actions per node and thirty per
+stack. Cleanup deletes merged child branches, prunes completed stack state,
+closes linked issues from the final PR, and verifies follow-ups. Adversarial
+final validation is enabled with Codex/Sol/low, rebase-and-refix allows three
+attempts, and provider-stage/final-review timeouts default to four hours.
+Operator respawn remains behavior of the long-running `agent-stack supervise`
+CLI; policy defaults do not spawn a separate daemon.
+
 > **Living per-subsystem spec.** Current, code-verified behavior of the durable
 > issue-stack DAG that integrates related GitHub issues into one feature branch.
 > Read this before touching stack scheduling, reconcile, or the supervisor.
