@@ -22,7 +22,7 @@ func ticketScopePrompt(issue *Issue) string {
 	b.WriteString(ticketScopeRules)
 	fmt.Fprintf(&b, "\nAPPROVED TICKET SNAPSHOT:\n%s\n%s\n", issue.Title, issue.Body)
 	b.WriteString(formatIssueCommentsForPrompt(issue.Comments, reviewCommentsBudget))
-	b.WriteString("\nCANONICAL ACCEPTANCE CRITERIA: use these exact criterion strings in the review JSON; include every criterion exactly once.\n")
+	b.WriteString("\nCANONICAL ACCEPTANCE CRITERIA:\n")
 	for _, ac := range extractAcceptanceCriteria(issue.Body) {
 		fmt.Fprintf(&b, "- %s\n", ac)
 	}
