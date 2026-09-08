@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -67,12 +66,13 @@ type OperatorDecision struct {
 
 // StackOperatorRequest is the fully-resolved invocation for one operator call.
 type StackOperatorRequest struct {
-	Provider Provider
-	Model    string
-	Effort   string
-	WorkDir  string
-	Prompt   string
-	Timeout  time.Duration
+	NoFailover bool
+	Provider   Provider
+	Model      string
+	Effort     string
+	WorkDir    string
+	Prompt     string
+	Timeout    time.Duration
 }
 
 // RunStackOperatorFunc is the overridable operator provider seam, mirroring
@@ -89,12 +89,16 @@ func runStackOperator(ctx context.Context, req StackOperatorRequest) (*StageResu
 	if req.Timeout > 0 {
 		opts = append(opts, codegen.WithTimeout(req.Timeout))
 	}
-	if strings.TrimSpace(req.Effort) != "" {
-		prev := os.Getenv("CLAUDE_CODE_EFFORT_LEVEL")
-		os.Setenv("CLAUDE_CODE_EFFORT_LEVEL", req.Effort)
-		defer os.Setenv("CLAUDE_CODE_EFFORT_LEVEL", prev)
+	cfg := PipelineConfig{Provider: req.Provider, Effort: req.Effort}
+	opts, err = providerInvocationOptions(cfg, "operator", opts)
+	if err != nil {
+		return nil, err
 	}
-	cfg := PipelineConfig{Provider: req.Provider}
+	req.Prompt, err = appendScopeContract(req.Prompt, cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	return runAgentStageOnce(ctx, cfg, agent, "operator", req.WorkDir, req.Prompt, opts...)
 }
 

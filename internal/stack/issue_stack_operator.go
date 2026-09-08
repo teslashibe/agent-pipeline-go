@@ -40,7 +40,11 @@ var operatorInvokeRetry = RetryPolicy{MaxRetries: 2, BaseDelay: 2 * time.Second,
 
 func (providerOperatorInvoker) Invoke(ctx context.Context, req StackOperatorRequest) (*OperatorDecision, error) {
 	var lastErr error
-	for _, provider := range operatorFailoverProviders(req.Provider) {
+	providers := operatorFailoverProviders(req.Provider)
+	if req.NoFailover {
+		providers = []Provider{req.Provider}
+	}
+	for _, provider := range providers {
 		attempt := req
 		attempt.Provider = provider
 		var decision *OperatorDecision
@@ -273,12 +277,13 @@ func (s IssueStackSupervisor) operatorRequest(stack *IssueStack, node *IssueStac
 	fmt.Fprintf(&b, "If a child PR is merely stale/behind its base (merge_state behind), choose refresh_child_pr to fast-forward its branch. If it has a genuine content conflict (merge_state conflicting / GitHub mergeStateStatus DIRTY) from a sibling merging shared files, choose rebase_and_refix so the agent regenerates the change on the merged feature branch. If it repeatedly cannot be rebased, choose file_follow_up_issue or escalate instead.\n")
 	fmt.Fprintf(&b, "Return a single JSON object: {\"action\":..., \"target\":..., \"justification\":..., \"follow_ups\":[...]}\n")
 	return StackOperatorRequest{
-		Provider: provider,
-		Model:    firstNonEmptyIntake(policy.Model, "opus"),
-		Effort:   firstNonEmptyIntake(policy.Effort, "high"),
-		WorkDir:  strings.TrimSpace(s.RepoDir),
-		Prompt:   b.String(),
-		Timeout:  s.StageTimeout,
+		NoFailover: stack.Supervisor.Policy.StrictScope,
+		Provider:   provider,
+		Model:      firstNonEmptyIntake(policy.Model, "opus"),
+		Effort:     firstNonEmptyIntake(policy.Effort, "high"),
+		WorkDir:    strings.TrimSpace(s.RepoDir),
+		Prompt:     b.String(),
+		Timeout:    s.StageTimeout,
 	}
 }
 
@@ -305,6 +310,10 @@ func (s IssueStackSupervisor) recordOperatorAdvice(stack *IssueStack, node *Issu
 // matching supervisor service method and, on success, stamps exactly one audit
 // event carrying actor=operator and the justification.
 func (s IssueStackSupervisor) executeOperatorAction(ctx, parentCtx context.Context, stack *IssueStack, node *IssueStackNode, decision *OperatorDecision, report *SupervisorReport, now time.Time) error {
+	if stack.Supervisor.Policy.StrictScope && (decision.Action == OperatorActionFileFollowUpIssue || decision.Action == OperatorActionAcceptChildResidual) {
+		return fmt.Errorf("strict scope: operator cannot add work or waive acceptance criteria")
+	}
+
 	var resulting string
 	switch decision.Action {
 	case OperatorActionRecoverManualMerge:

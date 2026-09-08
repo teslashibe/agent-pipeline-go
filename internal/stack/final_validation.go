@@ -82,7 +82,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	backfillAcceptedResidualSignatures(fv)
 	s.resolveCompletedFinalFindings(stack, fv, now)
 	applyAcceptedIssueStackResidualRisks(fv, now)
-	if fv.Phase == IssueStackFinalPhaseBlocked && finalValidationHasBlockingHumanFindings(fv) {
+	if fv.Phase == IssueStackFinalPhaseBlocked && (stack.Supervisor.Policy.StrictScope || finalValidationHasBlockingHumanFindings(fv)) {
 		return nil
 	}
 	if fv.FinalPR != nil && fv.FinalPR.Number > 0 && fv.FinalPR.Ready {
@@ -157,6 +157,12 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 		return nil
 	}
 
+	if stack.Supervisor.Policy.StrictScope && finalValidationHasOpenConcreteFindings(fv) {
+		fv.Phase = IssueStackFinalPhaseBlocked
+		stack.BlockingReason = "strict scope: final findings require a scoped repair, not new issue creation"
+		applyFinalValidationPhase(stack, now)
+		return nil
+	}
 	created, err := s.createFollowUpIssues(ctx, stack, fv, now)
 	if err != nil {
 		return err
@@ -446,6 +452,9 @@ func (s IssueStackFinalValidationService) reviewFinalBranch(ctx context.Context,
 }
 
 func (s IssueStackFinalValidationService) createFollowUpIssues(ctx context.Context, stack *IssueStack, fv *IssueStackFinalValidation, now time.Time) (int, error) {
+	if stack.Supervisor.Policy.StrictScope {
+		return 0, nil
+	}
 	gh := s.GitHub
 	if gh == nil {
 		gh = issueStackFinalGHClient{GH: NewGH("")}
@@ -670,7 +679,7 @@ func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, 
 	prompt := buildIssueStackFinalReviewPrompt(stack, qa)
 	var lastErr error
 	for i, candidate := range candidates {
-		cfg := PipelineConfig{Provider: candidate, Repo: stack.Repo, BaseBranch: stack.FeatureBranch, RepoDir: firstNonEmptyIntake(r.RepoDir, "."), PlanModel: model, StageTimeout: timeout}
+		cfg := PipelineConfig{Provider: candidate, Repo: stack.Repo, BaseBranch: stack.FeatureBranch, RepoDir: firstNonEmptyIntake(r.RepoDir, "."), PlanModel: model, Effort: policy.Effort, StageTimeout: timeout}
 		res, err := RunProviderStageFunc(ctx, cfg, "plan", cfg.RepoDir, prompt)
 		if err != nil {
 			lastErr = err

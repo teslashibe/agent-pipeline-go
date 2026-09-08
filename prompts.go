@@ -107,14 +107,9 @@ func boundPlan(plan string) (string, bool) {
 }
 
 func buildCodePrompt(repo string, issue *Issue, plan string) string {
-	return fmt.Sprintf(`You are implementing GitHub issue #%d in the repository %s.
+	return ticketScopePrompt(issue) + fmt.Sprintf(`You are implementing GitHub issue #%d in the repository %s.
 
-ISSUE TITLE: %s
-
-ISSUE BODY:
-%s
-
-IMPLEMENTATION PLAN (produced by a planning agent):
+IMPLEMENTATION INSTRUCTIONS:
 %s
 
 You are working in a local git worktree on a feature branch. Your task:
@@ -134,18 +129,12 @@ CRITICAL GIT REQUIREMENTS (the pipeline depends on these):
 CONSTRAINTS:
 - Do NOT open a pull request. The pipeline handles PR creation after review.
 - Every acceptance criterion in the plan must be addressed.
-- Stay on the current branch; do not create or switch branches.`, issue.Number, repo, issue.Title, issue.Body, plan)
+- Stay on the current branch; do not create or switch branches.`, issue.Number, repo, plan)
 }
 
 func buildReviewPrompt(repo string, issue *Issue, plan string, diff string, history []ReviewHistoryEntry, iteration int) string {
 	historyText := formatReviewHistoryForPrompt(history)
-	comments := formatIssueCommentsForPrompt(issue.Comments, reviewCommentsBudget)
-	return fmt.Sprintf(`You are reviewing a pull request for GitHub issue #%d in the repository %s.
-
-ISSUE TITLE: %s
-
-ISSUE BODY:
-%s%s
+	return ticketScopePrompt(issue) + fmt.Sprintf(`You are reviewing a pull request for GitHub issue #%d in the repository %s.
 
 IMPLEMENTATION PLAN (the acceptance criteria the code must satisfy):
 %s
@@ -187,7 +176,7 @@ ACCEPTANCE-CRITERION STATUS:
 - "unmet": the criterion is demonstrably NOT satisfied and must be fixed.
 - "deferred": the criterion can ONLY be verified after merge/deploy (e.g. a real deploy, a live/real workflow run). A criterion prefixed with %q in the ticket MUST be classified "deferred". When you defer, "reason" must explain why it is post-merge and "follow_up_title" must name the tracking issue to file. Never mark a genuinely-unsatisfiable-inside-the-diff criterion "met".
 
-Set "all_met" to true when no criterion is "unmet" (deferred criteria are allowed; they are auditable post-merge residuals, not silent success).`, issue.Number, repo, issue.Title, issue.Body, comments, plan, iteration, diff, historyText, PostMergeMarker)
+Set "all_met" to true when no criterion is "unmet" (deferred criteria are allowed; they are auditable post-merge residuals, not silent success).`, issue.Number, repo, plan, iteration, diff, historyText, PostMergeMarker)
 }
 
 func buildFixPrompt(repo string, issue *Issue, plan string, diff string, verdict *ReviewVerdict, history []ReviewHistoryEntry, iteration int) string {
@@ -195,7 +184,7 @@ func buildFixPrompt(repo string, issue *Issue, plan string, diff string, verdict
 	acJSON, _ := json.MarshalIndent(verdict.Acceptance, "", "  ")
 	historyText := formatReviewHistoryForPrompt(history)
 	convergenceText := formatReviewConvergenceForPrompt(history)
-	return fmt.Sprintf(`You are fixing review findings for GitHub issue #%d in the repository %s.
+	return ticketScopePrompt(issue) + fmt.Sprintf(`You are fixing review findings for GitHub issue #%d in the repository %s.
 
 ISSUE TITLE: %s
 

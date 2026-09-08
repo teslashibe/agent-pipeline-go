@@ -364,3 +364,21 @@ mutates no GitHub state). Against a clean checkout of this repo with
 exited `0` (`ok: true`). On a host without the provider CLI installed/authed, the
 `provider` check returns `fail` and the command exits `1` — the expected smoke
 check failure.
+
+## Bounded ticket execution
+
+Use `AGENT_STACK_PLANNING_MODE=skip` when the user requests no planning. Use
+`AGENT_STACK_STRICT_SCOPE=true` for approved issue DAGs: no automatically added
+follow-up nodes and no operator acceptance of residual criteria. All stages
+receive the frozen ticket context, including exclusions; code/review/fix reuse
+an immutable issue snapshot across restart. Point `AGENT_SCOPE_FILE` at an
+immutable approved program-constraints file outside the repository.
+
+Codex effort is forwarded explicitly. `AGENT_CODEX_AUTH_HOME` selects an isolated
+OAuth profile, and `AGENT_CODEX_ACCOUNT_EMAIL` verifies its identity metadata;
+never replace the operator's default login. Model and effort still need explicit
+settings for worker, operator and final audit paths.
+
+Final repairs default to two passes and block when exhausted. A finite configured
+cap is honored. Supervisor child merges remain the default; final PRs retain
+the human merge gate. Do not invoke BugBot unless the current user requests it.

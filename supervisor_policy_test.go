@@ -69,7 +69,7 @@ func TestSupervisorPolicyAdversarialFinalFileAndEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.AdversarialFinal.Enabled || p.AdversarialFinal.Model != "terra" || p.AdversarialFinal.FixLoop.MaxIterations != 0 {
+	if !p.AdversarialFinal.Enabled || p.AdversarialFinal.Model != "terra" || p.AdversarialFinal.FixLoop.MaxIterations != 2 {
 		t.Fatalf("adversarial policy = %+v", p.AdversarialFinal)
 	}
 	if got := p.AdversarialFinal.FixLoop.Severities; len(got) != 4 {
@@ -161,7 +161,7 @@ func TestDefaultSupervisorPolicy(t *testing.T) {
 	if !p.AdversarialFinal.Enabled {
 		t.Errorf("adversarial_final.enabled default = false, want true")
 	}
-	if p.AdversarialFinal.Provider != DefaultAdversarialProvider || p.AdversarialFinal.Effort != DefaultAdversarialEffort || p.AdversarialFinal.FixLoop.MaxIterations != 0 {
+	if p.AdversarialFinal.Provider != DefaultAdversarialProvider || p.AdversarialFinal.Effort != DefaultAdversarialEffort || p.AdversarialFinal.FixLoop.MaxIterations != 2 {
 		t.Errorf("adversarial_final defaults = %+v", p.AdversarialFinal)
 	}
 	// providers.failover defaults empty; on_session_limit defaults to sleep (#200).

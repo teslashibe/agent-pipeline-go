@@ -24,7 +24,8 @@ type PipelineState struct {
 	Branch         string `json:"branch,omitempty"`
 	RegenerateCode bool   `json:"regenerate_code,omitempty"`
 
-	Plan string `json:"plan,omitempty"`
+	Plan          string `json:"plan,omitempty"`
+	IssueSnapshot *Issue `json:"issue_snapshot,omitempty"`
 
 	PRNumber int    `json:"pr_number,omitempty"`
 	PRURL    string `json:"pr_url,omitempty"`

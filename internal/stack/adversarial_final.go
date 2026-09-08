@@ -83,7 +83,7 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 	}
 
 	// A failed/risky audit is fixed on the next supervisor action. One fix is
-	// performed per reconcile tick, but the persisted counter has no terminal cap.
+	// performed per reconcile tick, bounded by the persisted repair budget.
 	if adv.Verdict == BranchValidationFail || adv.Verdict == BranchValidationPassWithRisks {
 		open := openAdversarialFindings(adv, policy)
 		if len(open) == 0 && adv.Verdict == BranchValidationPassWithRisks {
@@ -131,6 +131,11 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 		if action == pipeline.SupervisorAdversarialOnFailHumanGate && adv.Verdict == BranchValidationFail {
 			adv.Status = pipeline.IssueStackAdversarialHumanGate
 			stack.BlockingReason = "adversarial final requires human input"
+			return false, nil
+		}
+		if adv.FixIteration >= policy.FixLoop.MaxIterations {
+			adv.Status = pipeline.IssueStackAdversarialHumanGate
+			stack.BlockingReason = "adversarial final repair budget exhausted; unresolved findings require review"
 			return false, nil
 		}
 		fixer := s.AdversarialFixer

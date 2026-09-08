@@ -147,34 +147,13 @@ func runProviderStage(ctx context.Context, cfg PipelineConfig, stage, workDir, p
 	}
 	opts = append(opts, codegen.WithTimeout(cfg.StageTimeout))
 
-	// Set per-stage effort for Claude Code via env var (takes precedence over /effort).
-	if effort := effortForStage(cfg, stage); effort != "" {
-		prev := os.Getenv("CLAUDE_CODE_EFFORT_LEVEL")
-		os.Setenv("CLAUDE_CODE_EFFORT_LEVEL", effort)
-		defer os.Setenv("CLAUDE_CODE_EFFORT_LEVEL", prev)
+	opts, err = providerInvocationOptions(cfg, stage, opts)
+	if err != nil {
+		return nil, err
 	}
-
-	// Inject the selected credential-pool account's token into the child CLI's
-	// environment for this invocation only, mirroring the effort-env pattern. The
-	// token is resolved from a secret reference (never inline) and restored on
-	// return so it never persists in the parent environment. Only the account
-	// *name* is stamped onto the result for auditing — the token is never logged
-	// or returned (#203). A missing secret is a hard error so the stage does not
-	// silently run under the wrong (or no) credential.
-	if strings.TrimSpace(cfg.Account) != "" {
-		credVar, token, err := resolveAccountCredential(cfg.Provider, cfg.Account)
-		if err != nil {
-			return nil, err
-		}
-		prev, had := os.LookupEnv(credVar)
-		os.Setenv(credVar, token)
-		defer func() {
-			if had {
-				os.Setenv(credVar, prev)
-			} else {
-				os.Unsetenv(credVar)
-			}
-		}()
+	prompt, err = appendScopeContract(prompt, cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	var res *StageResult
@@ -511,6 +490,19 @@ func ProviderAuthLogout(ctx context.Context, p Provider) (string, error) {
 
 func runAuth(ctx context.Context, bin string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if bin == "codex" && len(args) == 2 && args[0] == "login" && args[1] == "status" {
+		if home := strings.TrimSpace(os.Getenv("AGENT_CODEX_AUTH_HOME")); home != "" {
+			if err := verifyCodexProfile(home, os.Getenv("AGENT_CODEX_ACCOUNT_EMAIL")); err != nil {
+				return "", err
+			}
+			for _, kv := range os.Environ() {
+				if !strings.HasPrefix(kv, "CODEX_HOME=") && !strings.HasPrefix(kv, "CODEX_API_KEY=") && !strings.HasPrefix(kv, "OPENAI_API_KEY=") {
+					cmd.Env = append(cmd.Env, kv)
+				}
+			}
+			cmd.Env = append(cmd.Env, "CODEX_HOME="+home)
+		}
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("%s %s: %w: %s", bin, strings.Join(args, " "), err, truncate(string(out), 300))
