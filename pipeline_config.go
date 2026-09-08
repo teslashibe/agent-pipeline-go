@@ -34,10 +34,14 @@ func normalizePlanningMode(mode, fallback string) string {
 // JSON tags enable serialization to disk so a detached worker subprocess can
 // resume a pipeline across MCP server restarts.
 type PipelineConfig struct {
-	Provider    Provider `json:"provider,omitempty"`
-	Repo        string   `json:"repo"` // "owner/name"
-	IssueNumber int      `json:"issue_number"`
-	BaseBranch  string   `json:"base_branch"` // default "main"
+	StrictScope       bool     `json:"strict_scope,omitempty"`
+	ScopeContext      string   `json:"scope_context,omitempty"`
+	CodexAuthHome     string   `json:"codex_auth_home,omitempty"`
+	CodexAccountEmail string   `json:"codex_account_email,omitempty"`
+	Provider          Provider `json:"provider,omitempty"`
+	Repo              string   `json:"repo"` // "owner/name"
+	IssueNumber       int      `json:"issue_number"`
+	BaseBranch        string   `json:"base_branch"` // default "main"
 	// InitialPlan is a previously generated, auditable implementation brief.
 	// When set, the pipeline reuses it and does not invoke the planning stage.
 	InitialPlan string `json:"initial_plan,omitempty"`

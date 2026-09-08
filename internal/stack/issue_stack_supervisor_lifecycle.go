@@ -807,8 +807,11 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 	cfg := PipelineConfig{
 		Provider: provider, Repo: node.Repo, IssueNumber: node.IssueNumber,
 		BaseBranch: stack.FeatureBranch, PipelineID: pipelineID,
-		PlanningMode: planningMode,
-		RepoDir:      strings.TrimSpace(s.RepoDir), WorktreeParent: strings.TrimSpace(s.WorktreeParent),
+		PlanningMode:      planningMode,
+		StrictScope:       stack.Supervisor.Policy.StrictScope,
+		CodexAuthHome:     strings.TrimSpace(os.Getenv("AGENT_CODEX_AUTH_HOME")),
+		CodexAccountEmail: strings.TrimSpace(os.Getenv("AGENT_CODEX_ACCOUNT_EMAIL")),
+		RepoDir:           strings.TrimSpace(s.RepoDir), WorktreeParent: strings.TrimSpace(s.WorktreeParent),
 		RulesDir: strings.TrimSpace(s.RulesDir), InjectAll: s.InjectAll,
 		RemoveWorktree:            s.RemoveWorktree,
 		AutoCommitProviderChanges: s.AutoCommitProviderChanges || (node.PipelineConfig != nil && node.PipelineConfig.AutoCommitProviderChanges),
@@ -832,6 +835,11 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 	}
 	if node.PipelineConfig != nil && strings.TrimSpace(node.PipelineConfig.PlanningMode) != "" {
 		cfg.PlanningMode = node.PipelineConfig.PlanningMode
+	}
+	if path := strings.TrimSpace(os.Getenv("AGENT_SCOPE_FILE")); path != "" {
+		if raw, err := os.ReadFile(path); err == nil {
+			cfg.ScopeContext = string(raw)
+		}
 	}
 	return applyIssueStackPipelineEnv(cfg)
 }
@@ -1249,6 +1257,9 @@ func (s IssueStackSupervisor) recordMergeGateState(stack *IssueStack, node *Issu
 }
 
 func (s IssueStackSupervisor) createFollowUpIssues(ctx context.Context, stack *IssueStack, plans []HardeningTicketPlan, report *SupervisorReport, now time.Time) error {
+	if stack.Supervisor.Policy.StrictScope {
+		return nil
+	}
 	if len(plans) == 0 || s.GitHub == nil {
 		return nil
 	}

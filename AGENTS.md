@@ -62,8 +62,8 @@ boundary.
   production-readiness (`final_review` plus QA/runtime gates), followed by the
   shared adversarial `validate-branch` audit. The final PR is not opened until
   the adversarial audit passes (or every remaining risk is explicitly accepted).
-  A failed/risky audit runs an unlimited high/medium/low fix → push → re-audit
-  loop. The compatibility default is disabled; new stacks should enable it.
+  A failed/risky audit runs a bounded fix → push → re-audit loop (two
+  repair passes by default), then blocks rather than accepting open findings. The compatibility default is disabled; new stacks should enable it.
 - For live pipeline operation, read the project skills. They are mirrored so
   Claude Code auto-loads them from
   [`.claude/skills/`](./.claude/skills) and Cursor from

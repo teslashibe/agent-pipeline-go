@@ -319,10 +319,18 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 	wt := &Worktree{Path: state.WorktreePath, Branch: state.Branch}
 
 	// ---- Step 3: plan agent (read-only) — skip if already planned -------
-	issue, err := gh.FetchIssue(ctx, cfg.Repo, cfg.IssueNumber)
-	if err != nil {
-		fail("plan", fmt.Sprintf("fetch issue #%d: %v", cfg.IssueNumber, err))
-		return
+	issue := state.IssueSnapshot
+	if issue == nil {
+		var err error
+		issue, err = gh.FetchIssue(ctx, cfg.Repo, cfg.IssueNumber)
+		if err != nil {
+			fail("plan", fmt.Sprintf("fetch issue #%d: %v", cfg.IssueNumber, err))
+			return
+		}
+		store.mu.Lock()
+		state.IssueSnapshot = issue
+		store.mu.Unlock()
+		persist()
 	}
 
 	plan := strings.TrimSpace(state.Plan)
@@ -522,6 +530,13 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			manualReviewGate(fmt.Sprintf("review provider output (iter %d): could not parse ReviewVerdict JSON object: %v", iter, perr), reviewResult)
 			return
 		}
+		if cfg.StrictScope {
+			if err := validateTicketCoverage(issue, verdict); err != nil {
+				manualReviewGate(err.Error(), reviewResult)
+				return
+			}
+		}
+
 		store.mu.Lock()
 		state.Review = verdict
 		clearReviewFailureDiagnostics(state, disk)

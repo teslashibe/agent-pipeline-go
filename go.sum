@@ -28,6 +28,8 @@ github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
 github.com/teslashibe/codegen-go v0.2.1-0.20260622024616-0c8f2073ce68 h1:29dCUBUCwL/7XqLyquc7RdIuV0Hh70Z0dntgwLLTx6I=
 github.com/teslashibe/codegen-go v0.2.1-0.20260622024616-0c8f2073ce68/go.mod h1:LQtSEc/tAFQCiaLc5Ib4uM+ITeMjAulLsot8n+btsjo=
+github.com/teslashibe/codegen-go v0.2.1-0.20260908221238-fb9d5e21091b h1:poIpOmV9Ute2I5IhAHYh4mT++u8JPq8dxvJ6ozRIYNA=
+github.com/teslashibe/codegen-go v0.2.1-0.20260908221238-fb9d5e21091b/go.mod h1:LQtSEc/tAFQCiaLc5Ib4uM+ITeMjAulLsot8n+btsjo=
 github.com/yosida95/uritemplate/v3 v3.0.2 h1:Ed3Oyj9yrmi9087+NczuL5BwkIc4wvTb5zIM+UJPGz4=
 github.com/yosida95/uritemplate/v3 v3.0.2/go.mod h1:ILOh0sOhIJR3+L/8afwt/kE++YT040gmv5BQTMR2HP4=
 golang.org/x/text v0.14.0 h1:ScX5w1eTa3QqT8oi6+ziP7dTV1S2+ALU0bI+0zXKWiQ=

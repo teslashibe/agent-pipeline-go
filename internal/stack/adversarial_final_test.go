@@ -84,7 +84,7 @@ func TestAdversarialFinalFixesAllSeveritiesAndGatesFinalPR(t *testing.T) {
 	}
 }
 
-func TestAdversarialFixLoopHasNoTerminalIterationCap(t *testing.T) {
+func TestAdversarialFixLoopStopsAtBudget(t *testing.T) {
 	now := time.Now()
 	stack := finalValidationReadyStack(t, now)
 	stack.Supervisor.Policy.AdversarialFinal = SupervisorAdversarialFinalPolicy{Enabled: true}
@@ -97,7 +97,7 @@ func TestAdversarialFixLoopHasNoTerminalIterationCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cleared || fixer.calls != 1 || fv.Adversarial.FixIteration != 101 {
+	if cleared || fixer.calls != 0 || fv.Adversarial.FixIteration != 100 || fv.Adversarial.Status != IssueStackAdversarialHumanGate {
 		t.Fatalf("cleared=%v calls=%d iteration=%d", cleared, fixer.calls, fv.Adversarial.FixIteration)
 	}
 }

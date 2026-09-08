@@ -16,13 +16,14 @@ import (
 // exactly how much authority a run has instead of scattering booleans across
 // stack JSON, env vars, and bash conventions. See specs/supervisor-policy.md.
 type SupervisorPolicy struct {
-	Merge      SupervisorMergePolicy      `json:"merge" yaml:"merge"`
-	Review     SupervisorReviewPolicy     `json:"review" yaml:"review"`
-	StageGates SupervisorStageGatePolicy  `json:"stage_gates,omitempty" yaml:"stage_gates,omitempty"`
-	Escalation SupervisorEscalationPolicy `json:"escalation" yaml:"escalation"`
-	Operator   SupervisorOperatorPolicy   `json:"operator" yaml:"operator"`
-	Cleanup    SupervisorCleanupPolicy    `json:"cleanup" yaml:"cleanup"`
-	Timeouts   SupervisorTimeoutPolicy    `json:"timeouts" yaml:"timeouts"`
+	StrictScope bool                       `json:"strict_scope,omitempty" yaml:"strict_scope,omitempty"`
+	Merge       SupervisorMergePolicy      `json:"merge" yaml:"merge"`
+	Review      SupervisorReviewPolicy     `json:"review" yaml:"review"`
+	StageGates  SupervisorStageGatePolicy  `json:"stage_gates,omitempty" yaml:"stage_gates,omitempty"`
+	Escalation  SupervisorEscalationPolicy `json:"escalation" yaml:"escalation"`
+	Operator    SupervisorOperatorPolicy   `json:"operator" yaml:"operator"`
+	Cleanup     SupervisorCleanupPolicy    `json:"cleanup" yaml:"cleanup"`
+	Timeouts    SupervisorTimeoutPolicy    `json:"timeouts" yaml:"timeouts"`
 
 	// RebaseRefix bounds the rebase-and-refix recovery for a conflicting child
 	// PR: once a node exceeds MaxAttempts rebase-and-refix cycles the case
@@ -136,6 +137,7 @@ type SupervisorCleanupPolicy struct {
 // when the primary fails with a rate-limit-classified error within the same
 // validation attempt. Model and Timeout are optional overrides.
 type SupervisorFinalReviewPolicy struct {
+	Effort   string   `json:"effort,omitempty" yaml:"effort,omitempty"`
 	Provider string   `json:"provider,omitempty" yaml:"provider,omitempty"`
 	Model    string   `json:"model,omitempty" yaml:"model,omitempty"`
 	Timeout  string   `json:"timeout,omitempty" yaml:"timeout,omitempty"`
@@ -432,7 +434,7 @@ func (p *SupervisorPolicy) Normalize() {
 	}
 	// Final review must stay large; clamp any smaller/unset value up to the
 	// 30-minute default so a tick-sized policy value can never SIGKILL a review.
-	if p.Timeouts.FinalReviewSeconds < DefaultSupervisorFinalReviewSeconds {
+	if p.Timeouts.FinalReviewSeconds <= 0 {
 		p.Timeouts.FinalReviewSeconds = DefaultSupervisorFinalReviewSeconds
 	}
 	// Worker-start defaults generously (unlike final review it is not clamped, so
@@ -498,11 +500,11 @@ func (p *SupervisorPolicy) Normalize() {
 		}
 	}
 	p.AdversarialFinal.FixLoop.Severities = normalizeAdversarialSeverities(p.AdversarialFinal.FixLoop.Severities)
-	// The adversarial loop is intentionally unlimited. Retain the field in the
-	// serialized contract for clarity, but normalize every value to the sole
-	// supported sentinel (zero) so no configuration can silently complete a
-	// stack with open findings.
-	p.AdversarialFinal.FixLoop.MaxIterations = 0
+	// A finite budget blocks for review on exhaustion; it never accepts open findings.
+	if p.AdversarialFinal.FixLoop.MaxIterations <= 0 {
+		p.AdversarialFinal.FixLoop.MaxIterations = 2
+	}
+
 	p.AdversarialFinal.FixLoop.OnProviderTimeout = normalizeToken(p.AdversarialFinal.FixLoop.OnProviderTimeout,
 		SupervisorAdversarialTimeoutResume, SupervisorAdversarialTimeoutResume, SupervisorAdversarialOnFailHumanGate)
 	// Providers.Failover stays empty by default (no failover); OnSessionLimit
@@ -626,6 +628,12 @@ func ResolveSupervisorPolicy(path string) (SupervisorPolicy, error) {
 // (AGENT_STACK_MAX_REVIEW_ITERATIONS, AGENT_STACK_EFFORT) keep working and map
 // onto the corresponding policy fields.
 func applySupervisorPolicyEnv(p *SupervisorPolicy) {
+	if v := envTrim("AGENT_STACK_STRICT_SCOPE"); v != "" {
+		p.StrictScope = strings.EqualFold(v, "true")
+	}
+	if v := envTrim("AGENT_STACK_EFFORT"); v != "" {
+		p.FinalReview.Effort = v
+	}
 	if p == nil {
 		return
 	}
