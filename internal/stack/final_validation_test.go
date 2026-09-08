@@ -182,6 +182,7 @@ func TestFinalValidationPreparesFeatureBranchBeforeQAAndReview(t *testing.T) {
 		Reviewer:       &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}},
 		GitHub:         &fakeFinalValidationGitHub{},
 		RepoDir:        "/tmp/integrated",
+		HeadResolver:   func(context.Context, string) (string, error) { return "fixture-head", nil },
 	}
 
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {

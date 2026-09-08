@@ -347,3 +347,9 @@ Cleanup side effects never change stack status; on failure they log, append a
   `Closes #N` line per node so issues close on merge to main.
 
 Strict-scope stacks do not automatically respawn an exhausted child review merely because its PR exists and worker has exited. Preserve failed criteria and require evidenced operator repair/revalidation. Empty-ahead handoff recovery remains available.
+
+## Explicit final repair and unchanged-commit review reuse
+
+`agent-stack repair-final -stack-id <id> -reason <evidence>` repairs actionable blocked readiness findings through the existing provider fixer. It holds the reconcile lock, reserves the shared finite final-repair budget before invoking the provider, and retains the previous findings. Ambiguous/human-gated findings are rejected. The next clean readiness review must explicitly verify the prior findings before they resolve; a repair never accepts residual risk. Previous review output/findings remain in `review_history`. Failed repair attempts still consume budget.
+
+Clean readiness reviews are reused only for the same immutable local commit after branch preparation. An adversarial repair that changes HEAD invalidates reuse. Read-only reviewers inspect independently recorded verification evidence; lack of cache write access is not a substitute for running checks in the writable verification lane.

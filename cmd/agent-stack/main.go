@@ -103,6 +103,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newServic
 		// final-validate drives final validation, which runs inside reconcile
 		// once child nodes are merged into the feature branch.
 		return runReconcile(ctx, args[1:], stdout, stderr, newService, finalValidateUsage)
+	case "repair-final":
+		return runRepairFinal(ctx, args[1:], stdout, stderr, newService)
 	case "supervise":
 		return runSupervise(ctx, args[1:], stdout, stderr, newService)
 	case "cleanup":

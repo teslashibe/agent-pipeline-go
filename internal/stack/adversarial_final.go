@@ -133,7 +133,7 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 			stack.BlockingReason = "adversarial final requires human input"
 			return false, nil
 		}
-		if adv.FixIteration >= policy.FixLoop.MaxIterations {
+		if adv.FixIteration+fv.RepairIterations >= policy.FixLoop.MaxIterations {
 			adv.Status = pipeline.IssueStackAdversarialHumanGate
 			stack.BlockingReason = "adversarial final repair budget exhausted; unresolved findings require review"
 			return false, nil

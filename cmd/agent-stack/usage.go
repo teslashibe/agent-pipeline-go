@@ -50,6 +50,7 @@ COMMANDS:
 
   Final validate (final validation runs inside reconcile once children merge)
     agent-stack final-validate -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id>
+    agent-stack repair-final -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <stack-id> -reason <evidence>
 
   Accept residual risk (only with explicit human approval)
     agent-stack accept-residual -state-dir "$AGENT_STATE_DIR/stacks" -stack-id <id> \

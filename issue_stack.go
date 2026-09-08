@@ -374,21 +374,31 @@ type IssueStackNode struct {
 }
 
 type IssueStackFinalValidation struct {
-	Phase                 string                       `json:"phase,omitempty"`
-	Iteration             int                          `json:"iteration,omitempty"`
-	StartedAt             time.Time                    `json:"started_at,omitempty"`
-	UpdatedAt             time.Time                    `json:"updated_at,omitempty"`
-	CompletedAt           *time.Time                   `json:"completed_at,omitempty"`
-	Branch                string                       `json:"branch,omitempty"`
-	BaseBranch            string                       `json:"base_branch,omitempty"`
-	QARuntime             *QARuntimeState              `json:"qa_runtime,omitempty"`
-	QASummary             *QARuntimeGateSummary        `json:"qa_summary,omitempty"`
-	Codex                 *IssueStackFinalCodexReview  `json:"codex,omitempty"`
-	Findings              []IssueStackFinalFinding     `json:"findings,omitempty"`
-	AcceptedResidualRisks []IssueStackAcceptedResidual `json:"accepted_residual_risks,omitempty"`
-	FinalPR               *IssueStackFinalPullRequest  `json:"final_pr,omitempty"`
-	Evidence              []IssueStackFinalEvidence    `json:"evidence,omitempty"`
-	Adversarial           *IssueStackAdversarialFinal  `json:"adversarial,omitempty"`
+	ReviewedHead          string                         `json:"reviewed_head,omitempty"`
+	RepairIterations      int                            `json:"repair_iterations,omitempty"`
+	RepairPending         bool                           `json:"repair_pending,omitempty"`
+	ReviewHistory         []IssueStackFinalReviewAttempt `json:"review_history,omitempty"`
+	Phase                 string                         `json:"phase,omitempty"`
+	Iteration             int                            `json:"iteration,omitempty"`
+	StartedAt             time.Time                      `json:"started_at,omitempty"`
+	UpdatedAt             time.Time                      `json:"updated_at,omitempty"`
+	CompletedAt           *time.Time                     `json:"completed_at,omitempty"`
+	Branch                string                         `json:"branch,omitempty"`
+	BaseBranch            string                         `json:"base_branch,omitempty"`
+	QARuntime             *QARuntimeState                `json:"qa_runtime,omitempty"`
+	QASummary             *QARuntimeGateSummary          `json:"qa_summary,omitempty"`
+	Codex                 *IssueStackFinalCodexReview    `json:"codex,omitempty"`
+	Findings              []IssueStackFinalFinding       `json:"findings,omitempty"`
+	AcceptedResidualRisks []IssueStackAcceptedResidual   `json:"accepted_residual_risks,omitempty"`
+	FinalPR               *IssueStackFinalPullRequest    `json:"final_pr,omitempty"`
+	Evidence              []IssueStackFinalEvidence      `json:"evidence,omitempty"`
+	Adversarial           *IssueStackAdversarialFinal    `json:"adversarial,omitempty"`
+}
+
+type IssueStackFinalReviewAttempt struct {
+	Head     string                      `json:"head,omitempty"`
+	Review   *IssueStackFinalCodexReview `json:"review,omitempty"`
+	Findings []IssueStackFinalFinding    `json:"findings,omitempty"`
 }
 
 const (

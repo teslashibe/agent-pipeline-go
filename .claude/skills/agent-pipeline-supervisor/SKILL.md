@@ -382,3 +382,7 @@ settings for worker, operator and final audit paths.
 Final repairs default to two passes and block when exhausted. A finite configured
 cap is honored. Supervisor child merges remain the default; final PRs retain
 the human merge gate. Do not invoke BugBot unless the current user requests it.
+
+## Scoped final repair
+
+When final readiness is blocked by actionable findings and the operator has independent evidence, use `agent-stack repair-final -state-dir <stacks> -stack-id <id> -reason <evidence>`. This is a repair request, never residual acceptance. It consumes the existing finite final-repair budget, preserves review history and open findings, and leaves the stack awaiting fresh readiness/adversarial validation. Ambiguous or human-gated decisions remain blocked. Resume normal supervision after the command finishes. Never edit state to simulate this transition.
