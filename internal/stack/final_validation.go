@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	pipeline "github.com/teslashibe/agent-pipeline-go"
 )
 
 const defaultFinalValidationReportID = "final-validation"
@@ -52,6 +54,7 @@ type IssueStackFinalValidationService struct {
 	Store                    IssueStackStore
 	RepoDir                  string
 	StageTimeout             time.Duration
+	HeadResolver             func(context.Context, string) (string, error)
 	AdversarialValidator     IssueStackAdversarialValidator
 	AdversarialFixer         IssueStackAdversarialFixer
 	BranchValidationStateDir string
@@ -129,9 +132,35 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 		return nil
 	}
 
-	review, findings, err := s.reviewFinalBranch(ctx, stack, qaSummary, now)
+	head, err := s.finalHead(ctx)
 	if err != nil {
 		return err
+	}
+	review := fv.Codex
+	var findings []IssueStackFinalFinding
+	cached := head != "" && head == fv.ReviewedHead && review != nil && review.Clean && !fv.RepairPending && !finalValidationHasBlockingHumanFindings(fv) && !finalValidationHasOpenConcreteFindings(fv)
+	if !cached {
+		review, findings, err = s.reviewFinalBranch(ctx, stack, qaSummary, now)
+		if err != nil {
+			return err
+		}
+		after, headErr := s.finalHead(ctx)
+		if headErr != nil {
+			return headErr
+		}
+		if head != after {
+			return errors.New("final review source commit changed during validation")
+		}
+		if fv.Codex != nil {
+			fv.ReviewHistory = append(fv.ReviewHistory, pipeline.IssueStackFinalReviewAttempt{Head: fv.ReviewedHead, Review: fv.Codex, Findings: append([]IssueStackFinalFinding(nil), fv.Findings...)})
+		}
+		if fv.RepairPending && review != nil && review.Clean && len(findings) == 0 {
+			for i := range fv.Findings {
+				fv.Findings[i].Status = IssueStackFinalFindingResolved
+			}
+			fv.RepairPending = false
+		}
+		fv.ReviewedHead = head
 	}
 	findings = assignFinalFindingSignatures(stack.Repo, findings)
 	fv.Codex = review
@@ -742,6 +771,13 @@ func (c issueStackFinalGHClient) gh() *GHClient {
 func buildIssueStackFinalReviewPrompt(stack *IssueStack, qa QARuntimeGateSummary) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Run final production-readiness validation for the integrated feature branch.\n\n")
+	if stack.FinalValidation != nil && stack.FinalValidation.RepairPending {
+		b.WriteString("Previous findings remain open until you verify each is resolved. Inspect the repair and exact-commit verification evidence; never waive a criterion. Read-only compiler/cache permission failures do not invalidate independently recorded passing checks, but absent or failing checks remain blockers.\n")
+		for _, f := range stack.FinalValidation.Findings {
+			fmt.Fprintf(&b, "Prior finding %s: %s. Required action: %s\n", f.ID, f.Detail, f.RecommendedAction)
+		}
+	}
+
 	fmt.Fprintf(&b, "Repository: %s\nBase branch: %s\nFeature branch: %s\nStack ID: %s\n\n", stack.Repo, stack.BaseBranch, stack.FeatureBranch, stack.StackID)
 	b.WriteString("Child issues and merged PRs:\n")
 	for _, node := range stack.Nodes {
