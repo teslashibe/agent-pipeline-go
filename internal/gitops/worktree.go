@@ -65,10 +65,19 @@ func CreateWorktree(ctx context.Context, cfg WorktreeConfig) (*Worktree, error) 
 		sanitize(filepath.Base(cfg.RepoDir)), provider, cfg.IssueNumber, ts)
 	wtPath := filepath.Join(parent, wtName)
 
-	// Fetch latest base from origin first (best-effort).
-	_, _ = GitRun(ctx, cfg.RepoDir, "fetch", "origin", base+":"+base)
+	// A local base can be checked out in the supervisor's runner, so fetching
+	// into it fails and silently leaves the next child behind merged dependencies.
+	// Fetch into the remote-tracking ref and fork its immutable commit instead.
+	remoteRef := "refs/remotes/origin/" + base
+	if _, err := GitRun(ctx, cfg.RepoDir, "fetch", "origin", "+"+base+":"+remoteRef); err != nil {
+		return nil, fmt.Errorf("worktree: fetch base: %w", err)
+	}
+	commit, err := GitRun(ctx, cfg.RepoDir, "rev-parse", "--verify", remoteRef+"^{commit}")
+	if err != nil {
+		return nil, fmt.Errorf("worktree: resolve fetched base: %w", err)
+	}
 
-	if out, err := GitRun(ctx, cfg.RepoDir, "worktree", "add", "-b", branch, wtPath, base); err != nil {
+	if out, err := GitRun(ctx, cfg.RepoDir, "worktree", "add", "-b", branch, wtPath, strings.TrimSpace(commit)); err != nil {
 		return nil, fmt.Errorf("worktree: add: %w: %s", err, out)
 	}
 	return &Worktree{

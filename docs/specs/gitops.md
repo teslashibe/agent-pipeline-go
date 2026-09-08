@@ -25,8 +25,10 @@ no network, per the `AGENTS.md` guardrail.
 
 ## Worktree operations (`worktree.go`)
 
-- **Create:** `CreateWorktree` (`worktree.go:39`) runs `git worktree add -b
-  <branch> <path> <base>` after a best-effort `git fetch origin <base>:<base>`.
+- **Create:** `CreateWorktree` runs `git worktree add -b
+  <branch> <path> <fetched-commit>` after fetching the base into its origin
+  tracking ref. Fetch/resolve failures stop launch. Local checked-out base
+  branches are never updated or used as a stale fallback.
   Branch name pattern `agent-<provider>-<issue>-<unix>`.
 - **Cleanup:** `(*Worktree).Remove` (`:77`) removes the worktree then `git branch
   -D`; `(*Worktree).RemoveWorktreeOnly` (`:90`) runs `git worktree remove --force`,
