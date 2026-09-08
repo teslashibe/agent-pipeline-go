@@ -87,3 +87,16 @@ func TestInvocationChecksOAuthIdentity(t *testing.T) {
 		t.Fatal("accepted wrong identity")
 	}
 }
+
+func TestSkippedPlanningPRRetainsSentenceCaseTicketSections(t *testing.T) {
+	issue := &Issue{Number: 2, Title: "Typed operations", Body: "## User story\nAs a developer, I can embed research.\n\n## Acceptance criteria\n- [ ] Typed operations compile.\n\n## Exclusions\nNo service."}
+	body := buildPRBody(issue, "Implement the issue exactly as specified.", "codex/library", ProviderCodex)
+	for _, want := range []string{"As a developer, I can embed research.", "- [ ] Typed operations compile."} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("PR omitted ticket context: %s", want)
+		}
+	}
+	if strings.Contains(body, "Not provided.") || strings.Contains(body, "No service.") {
+		t.Fatal("section extraction lost the heading boundary")
+	}
+}

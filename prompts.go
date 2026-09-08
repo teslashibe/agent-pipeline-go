@@ -129,12 +129,15 @@ CRITICAL GIT REQUIREMENTS (the pipeline depends on these):
 CONSTRAINTS:
 - Do NOT open a pull request. The pipeline handles PR creation after review.
 - Every acceptance criterion in the plan must be addressed.
+- Report validation evidence in your final response; do not commit pipeline self-review or bookkeeping files unless the ticket requires them.
 - Stay on the current branch; do not create or switch branches.`, issue.Number, repo, plan)
 }
 
 func buildReviewPrompt(repo string, issue *Issue, plan string, diff string, history []ReviewHistoryEntry, iteration int) string {
 	historyText := formatReviewHistoryForPrompt(history)
 	return ticketScopePrompt(issue) + fmt.Sprintf(`You are reviewing a pull request for GitHub issue #%d in the repository %s.
+
+Use the exact canonical criterion strings above in the review JSON; include every criterion exactly once.
 
 IMPLEMENTATION PLAN (the acceptance criteria the code must satisfy):
 %s

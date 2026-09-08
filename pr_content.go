@@ -136,6 +136,9 @@ func sanitizePRPlan(issue *Issue, plan string) sanitizedPRPlan {
 	}
 	if userStories == "" {
 		userStories = sanitizePRSection(extractSection(issueBody(issue), "## User Stories"))
+		if userStories == "" {
+			userStories = sanitizePRSection(extractSection(issueBody(issue), "## User Story"))
+		}
 	}
 	if acceptance == "" {
 		acceptance = sanitizePRSection(extractSection(issueBody(issue), "## Acceptance Criteria"))
@@ -166,16 +169,23 @@ func extractPlanSections(plan string) (userStories, acceptance string) {
 }
 
 func extractSection(text, heading string) string {
-	start := strings.LastIndex(text, heading)
-	if start < 0 {
-		return ""
+	var body []string
+	active := false
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.EqualFold(trimmed, heading) {
+			body = nil
+			active = true
+			continue
+		}
+		if strings.HasPrefix(trimmed, "## ") {
+			active = false
+		}
+		if active {
+			body = append(body, line)
+		}
 	}
-	body := text[start+len(heading):]
-	body = strings.TrimLeft(body, "\r\n ")
-	if next := strings.Index(body, "\n## "); next >= 0 {
-		body = body[:next]
-	}
-	return strings.TrimSpace(body)
+	return strings.TrimSpace(strings.Join(body, "\n"))
 }
 
 func sanitizePRSection(text string) string {
