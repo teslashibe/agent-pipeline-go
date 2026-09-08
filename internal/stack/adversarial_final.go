@@ -33,7 +33,7 @@ func (f ProviderIssueStackAdversarialFixer) Fix(ctx context.Context, stack *Issu
 	}
 	var b strings.Builder
 	b.WriteString("You are the adversarial final fix agent. Fix EVERY listed finding on the integrated feature branch.\n")
-	b.WriteString("Do not skip low severity findings. Keep changes scoped, run relevant tests, commit, and push the feature branch.\n\n")
+	b.WriteString("Do not skip low severity findings. Keep changes scoped and run relevant tests in the current worktree. The host commits and pushes after you return; do not run git commit/push, clone or copy the repository, or work around sandbox Git permissions. Record verification evidence outside the product tree and identify the tested source revision or source-file hashes.\n\n")
 	fmt.Fprintf(&b, "Feature branch: %s\nBase branch: %s\n\n", stack.FeatureBranch, stack.BaseBranch)
 	for _, finding := range findings {
 		fmt.Fprintf(&b, "- [%s] %s", finding.Severity, finding.Risk)
