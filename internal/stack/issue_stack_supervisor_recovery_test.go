@@ -988,3 +988,39 @@ func TestApplyIssueStackPipelineEnvIgnoresInvalidMaxReviewIterations(t *testing.
 		}
 	}
 }
+
+func TestStrictScopeDoesNotRespawnExhaustedReview(t *testing.T) {
+	now := time.Now()
+	for _, strict := range []bool{true, false} {
+		t.Run(fmt.Sprint(strict), func(t *testing.T) {
+			stack := issueStackSupervisorFixture(t, now)
+			stack.Supervisor.Policy.StrictScope = strict
+			markNodeRunning(t, stack, "teslashibe/agent-pipeline-go#88", "pipe-88", now)
+			node := issueStackNodeByID(stack, "teslashibe/agent-pipeline-go#88")
+			node.Status = IssueStackNodeBlocked
+			node.PRNumber = 99
+			node.BlockingReason = "max review iterations (3) reached; ACs not all met"
+			states := &mutablePipelineStateReader{states: map[string]*PipelineState{
+				"pipe-88": {ID: "pipe-88", Repo: stack.Repo, Issue: 88, Status: PipelineStatusFailed, Stage: "review", Error: node.BlockingReason, PRNumber: 99},
+			}}
+			worker := &fakeIssueStackWorkerStarter{}
+			supervisor := issueStackSupervisorForTest(newMemoryIssueStackStore(stack), states, &fakePipelineStarter{}, &fakeIssueStackGitHub{}, now)
+			supervisor.WorkerStarter = worker
+			for i := 0; i < 2; i++ {
+				if err := supervisor.recoverExhaustedOrDeferredNodes(context.Background(), stack, &SupervisorReport{}, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := 1
+			if strict {
+				want = 0
+				if node.Status != IssueStackNodeBlocked {
+					t.Fatal("exhausted node unblocked")
+				}
+			}
+			if len(worker.calls) != want {
+				t.Fatalf("worker calls=%d want=%d", len(worker.calls), want)
+			}
+		})
+	}
+}
