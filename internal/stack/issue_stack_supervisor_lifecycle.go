@@ -135,6 +135,11 @@ func (s IssueStackSupervisor) recoverExhaustedOrDeferredNodes(parentCtx context.
 		if !reviewExhaustOrEmptyAhead(node, st) {
 			continue
 		}
+		if stack.Supervisor.Policy.StrictScope && reviewExhausted(node, st) {
+			// A dead worker cannot repair exhausted acceptance criteria by
+			// repeating the same final review. Require evidenced operator recovery.
+			continue
+		}
 		workerDead := st.WorkerPID <= 0 || !s.workerAlive(st.WorkerPID)
 		if !workerDead {
 			continue
@@ -172,11 +177,14 @@ func reviewExhaustOrEmptyAhead(node *IssueStackNode, st *PipelineState) bool {
 		node.BlockingReason, node.Error,
 		st.Error, st.Stage, st.Status,
 	}, " "))
-	return strings.Contains(text, "max review") ||
-		strings.Contains(text, "review iterations") ||
-		strings.Contains(text, "acs not all met") ||
+	return reviewExhausted(node, st) ||
 		strings.Contains(text, "no commits ahead") ||
 		(strings.Contains(text, "handoff") && strings.Contains(text, "ahead"))
+}
+
+func reviewExhausted(node *IssueStackNode, st *PipelineState) bool {
+	text := strings.ToLower(strings.Join([]string{node.BlockingReason, node.Error, st.Error}, " "))
+	return strings.Contains(text, "max review") || strings.Contains(text, "review iterations") || strings.Contains(text, "acs not all met")
 }
 
 // tryAcceptDeferredACsForExhaustedNode accepts deferred ACs under allow when a

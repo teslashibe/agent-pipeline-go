@@ -345,3 +345,5 @@ Cleanup side effects never change stack status; on failure they log, append a
   / `StackPipelineIDs`.
 - `final_pr_closes_issues=true` — `renderIssueStackFinalPRBody` appends one
   `Closes #N` line per node so issues close on merge to main.
+
+Strict-scope stacks do not automatically respawn an exhausted child review merely because its PR exists and worker has exited. Preserve failed criteria and require evidenced operator repair/revalidation. Empty-ahead handoff recovery remains available.
