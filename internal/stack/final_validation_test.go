@@ -1128,3 +1128,21 @@ func TestRenderFinalPRBodyIncludesSweepRemainingAndResidualRisks(t *testing.T) {
 		}
 	}
 }
+
+func TestFinalValidationTypedReviewHostFailureBlocks(t *testing.T) {
+	now := time.Now()
+	stack := finalValidationReadyStack(t, now)
+	service := IssueStackFinalValidationService{
+		BranchPreparer: &fakeFinalBranchPreparer{}, FinalMainGate: &fakeFinalMainGate{},
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{}, GitHub: &fakeFinalValidationGitHub{},
+		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{err: &pipeline.HostVerificationError{Reason: "source changed during review"}}}},
+	}
+	err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now)
+	if !errors.Is(err, pipeline.ErrHostVerificationFailed) || stack.FinalValidation.Phase != IssueStackFinalPhaseBlocked {
+		t.Fatalf("expected durable execution block, got %v state=%#v", err, stack.FinalValidation)
+	}
+	if stack.FinalValidation.Codex != nil || len(stack.FinalValidation.Findings) != 0 {
+		t.Fatal("execution failure synthesized reviewer findings")
+	}
+}

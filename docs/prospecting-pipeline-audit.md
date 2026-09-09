@@ -57,6 +57,13 @@ With auto-commit enabled, ordinary code and fix workers now edit and test while
 the host commits and pushes. Existing worker-owned Git remains available when
 auto-commit is disabled.
 
+The follow-up was implemented with Luna at max effort and reviewed during
+integration. Local full tests, race tests, build, and vet passed. Regressions use
+real local Git repositories and subprocesses for source drift, conflict handling,
+command cancellation, output bounds, and stale verification; GitHub draft-state
+transitions use fixtures. No live provider run or production binary replacement
+was performed for this code change.
+
 The remaining items below include executable account/tool preflight, total run
 budgets, immutable ticket contracts, child recovery, execution attestation, and
 cross-repository release coordination. Those are separate work; this change does

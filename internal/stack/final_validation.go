@@ -183,6 +183,10 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 		}
 		review, findings, err = s.reviewFinalBranch(ctx, stack, qaSummary, now)
 		if err != nil {
+			var hostErr *pipeline.HostVerificationError
+			if errors.As(err, &hostErr) {
+				return s.blockFinalHostVerification(stack, fv, report, hostErr.Report, err, now)
+			}
 			return err
 		}
 		if hostVerification != nil {
