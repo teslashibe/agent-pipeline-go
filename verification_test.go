@@ -31,7 +31,7 @@ func TestHostVerificationFailureRequiresExplicitRecovery(t *testing.T) {
 
 func TestHostVerificationPassesWithPrivateBoundedEvidence(t *testing.T) {
 	repo := newHostVerificationGitRepo(t)
-	report, err := (HostVerificationService{}).RunHostVerification(context.Background(), HostVerificationRequest{
+	report, err := runHostVerification(context.Background(), HostVerificationRequest{
 		RepoDir:   repo,
 		SourceRef: "HEAD",
 		Config: HostVerificationConfig{Commands: []HostVerificationCommand{{
@@ -73,7 +73,7 @@ func TestHostVerificationPassesWithPrivateBoundedEvidence(t *testing.T) {
 
 func TestHostVerificationFailureStopsTheExplicitCommandList(t *testing.T) {
 	repo := newHostVerificationGitRepo(t)
-	report, err := (HostVerificationService{}).RunHostVerification(context.Background(), HostVerificationRequest{
+	report, err := runHostVerification(context.Background(), HostVerificationRequest{
 		RepoDir: repo,
 		Config: HostVerificationConfig{Commands: []HostVerificationCommand{
 			{Target: "package/failing", Command: `printf 'bad output'; exit 7`, TimeoutSeconds: 2},
@@ -100,7 +100,7 @@ func TestHostVerificationFailureStopsTheExplicitCommandList(t *testing.T) {
 func TestHostVerificationTimeoutKillsCommandGroup(t *testing.T) {
 	repo := newHostVerificationGitRepo(t)
 	started := time.Now()
-	report, err := (HostVerificationService{}).RunHostVerification(context.Background(), HostVerificationRequest{
+	report, err := runHostVerification(context.Background(), HostVerificationRequest{
 		RepoDir: repo,
 		Config: HostVerificationConfig{Commands: []HostVerificationCommand{{
 			Target:         "package/slow",
@@ -121,7 +121,7 @@ func TestHostVerificationTimeoutKillsCommandGroup(t *testing.T) {
 
 func TestHostVerificationCleansRedirectedGrandchildAfterParentExit(t *testing.T) {
 	repo := newHostVerificationGitRepo(t)
-	report, err := (HostVerificationService{}).RunHostVerification(context.Background(), HostVerificationRequest{
+	report, err := runHostVerification(context.Background(), HostVerificationRequest{
 		RepoDir: repo,
 		Config: HostVerificationConfig{Commands: []HostVerificationCommand{{
 			Target:         "package/background",
@@ -155,7 +155,7 @@ func TestHostVerificationCleansRedirectedGrandchildAfterParentExit(t *testing.T)
 
 func TestHostVerificationOutputDigestIncludesTruncatedBytes(t *testing.T) {
 	repo := newHostVerificationGitRepo(t)
-	report, err := (HostVerificationService{}).RunHostVerification(context.Background(), HostVerificationRequest{
+	report, err := runHostVerification(context.Background(), HostVerificationRequest{
 		RepoDir: repo,
 		Config: HostVerificationConfig{MaxOutputBytes: 32, Commands: []HostVerificationCommand{{
 			Target:  "package/output",
@@ -194,7 +194,7 @@ func TestHostVerificationCancellationCannotPassTrapExitZero(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		cancel()
 	}()
-	report, err := (HostVerificationService{}).RunHostVerification(ctx, HostVerificationRequest{
+	report, err := runHostVerification(ctx, HostVerificationRequest{
 		RepoDir: repo,
 		Config: HostVerificationConfig{Commands: []HostVerificationCommand{{
 			Target:         "package/cancel",
@@ -220,7 +220,7 @@ func TestHostVerificationConfigReuseDoesNotMutate(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			report, err := (HostVerificationService{}).RunHostVerification(context.Background(), HostVerificationRequest{RepoDir: repo, Config: config})
+			report, err := runHostVerification(context.Background(), HostVerificationRequest{RepoDir: repo, Config: config})
 			if err != nil {
 				errs <- err
 				return
@@ -244,7 +244,7 @@ func TestHostVerificationCancellationDuringSourceProbeFailsClosed(t *testing.T) 
 	repo := newHostVerificationGitRepo(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	report, err := (HostVerificationService{}).RunHostVerification(ctx, HostVerificationRequest{
+	report, err := runHostVerification(ctx, HostVerificationRequest{
 		RepoDir: repo,
 		Config:  HostVerificationConfig{Commands: []HostVerificationCommand{{Target: "package/cancel", Command: "true"}}},
 	})
@@ -258,7 +258,7 @@ func TestHostVerificationCancellationDuringSourceProbeFailsClosed(t *testing.T) 
 
 func TestHostVerificationInvalidatesSourceChanges(t *testing.T) {
 	repo := newHostVerificationGitRepo(t)
-	report, err := (HostVerificationService{}).RunHostVerification(context.Background(), HostVerificationRequest{
+	report, err := runHostVerification(context.Background(), HostVerificationRequest{
 		RepoDir: repo,
 		Config: HostVerificationConfig{Commands: []HostVerificationCommand{{
 			Target:  "package/mutating",
@@ -281,7 +281,7 @@ func TestHostVerificationInvalidatesSourceChanges(t *testing.T) {
 
 func TestHostVerificationRejectsSourceRefMismatchAndInvalidTimeout(t *testing.T) {
 	repo := newHostVerificationGitRepo(t)
-	_, err := (HostVerificationService{}).RunHostVerification(context.Background(), HostVerificationRequest{
+	_, err := runHostVerification(context.Background(), HostVerificationRequest{
 		RepoDir:        repo,
 		SourceRef:      "HEAD",
 		ExpectedCommit: strings.Repeat("a", 40),
@@ -290,7 +290,7 @@ func TestHostVerificationRejectsSourceRefMismatchAndInvalidTimeout(t *testing.T)
 	if err != nil {
 		t.Fatalf("unexpected source mismatch error: %v", err)
 	}
-	if _, err := (HostVerificationService{}).RunHostVerification(context.Background(), HostVerificationRequest{
+	if _, err := runHostVerification(context.Background(), HostVerificationRequest{
 		RepoDir: repo,
 		Config:  HostVerificationConfig{TimeoutSeconds: -1, Commands: []HostVerificationCommand{{Target: "package/x", Command: "true"}}},
 	}); err == nil || !strings.Contains(err.Error(), "must not be negative") {
