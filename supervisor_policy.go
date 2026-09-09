@@ -610,7 +610,7 @@ func validateSupervisorHostVerification(p SupervisorPolicy) error {
 	if p.HostVerification == nil {
 		return nil
 	}
-	if err := ValidateHostVerificationConfig(*p.HostVerification); err != nil {
+	if _, err := NormalizeHostVerificationConfig(*p.HostVerification); err != nil {
 		return fmt.Errorf("host_verification: %w", err)
 	}
 	return nil

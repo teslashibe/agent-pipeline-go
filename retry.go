@@ -103,7 +103,7 @@ func classifyError(err error) ErrorClass {
 	if errors.Is(err, ErrProviderAuthExhausted) {
 		return ClassProviderAuth
 	}
-	if errors.Is(err, ErrReviewVerdictInvalid) {
+	if errors.Is(err, ErrReviewVerdictInvalid) || errors.Is(err, ErrHostVerificationFailed) {
 		return ClassDeterministic
 	}
 	// Session/usage-limit sentinel and heuristics are checked before the short

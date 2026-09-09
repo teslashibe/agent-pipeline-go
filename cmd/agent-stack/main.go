@@ -335,7 +335,7 @@ func loadHostVerificationConfig(path string) (*pipeline.HostVerificationConfig, 
 		}
 		return nil, fmt.Errorf("host verification config: parse %q: trailing content: %w", path, err)
 	}
-	if err := pipeline.ValidateHostVerificationConfig(config); err != nil {
+	if _, err := pipeline.NormalizeHostVerificationConfig(config); err != nil {
 		return nil, fmt.Errorf("host verification config: validate %q: %w", path, err)
 	}
 	return &config, nil
