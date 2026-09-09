@@ -233,6 +233,24 @@ validate-branch -host-verification <file.json>` flag supplies the same config
 for one-off validation. Its `-command` flag remains the reviewer command list
 and does not enable host execution.
 
+Commands run sequentially from a clean checkout. Each receives a unique private
+`AGENT_VERIFICATION_SCRATCH_DIR`, plus `AGENT_VERIFICATION_TARGET`,
+`AGENT_VERIFICATION_SOURCE_COMMIT`, and `AGENT_VERIFICATION_SOURCE_TREE`.
+Use a checked-in project script for database-backed checks: create and migrate a
+fresh database for each independent package, register cleanup with a shell trap,
+then run that package. A scratch directory is not a database or container isolation
+boundary. Keep credentials in the environment, never in command text.
+
+The default timeout is 600 seconds per command; the maximum is 1,800 seconds.
+At most 32 targets are accepted. Retained output defaults to 64 KiB per command
+and is capped at 1 MiB; the full output stream is hashed while excess bytes are
+discarded. Raw logs stay outside the checkout with private permissions and are
+not copied into reviewer prompts or public reports. The report includes source
+and normalized-config digests, command exit status, and log digests/paths. Preserve
+needed artifacts with the run evidence, then remove the private scratch directory
+when operator retention permits. A failed or stale check blocks execution; local
+host evidence does not report GitHub CI as successful.
+
 ## Authority semantics
 
 - **Merge authority.** `merge.child_prs=supervisor` grants the supervisor
