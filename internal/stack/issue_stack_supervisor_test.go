@@ -855,6 +855,11 @@ func TestPipelineConfigForNodeUsesPersistedReviewPolicy(t *testing.T) {
 	stack := issueStackSupervisorFixture(t, now)
 	stack.Supervisor.Policy.Review.MaxIterations = 7
 	stack.Supervisor.Policy.Review.DeferredACs = pipeline.SupervisorDeferredACsAllow
+	stack.Supervisor.Policy.HostVerification = &pipeline.HostVerificationConfig{
+		Commands: []pipeline.HostVerificationCommand{{Target: "package/x", Command: "go test ./...", TimeoutSeconds: 120}},
+		TimeoutSeconds: 900,
+		MaxOutputBytes: 4096,
+	}
 	node := &stack.Nodes[0]
 
 	cfg := (IssueStackSupervisor{}).pipelineConfigForNode(stack, node)
@@ -863,6 +868,9 @@ func TestPipelineConfigForNodeUsesPersistedReviewPolicy(t *testing.T) {
 	}
 	if cfg.DeferredACs != pipeline.SupervisorDeferredACsAllow {
 		t.Fatalf("DeferredACs = %q, want %q from persisted policy", cfg.DeferredACs, pipeline.SupervisorDeferredACsAllow)
+	}
+	if cfg.HostVerification == nil || !reflect.DeepEqual(*cfg.HostVerification, *stack.Supervisor.Policy.HostVerification) {
+		t.Fatalf("HostVerification = %#v, want persisted policy config", cfg.HostVerification)
 	}
 
 	// The supervisor field wins over the persisted policy.

@@ -817,6 +817,7 @@ func (s IssueStackSupervisor) pipelineConfigForNode(stack *IssueStack, node *Iss
 		BaseBranch: stack.FeatureBranch, PipelineID: pipelineID,
 		PlanningMode:      planningMode,
 		StrictScope:       stack.Supervisor.Policy.StrictScope,
+		HostVerification:  stack.Supervisor.Policy.HostVerification,
 		CodexAuthHome:     strings.TrimSpace(os.Getenv("AGENT_CODEX_AUTH_HOME")),
 		CodexAccountEmail: strings.TrimSpace(os.Getenv("AGENT_CODEX_ACCOUNT_EMAIL")),
 		RepoDir:           strings.TrimSpace(s.RepoDir), WorktreeParent: strings.TrimSpace(s.WorktreeParent),

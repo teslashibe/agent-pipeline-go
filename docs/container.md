@@ -3,6 +3,7 @@
 The hosted runtime image packages the pipeline binaries and command-line tools
 needed by Kubernetes workers:
 
+- `agent-stack`
 - `agent-slack-server`
 - `agent-mcp`
 - `agent-mcp-worker`

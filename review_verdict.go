@@ -167,7 +167,7 @@ func clearReviewFailureDiagnostics(state *PipelineState, disk *DiskStore) {
 	if state == nil {
 		return
 	}
-	if state.FailureKind == PipelineFailureProviderOutput {
+	if state.FailureKind == PipelineFailureProviderOutput || state.FailureKind == PipelineFailureHostVerification {
 		state.FailureKind = ""
 	}
 	if state.ReviewOutput != nil && state.ReviewOutput.FailureKind == PipelineFailureProviderOutput {

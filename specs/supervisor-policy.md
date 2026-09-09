@@ -75,6 +75,13 @@ providers:
     claude: [claude-a, claude-b]
     codex: [codex-a]
   account_rotation: round_robin   # round_robin | least_recently_limited
+host_verification:
+  commands:
+    - target: package/x
+      command: go test ./...
+      timeout_seconds: 900
+  timeout_seconds: 1800
+  max_output_bytes: 65536
 ```
 
 ## Defaults
@@ -107,6 +114,7 @@ providers:
 | `providers.on_session_limit` | `sleep` | `sleep` (reset-aware wait) or `failover` (#200) |
 | `providers.accounts` | empty | per-provider credential-account pools, account names only (#203) |
 | `providers.account_rotation` | `round_robin` | `round_robin` or `least_recently_limited` (#203) |
+| `host_verification` | absent | explicit host-owned command lane; absent preserves legacy reviewer behavior |
 
 The `cleanup` block is **schema + defaults only** in this ticket; execution
 lands with the supervise-daemon ticket.
@@ -210,6 +218,38 @@ Environment overrides use the `AGENT_STACK_ADVERSARIAL_*` prefix: `ENABLED`,
 `ON_PASS_WITH_RISKS`, `FOCUS`, `COMMANDS`, `INCLUDE_EPIC`,
 `REQUIRE_BEFORE_FINAL_PR`, plus `FIX_LOOP_ENABLED`, `FIX_SEVERITIES`,
 `FIX_MAX_ITERATIONS`, `FIX_ON_PROVIDER_TIMEOUT`, and `FIX_REQUIRE_PASS`.
+
+## Host-owned verification lane
+
+`host_verification` is an explicit, top-level policy block shared by ordinary
+child pipeline reviews and final integrated-branch validation consumers. Each
+entry names a stable target and the project-owned command to run on the host.
+The verifier binds the commands to the selected source commit, keeps their raw
+logs private, and passes only generated bounded evidence to the reviewer. The
+block is validated when a policy file is loaded and again by the runner; an
+invalid block fails closed before its reviewer is invoked. An absent block
+leaves the existing read-only reviewer path unchanged. The `agent-stack
+validate-branch -host-verification <file.json>` flag supplies the same config
+for one-off validation. Its `-command` flag remains the reviewer command list
+and does not enable host execution.
+
+Commands run sequentially from a clean checkout. Each receives a unique private
+`AGENT_VERIFICATION_SCRATCH_DIR`, plus `AGENT_VERIFICATION_TARGET`,
+`AGENT_VERIFICATION_SOURCE_COMMIT`, and `AGENT_VERIFICATION_SOURCE_TREE`.
+Use a checked-in project script for database-backed checks: create and migrate a
+fresh database for each independent package, register cleanup with a shell trap,
+then run that package. A scratch directory is not a database or container isolation
+boundary. Keep credentials in the environment, never in command text.
+
+The default timeout is 600 seconds per command; the maximum is 1,800 seconds.
+At most 32 targets are accepted. Retained output defaults to 64 KiB per command
+and is capped at 1 MiB; the full output stream is hashed while excess bytes are
+discarded. Raw logs stay outside the checkout with private permissions and are
+not copied into reviewer prompts or public reports. The report includes source
+and normalized-config digests, command exit status, and log digests/paths. Preserve
+needed artifacts with the run evidence, then remove the private scratch directory
+when operator retention permits. A failed or stale check blocks execution; local
+host evidence does not report GitHub CI as successful.
 
 ## Authority semantics
 

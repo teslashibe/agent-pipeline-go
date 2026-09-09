@@ -24,6 +24,8 @@ func TestClassifyErrorBoundaries(t *testing.T) {
 		{"session-limit weekly", errors.New("claude: weekly limit reached, try later"), ClassSessionLimit},
 		{"plain 429 stays rate-limit", errors.New("429 slow down"), ClassRateLimit},
 		{"verdict sentinel deterministic", fmt.Errorf("x: %w", ErrReviewVerdictInvalid), ClassDeterministic},
+		{"host verification failure deterministic", newHostVerificationError(nil, "command exited 1"), ClassDeterministic},
+		{"host verification overrides provider heuristics", newHostVerificationError(nil, "rate limit: not authenticated"), ClassDeterministic},
 		{"auth not logged in", errors.New("claude: not logged in"), ClassAuth},
 		{"auth 401", errors.New("request failed: 401 unauthorized"), ClassAuth},
 		{"provider-auth sentinel", fmt.Errorf("wrap: %w", ErrProviderAuthExhausted), ClassProviderAuth},

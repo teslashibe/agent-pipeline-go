@@ -205,16 +205,29 @@ returned in `IssueStackReconcileResult.Report`.
 The final integration branch **is the `FeatureBranch`** — all child PRs merge into
 it. `GitIssueStackFinalBranchPreparer.PrepareFinalBranch`
 (`issue_stack_final_branch.go:13`) fetches `origin/<branch>`, checks it out,
-**refuses to proceed on a dirty worktree**, `git reset --hard`s to the remote SHA
-if local HEAD differs, and verifies HEAD matches the remote SHA. Each of its git
-subcommands runs under a dedicated timeout class (`DefaultIssueStackPrepareTimeout`,
-5m — detached from the tick bound) and retries transient failures (`signal: killed`,
-context-deadline, stale `index.lock`) with backoff, clearing a **stale**
-`index.lock` first when an `lsof` liveness probe finds no live git holding it
+**refuses to proceed on a dirty worktree**, and fast-forwards only when the local
+branch is an ancestor of the fetched remote SHA. Local-only or diverged commits
+fail closed; no reset or force push discards them. Each of its git subcommands
+runs under a dedicated timeout class (`DefaultIssueStackPrepareTimeout`, 5m —
+detached from the tick bound) and retries transient failures (`signal: killed`,
+context-deadline, stale `index.lock`) with backoff, clearing a **stale** `index.lock`
+first when an `lsof` liveness probe finds no live git holding it
 (`gitops.ClearStaleIndexLock`, worktree-aware via `git rev-parse --absolute-git-dir`).
 A transient preparer failure that survives the retries is treated as **soft** while
 member nodes still run — the supervisor records an audit note and lets the next tick
 retry rather than flipping the whole stack to `blocked` (#207).
+
+After preparation, final validation refreshes both `origin/<base>` and
+`origin/<feature>`. If the base is not already an ancestor of the feature, it
+performs one normal merge and push; a conflict, fetch failure, wrong checkout,
+diverged local head, or post-push remote race blocks the final integration. The
+gate returns an exact base/head pair, and QA, review, adversarial validation, and
+final PR mergeability evidence must all match both revisions. The remote base is
+checked again after review immediately before final PR completion, so an advancing
+base invalidates the prior evidence instead of producing a completed state.
+Appending a node or final follow-up also marks final evidence stale and clears
+PR readiness; prior findings, review history, reports, and repair budgets remain
+available for the fresh validation pass.
 
 Supervisor git/GitHub operations use one fail-closed soft-defer taxonomy (#243).
 Deadlines, `signal: killed`/exit 137, HTTP 502/503, GitHub secondary rate limits,

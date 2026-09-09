@@ -77,9 +77,18 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 		fv.Adversarial = &pipeline.IssueStackAdversarialFinal{Status: pipeline.IssueStackAdversarialPending, UpdatedAt: now}
 	}
 	adv := fv.Adversarial
+	adv.ConfigFingerprint = adversarialFinalConfigFingerprint(policy)
 	applyAcceptedAdversarialResiduals(adv)
 	if adversarialReportCleared(adv) {
-		return true, nil
+		if adversarialHostVerificationCacheValid(ctx, stack, adv) {
+			return true, nil
+		}
+		// A prior PASS cannot satisfy a newly enabled or changed host contract.
+		// Re-enter the audit path so the host owns fresh evidence for this exact
+		// source/config pair.
+		adv.Status = pipeline.IssueStackAdversarialPending
+		adv.Verdict = ""
+		adv.UpdatedAt = now
 	}
 
 	// A failed/risky audit is fixed on the next supervisor action. One fix is
@@ -174,12 +183,23 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 	adv.Provider, adv.Model, adv.Effort = policy.Provider, policy.Model, policy.Effort
 	stack.AppendAudit(IssueStackAuditAdversarialFinal, "", "", adv.Status, fmt.Sprintf("started adversarial audit iteration %d provider=%s model=%s", adv.Iteration, policy.Provider, policy.Model), now)
 	report, err := validator.Validate(ctx, BranchValidationRequest{
-		RepoDir: s.RepoDir, Repo: stack.Repo, FeatureRef: stack.FeatureBranch, BaseRef: stack.BaseBranch,
-		Issues: issues, FocusAreas: policy.Focus, Commands: policy.Commands, Provider: Provider(policy.Provider),
-		Model: policy.Model, Effort: policy.Effort, StageTimeout: time.Duration(policy.TimeoutSeconds) * time.Second,
+		RepoDir: s.RepoDir, Repo: stack.Repo, FeatureRef: stack.FeatureBranch,
+		BaseRef: firstNonEmptyIntake(fv.ReviewedBase, "refs/remotes/origin/"+stack.BaseBranch),
+		Issues:  issues, FocusAreas: policy.Focus, Commands: policy.Commands, Provider: Provider(policy.Provider),
+		HostVerification: stack.Supervisor.Policy.HostVerification,
+		Model:            policy.Model, Effort: policy.Effort, StageTimeout: time.Duration(policy.TimeoutSeconds) * time.Second,
 		ReportID: fmt.Sprintf("%s-adversarial-%d", stack.StackID, adv.Iteration),
 	})
 	if err != nil {
+		var hostErr *pipeline.HostVerificationError
+		if errors.As(err, &hostErr) {
+			verification := hostErr.Report
+			if report != nil && verification == nil {
+				verification = report.HostVerification
+			}
+			blockAdversarialHostVerification(stack, adv, verification, err, now)
+			return false, err
+		}
 		if (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) && policy.FixLoop.OnProviderTimeout == pipeline.SupervisorAdversarialTimeoutResume {
 			adv.Status = pipeline.IssueStackAdversarialPending
 			adv.UpdatedAt = now
@@ -188,9 +208,19 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 		}
 		return false, err
 	}
+	if report == nil {
+		blockAdversarialHostVerification(stack, adv, nil, errors.New("adversarial validator returned no report"), now)
+		return false, nil
+	}
+	if stack.Supervisor.Policy.HostVerification != nil && !adversarialHostVerificationCacheValid(ctx, stack, &pipeline.IssueStackAdversarialFinal{FeatureSHA: report.FeatureSHA, HostVerification: report.HostVerification}) {
+		hostErr := finalHostVerificationError(report.HostVerification, "adversarial reviewer returned missing or stale host evidence")
+		blockAdversarialHostVerification(stack, adv, report.HostVerification, hostErr, now)
+		return false, hostErr
+	}
 	finished := now
-	adv.Verdict, adv.Summary, adv.ReportID, adv.FeatureSHA = report.Verdict, report.Summary, report.ReportID, report.FeatureSHA
+	adv.Verdict, adv.Summary, adv.ReportID, adv.FeatureSHA, adv.BaseSHA = report.Verdict, report.Summary, report.ReportID, report.FeatureSHA, report.BaseSHA
 	adv.Issues, adv.Commands, adv.ACChecklist = report.Issues, report.Commands, report.ACChecklist
+	adv.HostVerification = report.HostVerification
 	adv.Provider, adv.Model, adv.Effort = report.ProviderUsed, report.ModelUsed, report.EffortUsed
 	adv.Findings = mergeAdversarialFindings(adv, report.Findings)
 	adv.FinishedAt, adv.UpdatedAt = &finished, now
@@ -257,6 +287,16 @@ func applyAcceptedAdversarialResiduals(adv *pipeline.IssueStackAdversarialFinal)
 			adv.Findings[i].Status = pipeline.IssueStackFinalFindingAccepted
 		}
 	}
+}
+
+func adversarialFinalConfigFingerprint(policy SupervisorAdversarialFinalPolicy) string {
+	payload := strings.Join([]string{
+		strings.TrimSpace(policy.Provider), strings.TrimSpace(policy.Model), strings.TrimSpace(policy.Effort),
+		fmt.Sprint(policy.TimeoutSeconds), fmt.Sprint(policy.IncludeEpic), fmt.Sprint(policy.RequireBeforeFinalPR),
+		strings.Join(policy.Focus, "\x00"), strings.Join(policy.Commands, "\x00"),
+	}, "\x1f")
+	sum := sha1.Sum([]byte(payload))
+	return fmt.Sprintf("adversarial-config:%x", sum[:8])
 }
 
 func adversarialReportCleared(adv *pipeline.IssueStackAdversarialFinal) bool {

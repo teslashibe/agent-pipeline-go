@@ -26,6 +26,8 @@ fi
 mkdir -p "$AGENT_STATE_DIR" "$AGENT_INTAKE_STATE_DIR" "$AGENT_WORKTREE_PARENT"
 
 command -v agent-slack-server >/dev/null
+command -v agent-stack >/dev/null
+agent-stack help >/dev/null
 command -v agent-mcp >/dev/null
 command -v agent-mcp-worker >/dev/null
 command -v agent-dashboard >/dev/null

@@ -74,7 +74,7 @@ func TestBuildBranchValidationPromptContract(t *testing.T) {
 		Body:               "Body text here.",
 		AcceptanceCriteria: []string{"Report starts with PASS/FAIL.", "Runs read-only."},
 	}}
-	prompt := buildBranchValidationPrompt(req, issues, "abc123def456")
+	prompt := buildBranchValidationPrompt(req, issues, "abc123def456", "", nil)
 
 	mustContain := []string{
 		"feature/smore-app-first",
@@ -320,6 +320,35 @@ func TestBranchValidationServiceFailsWhenOutputDoesNotCiteFeatureSHA(t *testing.
 	}
 }
 
+func TestBranchValidationHostFailureIsTypedAndHasNoSyntheticFinding(t *testing.T) {
+	providerRestore := stubBranchValidationProvider("PASS\n{\"summary\":\"should not run\"}")
+	defer providerRestore()
+	originalRunner := RunHostVerificationFunc
+	defer func() { RunHostVerificationFunc = originalRunner }()
+	RunHostVerificationFunc = func(_ context.Context, _ HostVerificationRequest) (*HostVerificationReport, error) {
+		return &HostVerificationReport{Status: HostVerificationReportFailed, FailureReason: "command failed"}, nil
+	}
+	store := &fakeBranchValidationStore{}
+	svc := BranchValidationService{
+		GitHub: &fakeBranchValidationGitHub{issues: map[string]*Issue{
+			"teslashibe/agent-pipeline-go#86": {Number: 86, Title: "x", Body: ""},
+		}},
+		Resolver: fakeBranchValidationResolver{shas: map[string]string{"feature/x": "featuresha000", "main": "basesha000"}},
+		Store:    store,
+	}
+	report, err := svc.Validate(context.Background(), BranchValidationRequest{
+		RepoDir: "/tmp/checkout", Repo: "teslashibe/agent-pipeline-go", FeatureRef: "feature/x", BaseRef: "main", Issues: []string{"86"},
+		HostVerification: &HostVerificationConfig{Commands: []HostVerificationCommand{{Target: "package/x", Command: "true"}}},
+	})
+	var hostErr *HostVerificationError
+	if !errors.As(err, &hostErr) || !errors.Is(err, ErrHostVerificationFailed) {
+		t.Fatalf("error = %v, want typed host verification failure", err)
+	}
+	if report == nil || report.HostVerification == nil || len(report.Findings) != 0 || store.written != report {
+		t.Fatalf("report = %#v, stored = %#v; want persisted host-only failure", report, store.written)
+	}
+}
+
 func TestFormatBranchValidationReportStartsWithVerdict(t *testing.T) {
 	report := &BranchValidationReport{Verdict: BranchValidationPassWithRisks, Summary: "ok", Findings: []BranchValidationFinding{{Severity: "low", Risk: "minor"}}}
 	data, err := FormatBranchValidationReport(report)
@@ -370,5 +399,13 @@ PASS WITH RISKS
 	}
 	if len(report.Findings) != 1 || report.Findings[0].Risk != "commands could not execute in read-only sandbox" {
 		t.Fatalf("findings = %#v", report.Findings)
+	}
+}
+
+func TestBranchValidationRejectsUnresolvableComparisonBase(t *testing.T) {
+	service := BranchValidationService{Resolver: fakeBranchValidationResolver{shas: map[string]string{"feature/x": "head"}}}
+	_, err := service.Validate(context.Background(), BranchValidationRequest{Repo: "owner/repo", FeatureRef: "feature/x", BaseRef: "missing", Issues: []string{"1"}})
+	if err == nil || !strings.Contains(err.Error(), "cannot resolve comparison base") {
+		t.Fatalf("expected base resolution failure, got %v", err)
 	}
 }

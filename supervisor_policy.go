@@ -16,14 +16,19 @@ import (
 // exactly how much authority a run has instead of scattering booleans across
 // stack JSON, env vars, and bash conventions. See specs/supervisor-policy.md.
 type SupervisorPolicy struct {
-	StrictScope bool                       `json:"strict_scope,omitempty" yaml:"strict_scope,omitempty"`
-	Merge       SupervisorMergePolicy      `json:"merge" yaml:"merge"`
-	Review      SupervisorReviewPolicy     `json:"review" yaml:"review"`
-	StageGates  SupervisorStageGatePolicy  `json:"stage_gates,omitempty" yaml:"stage_gates,omitempty"`
-	Escalation  SupervisorEscalationPolicy `json:"escalation" yaml:"escalation"`
-	Operator    SupervisorOperatorPolicy   `json:"operator" yaml:"operator"`
-	Cleanup     SupervisorCleanupPolicy    `json:"cleanup" yaml:"cleanup"`
-	Timeouts    SupervisorTimeoutPolicy    `json:"timeouts" yaml:"timeouts"`
+	StrictScope bool `json:"strict_scope,omitempty" yaml:"strict_scope,omitempty"`
+	// HostVerification opts ordinary child reviews and final integrated-branch
+	// consumers into the same explicit, host-owned verification lane. The
+	// verifier validates and normalizes a private copy at execution time; this
+	// policy field remains the operator's declarative source of truth.
+	HostVerification *HostVerificationConfig    `json:"host_verification,omitempty" yaml:"host_verification,omitempty"`
+	Merge            SupervisorMergePolicy      `json:"merge" yaml:"merge"`
+	Review           SupervisorReviewPolicy     `json:"review" yaml:"review"`
+	StageGates       SupervisorStageGatePolicy  `json:"stage_gates,omitempty" yaml:"stage_gates,omitempty"`
+	Escalation       SupervisorEscalationPolicy `json:"escalation" yaml:"escalation"`
+	Operator         SupervisorOperatorPolicy   `json:"operator" yaml:"operator"`
+	Cleanup          SupervisorCleanupPolicy    `json:"cleanup" yaml:"cleanup"`
+	Timeouts         SupervisorTimeoutPolicy    `json:"timeouts" yaml:"timeouts"`
 
 	// RebaseRefix bounds the rebase-and-refix recovery for a conflicting child
 	// PR: once a node exceeds MaxAttempts rebase-and-refix cycles the case
@@ -574,6 +579,9 @@ func LoadSupervisorPolicyFile(path string) (SupervisorPolicy, error) {
 	if err := yaml.Unmarshal(raw, &p); err != nil {
 		return SupervisorPolicy{}, fmt.Errorf("supervisor policy: parse %q: %w", path, err)
 	}
+	if err := validateSupervisorHostVerification(p); err != nil {
+		return SupervisorPolicy{}, fmt.Errorf("supervisor policy: parse %q: %w", path, err)
+	}
 	// A present cleanup.final_pr_closes_issues (even false) counts as set.
 	if strings.Contains(string(raw), "final_pr_closes_issues") {
 		p.cleanupFinalPRClosesIssuesSet = true
@@ -590,8 +598,21 @@ func (p *SupervisorPolicy) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
+	if err := validateSupervisorHostVerification(SupervisorPolicy(decoded)); err != nil {
+		return err
+	}
 	*p = SupervisorPolicy(decoded)
 	p.markAdversarialPresence(data)
+	return nil
+}
+
+func validateSupervisorHostVerification(p SupervisorPolicy) error {
+	if p.HostVerification == nil {
+		return nil
+	}
+	if _, err := NormalizeHostVerificationConfig(*p.HostVerification); err != nil {
+		return fmt.Errorf("host_verification: %w", err)
+	}
 	return nil
 }
 

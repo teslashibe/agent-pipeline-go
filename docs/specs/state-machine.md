@@ -233,9 +233,10 @@ The only non-terminal stop is `pause()` (rate limit). The only non-fatal stage
 side effects are PR notification calls (comment/ready-for-review), which log but
 do not gate the state machine.
 
-> **Hook contract.** Agent stages are **fail-closed** (above). Infrastructure git
-> hooks are **fail-open** — see [`gitops.md`](./gitops.md) (worktree fetch/remove)
-> and [`cleanup-validation.md`](./cleanup-validation.md) (cleanup). **Planned
+> **Hook contract.** Agent stages and worktree creation are **fail-closed** (above).
+> Worktree cleanup is **fail-open** — see [`gitops.md`](./gitops.md) (fetch/resolve/add
+> versus removal) and [`cleanup-validation.md`](./cleanup-validation.md) (cleanup).
+> **Planned
 > change (epic #137):** the issue frames auto-commit as a fail-open infrastructure
 > hook, but current code fails the stage on a commit error; this spec documents
 > the code-verified fail-closed behavior. See [`gitops.md`](./gitops.md#hook-contract).

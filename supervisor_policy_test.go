@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -118,6 +119,60 @@ func TestSupervisorPolicyAdversarialExplicitFalseIsPreserved(t *testing.T) {
 	roundTrip.Normalize()
 	if roundTrip.AdversarialFinal.RequireBeforeFinalPR || roundTrip.AdversarialFinal.FixLoop.Enabled {
 		t.Fatalf("round-trip false values overwritten: %+v", roundTrip.AdversarialFinal)
+	}
+}
+
+func TestSupervisorPolicyHostVerificationLoadsFromYAMLAndJSON(t *testing.T) {
+	clearPolicyEnv(t)
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "yaml",
+			raw: `host_verification:
+  commands:
+    - target: package/x
+      command: go test ./...
+      timeout_seconds: 120
+  timeout_seconds: 900
+  max_output_bytes: 4096
+`,
+		},
+		{
+			name: "json",
+			raw:  `{"host_verification":{"commands":[{"target":"package/x","command":"go test ./...","timeout_seconds":120}],"timeout_seconds":900,"max_output_bytes":4096}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "policy")
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p, err := ResolveSupervisorPolicy(path)
+			if err != nil {
+				t.Fatalf("ResolveSupervisorPolicy: %v", err)
+			}
+			config := p.HostVerification
+			if config == nil || config.TimeoutSeconds != 900 || config.MaxOutputBytes != 4096 || len(config.Commands) != 1 {
+				t.Fatalf("host verification config = %#v", config)
+			}
+			if config.Commands[0].Target != "package/x" || config.Commands[0].Command != "go test ./..." || config.Commands[0].TimeoutSeconds != 120 {
+				t.Fatalf("host verification command = %#v", config.Commands[0])
+			}
+		})
+	}
+}
+
+func TestSupervisorPolicyRejectsInvalidHostVerification(t *testing.T) {
+	clearPolicyEnv(t)
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	if err := os.WriteFile(path, []byte("host_verification:\n  commands: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveSupervisorPolicy(path); err == nil || !strings.Contains(err.Error(), "host_verification") {
+		t.Fatalf("ResolveSupervisorPolicy error = %v, want host verification validation error", err)
 	}
 }
 

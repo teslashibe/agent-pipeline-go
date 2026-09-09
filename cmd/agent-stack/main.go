@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -265,6 +266,7 @@ func runValidateBranch(ctx context.Context, args []string, stdout, stderr io.Wri
 	provider := fs.String("provider", "", "provider")
 	model := fs.String("model", "", "validation model alias")
 	effort := fs.String("effort", "", "validation reasoning effort")
+	hostVerificationPath := fs.String("host-verification", "", "JSON file defining explicit host verification commands")
 	stateDir := fs.String("state-dir", "", "branch validation report directory")
 	stageTimeoutMinutes := fs.Int("stage-timeout-minutes", 0, "validation stage timeout in minutes")
 	fs.Var(&issues, "issue", "issue ref owner/repo#number or number; repeatable")
@@ -273,18 +275,28 @@ func runValidateBranch(ctx context.Context, args []string, stdout, stderr io.Wri
 	if handled, code := parseSubcommandFlags(fs, args, validateBranchUsage, stdout, stderr); handled {
 		return code
 	}
+	var hostVerification *pipeline.HostVerificationConfig
+	if path := strings.TrimSpace(*hostVerificationPath); path != "" {
+		loaded, err := loadHostVerificationConfig(path)
+		if err != nil {
+			writeError(stderr, pipeline.IssueStackErrorValidationFailed, err.Error())
+			return 2
+		}
+		hostVerification = loaded
+	}
 	req := pipeline.BranchValidationRequest{
-		RepoDir:    *repoDir,
-		Repo:       *repo,
-		FeatureRef: *featureBranch,
-		BaseRef:    *baseBranch,
-		Issues:     []string(issues),
-		FocusAreas: []string(focus),
-		Commands:   []string(commands),
-		Provider:   pipeline.Provider(*provider),
-		Model:      *model,
-		Effort:     *effort,
-		StateDir:   *stateDir,
+		RepoDir:          *repoDir,
+		Repo:             *repo,
+		FeatureRef:       *featureBranch,
+		BaseRef:          *baseBranch,
+		Issues:           []string(issues),
+		FocusAreas:       []string(focus),
+		Commands:         []string(commands),
+		HostVerification: hostVerification,
+		Provider:         pipeline.Provider(*provider),
+		Model:            *model,
+		Effort:           *effort,
+		StateDir:         *stateDir,
 	}
 	if *stageTimeoutMinutes > 0 {
 		req.StageTimeout = time.Duration(*stageTimeoutMinutes) * time.Minute
@@ -303,6 +315,30 @@ func runValidateBranch(ctx context.Context, args []string, stdout, stderr io.Wri
 		return 1
 	}
 	return 0
+}
+
+func loadHostVerificationConfig(path string) (*pipeline.HostVerificationConfig, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("host verification config: read %q: %w", path, err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	var config pipeline.HostVerificationConfig
+	if err := decoder.Decode(&config); err != nil {
+		return nil, fmt.Errorf("host verification config: parse %q: %w", path, err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("host verification config: parse %q: multiple JSON values", path)
+		}
+		return nil, fmt.Errorf("host verification config: parse %q: trailing content: %w", path, err)
+	}
+	if _, err := pipeline.NormalizeHostVerificationConfig(config); err != nil {
+		return nil, fmt.Errorf("host verification config: validate %q: %w", path, err)
+	}
+	return &config, nil
 }
 
 func defaultBranchValidationFactory(stateDir string) branchValidationService {

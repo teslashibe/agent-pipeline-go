@@ -20,6 +20,7 @@ type (
 	BranchValidationRequest          = pipeline.BranchValidationRequest
 	BranchValidationReport           = pipeline.BranchValidationReport
 	BranchValidationFinding          = pipeline.BranchValidationFinding
+	BranchValidationCommandResult    = pipeline.BranchValidationCommandResult
 	BranchValidationService          = pipeline.BranchValidationService
 	BranchValidationStore            = pipeline.BranchValidationStore
 	CreatePRRequest                  = pipeline.CreatePRRequest
@@ -306,6 +307,7 @@ var (
 	issueStackEdges                 = pipeline.IssueStackEdges
 	issueStackFollowUpBySignature   = pipeline.IssueStackFollowUpBySignature
 	issueStackValidationError       = pipeline.IssueStackValidationError
+	invalidateFinalEvidenceAppend   = pipeline.InvalidateIssueStackFinalValidationForAppend
 	normalizeProvider               = pipeline.NormalizeProvider
 	pipelineIsTerminalSuccess       = pipeline.PipelineIsTerminalSuccess
 	pipelineNeedsManualReview       = pipeline.PipelineNeedsManualReview

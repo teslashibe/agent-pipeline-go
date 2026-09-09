@@ -29,9 +29,12 @@
 
 ## Hook contract (shared invariant)
 
-All specs share one contract: **infrastructure hooks are fail-open; agent stages
-are fail-closed.** Fail-open infrastructure hooks are the worktree fetch/removal
-([`gitops.md`](./gitops.md)) and cleanup ([`cleanup-validation.md`](./cleanup-validation.md)).
+All specs share one contract: **worktree creation and agent stages are
+fail-closed; cleanup is fail-open.** Worktree creation's fetch/resolve/add path
+and the agent stages stop on error ([`gitops.md`](./gitops.md),
+[`state-machine.md`](./state-machine.md)); cleanup removal is best-effort
+([`gitops.md`](./gitops.md)) along with cleanup hooks
+([`cleanup-validation.md`](./cleanup-validation.md)).
 Fail-closed agent stages stop the run on error — an unparsable review verdict lands
 in `manual_review` ([`review-verdict.md`](./review-verdict.md),
 [`state-machine.md`](./state-machine.md)). One code-verified nuance: auto-commit is

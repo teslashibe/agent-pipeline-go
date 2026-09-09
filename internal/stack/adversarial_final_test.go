@@ -2,9 +2,12 @@ package stack
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	pipeline "github.com/teslashibe/agent-pipeline-go"
 )
 
 type fakeAdversarialValidator struct {
@@ -26,6 +29,49 @@ type fakeAdversarialFixer struct {
 	findings [][]IssueStackAdversarialFinding
 }
 
+type failingHostAdversarialValidator struct {
+	report *BranchValidationReport
+	err    error
+}
+
+func (f failingHostAdversarialValidator) Validate(context.Context, BranchValidationRequest) (*BranchValidationReport, error) {
+	return f.report, f.err
+}
+
+func TestAdversarialHostVerificationFailureIsHumanGateWithoutFix(t *testing.T) {
+	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	stack.Supervisor.Policy.HostVerification = &pipeline.HostVerificationConfig{
+		Commands: []pipeline.HostVerificationCommand{{Target: "backend", Command: "go test ./..."}},
+	}
+	stack.Supervisor.Policy.AdversarialFinal = SupervisorAdversarialFinalPolicy{
+		Enabled: true, FixLoop: pipeline.SupervisorAdversarialFixLoopPolicy{Enabled: true, MaxIterations: 3},
+	}
+	stack.Supervisor.Policy.Normalize()
+	verification := &pipeline.HostVerificationReport{
+		Status: pipeline.HostVerificationReportFailed, FailureReason: "backend command failed",
+	}
+	validator := failingHostAdversarialValidator{
+		report: &BranchValidationReport{Verdict: BranchValidationFail, FeatureSHA: "feature-sha", HostVerification: verification},
+		err:    &pipeline.HostVerificationError{Report: verification, Reason: "backend command failed"},
+	}
+	fixer := &fakeAdversarialFixer{}
+	fv := &IssueStackFinalValidation{Adversarial: &IssueStackAdversarialFinal{Status: IssueStackAdversarialPending}}
+	cleared, err := (IssueStackFinalValidationService{AdversarialValidator: validator, AdversarialFixer: fixer}).reconcileAdversarialFinal(context.Background(), stack, fv, now)
+	if !errors.Is(err, pipeline.ErrHostVerificationFailed) {
+		t.Fatalf("reconcileAdversarialFinal: got %v, want host execution error", err)
+	}
+	if cleared || fixer.calls != 0 {
+		t.Fatalf("cleared=%v fixer calls=%d, want blocked without fix", cleared, fixer.calls)
+	}
+	if fv.Adversarial.Status != IssueStackAdversarialHumanGate || fv.Adversarial.Verdict != "" || fv.Adversarial.HostVerification != verification {
+		t.Fatalf("adversarial state = %#v", fv.Adversarial)
+	}
+	if !strings.Contains(stack.BlockingReason, "backend command failed") {
+		t.Fatalf("blocking reason = %q", stack.BlockingReason)
+	}
+}
+
 func (f *fakeAdversarialFixer) Fix(_ context.Context, _ *IssueStack, findings []IssueStackAdversarialFinding, _ SupervisorAdversarialFinalPolicy) error {
 	f.calls++
 	f.findings = append(f.findings, append([]IssueStackAdversarialFinding(nil), findings...))
@@ -42,16 +88,17 @@ func TestAdversarialFinalFixesAllSeveritiesAndGatesFinalPR(t *testing.T) {
 	}
 	stack.Supervisor.Policy.Normalize()
 	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{
-		{Verdict: BranchValidationFail, Summary: "three findings", FeatureSHA: "abc123", ProviderUsed: "codex", ModelUsed: "terra", EffortUsed: "high", Findings: []BranchValidationFinding{
+		{Verdict: BranchValidationFail, Summary: "three findings", FeatureSHA: "fixture-head", BaseSHA: "base-fixture", ProviderUsed: "codex", ModelUsed: "terra", EffortUsed: "high", Findings: []BranchValidationFinding{
 			{Severity: "high", Risk: "high bug"}, {Severity: "medium", Risk: "medium bug"}, {Severity: "low", Risk: "low bug"},
 		}},
-		{Verdict: BranchValidationPass, Summary: "clear", FeatureSHA: "def456", ProviderUsed: "codex", ModelUsed: "terra", EffortUsed: "high"},
+		{Verdict: BranchValidationPass, Summary: "clear", FeatureSHA: "fixture-head", BaseSHA: "base-fixture", ProviderUsed: "codex", ModelUsed: "terra", EffortUsed: "high"},
 	}}
 	fixer := &fakeAdversarialFixer{}
 	gh := &fakeFinalValidationGitHub{}
 	service := IssueStackFinalValidationService{
-		QARunner: &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}},
-		GitHub: gh, AdversarialValidator: validator, AdversarialFixer: fixer,
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}},
+		GitHub: gh, FinalMainGate: &fakeFinalMainGate{}, AdversarialValidator: validator, AdversarialFixer: fixer,
 	}
 	for i := 0; i < 3; i++ {
 		if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now.Add(time.Duration(i)*time.Minute)); err != nil {
@@ -109,10 +156,10 @@ func TestAdversarialPassWithRisksRequiresExplicitAcceptance(t *testing.T) {
 	stack.Supervisor.Policy.Normalize()
 	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{{
 		Verdict: BranchValidationPassWithRisks, Summary: "minor risk", ProviderUsed: "codex",
-		Findings: []BranchValidationFinding{{Severity: "low", Risk: "documented residual"}},
+		FeatureSHA: "fixture-head", BaseSHA: "base-fixture", Findings: []BranchValidationFinding{{Severity: "low", Risk: "documented residual"}},
 	}}}
 	gh := &fakeFinalValidationGitHub{}
-	service := IssueStackFinalValidationService{QARunner: &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true}}}}, GitHub: gh, AdversarialValidator: validator}
+	service := IssueStackFinalValidationService{HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil }, QARunner: &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true}}}}, GitHub: gh, FinalMainGate: &fakeFinalMainGate{}, AdversarialValidator: validator}
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -177,9 +224,9 @@ func TestAdversarialOnFailFollowUpTracksFindingsWithoutSkippingFixLoop(t *testin
 	initialNodes := len(stack.Nodes)
 	stack.Supervisor.Policy.AdversarialFinal = SupervisorAdversarialFinalPolicy{Enabled: true, OnFail: SupervisorAdversarialOnFailFollowUp}
 	stack.Supervisor.Policy.Normalize()
-	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{{Verdict: BranchValidationFail, ProviderUsed: "codex", Findings: []BranchValidationFinding{{Severity: "medium", Risk: "tracked blocker"}}}}}
+	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{{Verdict: BranchValidationFail, FeatureSHA: "fixture-head", BaseSHA: "base-fixture", ProviderUsed: "codex", Findings: []BranchValidationFinding{{Severity: "medium", Risk: "tracked blocker"}}}}}
 	gh := &fakeFinalValidationGitHub{}
-	service := IssueStackFinalValidationService{QARunner: &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true}}}}, GitHub: gh, AdversarialValidator: validator, AdversarialFixer: &fakeAdversarialFixer{}}
+	service := IssueStackFinalValidationService{HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil }, QARunner: &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true}}}}, GitHub: gh, FinalMainGate: &fakeFinalMainGate{}, AdversarialValidator: validator, AdversarialFixer: &fakeAdversarialFixer{}}
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -198,4 +245,29 @@ func auditContains(stack *IssueStack, action, text string) bool {
 		}
 	}
 	return false
+}
+
+func TestAdversarialReviewUsesValidatedBaseWhenLocalMainIsStale(t *testing.T) {
+	repo, stack := setupFinalMainGateRepo(t)
+	oldBase := finalGateGit(t, repo, "rev-parse", "main")
+	advanceBaseBranch(t, repo)
+	revision, err := (GitFinalMainFreshnessGate{}).EnsureCurrentBase(context.Background(), stack, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalGateGit(t, repo, "update-ref", "refs/heads/main", oldBase)
+	stack.Supervisor.Policy.AdversarialFinal.Enabled = true
+	stack.Supervisor.Policy.Normalize()
+	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{{Verdict: BranchValidationPass, FeatureSHA: revision.FeatureSHA, BaseSHA: revision.BaseSHA}}}
+	fv := &IssueStackFinalValidation{ReviewedHead: revision.FeatureSHA, ReviewedBase: revision.BaseSHA}
+	cleared, err := (IssueStackFinalValidationService{RepoDir: repo, AdversarialValidator: validator}).reconcileAdversarialFinal(context.Background(), stack, fv, time.Now())
+	if err != nil || !cleared {
+		t.Fatalf("review: cleared=%v err=%v", cleared, err)
+	}
+	if len(validator.requests) != 1 || validator.requests[0].BaseRef != revision.BaseSHA {
+		t.Fatalf("review did not pin validated remote base: %#v", validator.requests)
+	}
+	if finalGateGit(t, repo, "rev-parse", validator.requests[0].BaseRef) == oldBase {
+		t.Fatal("review resolved stale local main")
+	}
 }

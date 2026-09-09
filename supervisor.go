@@ -26,6 +26,7 @@ const (
 	SupervisorRecoveryRequestHumanInput  = "request_human_input"
 	SupervisorRecoveryNoAction           = "no_action"
 	SupervisorFailureProviderOutput      = "provider_output"
+	SupervisorFailureHostVerification    = "host_verification"
 	SupervisorFailureStaleWorker         = "stale_worker"
 	SupervisorFailureHandoff             = "handoff"
 	SupervisorFailureChecks              = "checks"
@@ -359,6 +360,10 @@ func ClassifySupervisorFailure(st *PipelineState, cfg SupervisorConfig) FailureC
 		fc.FailureClass = SupervisorFailureUnknown
 		fc.RecoveryAction = SupervisorRecoveryResumeWorker
 		fc.Reason = firstNonEmptyIntake(st.Error, "pipeline is paused")
+	case st.FailureKind == PipelineFailureHostVerification:
+		fc.FailureClass = SupervisorFailureHostVerification
+		fc.RecoveryAction = SupervisorRecoveryRequestHumanInput
+		fc.Reason = firstNonEmptyIntake(st.Error, "host verification evidence failed or became stale")
 	case st.FailureKind == PipelineFailureProviderOutput || st.Status == PipelineStatusManualReview:
 		fc.FailureClass = SupervisorFailureProviderOutput
 		fc.RecoveryAction = SupervisorRecoveryRequestHumanInput
@@ -407,7 +412,7 @@ func supervisorFailedIsTransient(st *PipelineState) bool {
 	if st == nil {
 		return false
 	}
-	if st.FailureKind == PipelineFailureProviderOutput {
+	if st.FailureKind == PipelineFailureProviderOutput || st.FailureKind == PipelineFailureHostVerification {
 		return false
 	}
 	msg := strings.TrimSpace(st.Error)
