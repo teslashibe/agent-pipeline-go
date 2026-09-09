@@ -262,6 +262,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		state.FailureKind = PipelineFailureProviderOutput
 		state.Error = msg
 		if res != nil {
+			state.HostVerification = cloneHostVerificationReport(res.HostVerification)
 			recordReviewOutputFailure(state, res, errors.New(msg), disk)
 		}
 		blockingReason := "review provider output could not be parsed; manual review required"
@@ -491,11 +492,33 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		store.mu.RUnlock()
 		reviewPrompt := buildReviewPrompt(cfg.Repo, issue, plan, diff, reviewHistory, iter)
 		reviewPrompt = injectRules(reviewPrompt, cfg, "review")
-		reviewResult, err := runStage(ctx, cfg, store, state.ID, "review", wt.Path, reviewPrompt)
+		reviewCfg := cfg
+		if cfg.HostVerification != nil {
+			// The worker owns the checked-out branch identity. Resolve the current
+			// HEAD immediately before host verification so a clean unrelated
+			// checkout cannot receive evidence for this child review.
+			reviewCfg.HostVerificationSourceRef = firstNonEmptyIntake(state.Branch, "HEAD")
+			if expected, resolveErr := runHostVerificationGit(ctx, wt.Path, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); resolveErr == nil {
+				reviewCfg.HostVerificationExpectedCommit = strings.TrimSpace(expected)
+			}
+		}
+		reviewResult, err := runStage(ctx, reviewCfg, store, state.ID, "review", wt.Path, reviewPrompt)
 		if err != nil {
 			if reviewResult != nil {
 				store.mu.Lock()
-				recordReviewOutputFailure(state, reviewResult, err, disk)
+				state.HostVerification = cloneHostVerificationReport(reviewResult.HostVerification)
+				if errors.Is(err, ErrHostVerificationFailed) {
+					state.FailureKind = PipelineFailureHostVerification
+					state.Error = err.Error()
+				} else {
+					recordReviewOutputFailure(state, reviewResult, err, disk)
+				}
+				store.mu.Unlock()
+				persist()
+			} else if errors.Is(err, ErrHostVerificationFailed) {
+				store.mu.Lock()
+				state.FailureKind = PipelineFailureHostVerification
+				state.Error = err.Error()
 				store.mu.Unlock()
 				persist()
 			}
@@ -523,6 +546,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 			log.Printf("pipeline %s: parse review verdict (iter %d): %v", state.ID, iter, perr)
 			if reviewResult != nil {
 				store.mu.Lock()
+				state.HostVerification = cloneHostVerificationReport(reviewResult.HostVerification)
 				recordReviewOutputFailure(state, reviewResult, perr, disk)
 				store.mu.Unlock()
 				persist()
@@ -543,6 +567,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		reviewedAt := time.Now()
 		appendReviewHistory(state, verdict, iter, reviewedAt)
 		if reviewResult != nil {
+			state.HostVerification = cloneHostVerificationReport(reviewResult.HostVerification)
 			// Tail-preserving so the trailing verdict survives for operators even
 			// when a verbose provider's output exceeds the budget (#187).
 			state.ReviewRawOutput, _ = truncateReviewOutputTail(reviewResult.Output, reviewRawCombinedLimit)

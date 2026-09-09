@@ -135,6 +135,17 @@ type PipelineConfig struct {
 	// Workspace identifies the workspace registry entry used for release policy
 	// resolution. It is optional for legacy plan/code/review runs.
 	Workspace string `json:"workspace,omitempty"`
+
+	// HostVerification opts the review stage into one host-owned, source-bound
+	// verification lane. The command list is explicit and project-owned; an
+	// absent config preserves the legacy reviewer behavior.
+	HostVerification *HostVerificationConfig `json:"host_verification,omitempty"`
+	// HostVerificationSourceRef and HostVerificationExpectedCommit are filled by
+	// the pipeline worker from its checked-out branch immediately before a child
+	// review. They bind evidence to the caller's branch identity rather than
+	// allowing a clean but unrelated HEAD to receive the report.
+	HostVerificationSourceRef      string `json:"host_verification_source_ref,omitempty"`
+	HostVerificationExpectedCommit string `json:"host_verification_expected_commit,omitempty"`
 }
 
 // defaultConfig fills in zero-valued fields with their defaults.

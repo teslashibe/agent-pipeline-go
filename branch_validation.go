@@ -24,19 +24,22 @@ const defaultBranchValidationReportID = "branch-validation"
 // an integrated feature branch. It is intentionally independent of IssueStack so
 // it can be invoked directly (CLI/MCP) at the end of any feature branch.
 type BranchValidationRequest struct {
-	RepoDir      string        `json:"repo_dir"`
-	Repo         string        `json:"repo"` // "owner/name"
-	FeatureRef   string        `json:"feature_ref"`
-	BaseRef      string        `json:"base_ref"`
-	Issues       []string      `json:"issues"`
-	FocusAreas   []string      `json:"focus_areas,omitempty"`
-	Commands     []string      `json:"commands,omitempty"`
-	Provider     Provider      `json:"provider,omitempty"`
-	Model        string        `json:"model,omitempty"`
-	Effort       string        `json:"effort,omitempty"`
-	StageTimeout time.Duration `json:"stage_timeout,omitempty"`
-	ReportID     string        `json:"report_id,omitempty"`
-	StateDir     string        `json:"state_dir,omitempty"`
+	RepoDir    string   `json:"repo_dir"`
+	Repo       string   `json:"repo"` // "owner/name"
+	FeatureRef string   `json:"feature_ref"`
+	BaseRef    string   `json:"base_ref"`
+	Issues     []string `json:"issues"`
+	FocusAreas []string `json:"focus_areas,omitempty"`
+	Commands   []string `json:"commands,omitempty"`
+	// HostVerification opts into host-owned execution of explicit project
+	// commands. Legacy Commands remain reviewer suggestions when this is nil.
+	HostVerification *HostVerificationConfig `json:"host_verification,omitempty"`
+	Provider         Provider                `json:"provider,omitempty"`
+	Model            string                  `json:"model,omitempty"`
+	Effort           string                  `json:"effort,omitempty"`
+	StageTimeout     time.Duration           `json:"stage_timeout,omitempty"`
+	ReportID         string                  `json:"report_id,omitempty"`
+	StateDir         string                  `json:"state_dir,omitempty"`
 }
 
 // BranchValidationFinding is a single adversarial finding raised against the
@@ -68,22 +71,23 @@ type BranchValidationACItem struct {
 
 // BranchValidationReport is the structured result surfaced back to the caller.
 type BranchValidationReport struct {
-	Verdict      string                          `json:"verdict"`
-	Summary      string                          `json:"summary"`
-	Repo         string                          `json:"repo"`
-	FeatureRef   string                          `json:"feature_ref"`
-	FeatureSHA   string                          `json:"feature_sha,omitempty"`
-	BaseRef      string                          `json:"base_ref,omitempty"`
-	Issues       []string                        `json:"issues,omitempty"`
-	Findings     []BranchValidationFinding       `json:"findings"`
-	Commands     []BranchValidationCommandResult `json:"commands"`
-	ACChecklist  []BranchValidationACItem        `json:"ac_checklist"`
-	RawOutput    string                          `json:"raw_output,omitempty"`
-	ReportID     string                          `json:"report_id,omitempty"`
-	ProviderUsed string                          `json:"provider_used,omitempty"`
-	ModelUsed    string                          `json:"model_used,omitempty"`
-	EffortUsed   string                          `json:"effort_used,omitempty"`
-	GeneratedAt  time.Time                       `json:"generated_at"`
+	Verdict          string                          `json:"verdict"`
+	Summary          string                          `json:"summary"`
+	Repo             string                          `json:"repo"`
+	FeatureRef       string                          `json:"feature_ref"`
+	FeatureSHA       string                          `json:"feature_sha,omitempty"`
+	BaseRef          string                          `json:"base_ref,omitempty"`
+	Issues           []string                        `json:"issues,omitempty"`
+	Findings         []BranchValidationFinding       `json:"findings"`
+	Commands         []BranchValidationCommandResult `json:"commands"`
+	ACChecklist      []BranchValidationACItem        `json:"ac_checklist"`
+	RawOutput        string                          `json:"raw_output,omitempty"`
+	ReportID         string                          `json:"report_id,omitempty"`
+	ProviderUsed     string                          `json:"provider_used,omitempty"`
+	ModelUsed        string                          `json:"model_used,omitempty"`
+	EffortUsed       string                          `json:"effort_used,omitempty"`
+	HostVerification *HostVerificationReport         `json:"host_verification,omitempty"`
+	GeneratedAt      time.Time                       `json:"generated_at"`
 }
 
 // BranchValidationIssue is a gathered GitHub issue with its parsed acceptance
@@ -165,7 +169,35 @@ func (s BranchValidationService) Validate(ctx context.Context, req BranchValidat
 		return nil, err
 	}
 
-	prompt := buildBranchValidationPrompt(req, gathered, featureSHA)
+	var hostVerification *HostVerificationReport
+	if req.HostVerification != nil {
+		hostVerification, err = RunHostVerificationFunc(ctx, HostVerificationRequest{
+			RepoDir:        repoDir,
+			SourceRef:      featureRef,
+			ExpectedCommit: featureSHA,
+			Config:         cloneHostVerificationConfig(*req.HostVerification),
+		})
+		if err != nil {
+			report, reportErr := s.hostVerificationFailureReport(req, featureRef, featureSHA, gathered, hostVerification, fmt.Sprintf("host verification failed: %v", err))
+			if reportErr != nil {
+				return report, reportErr
+			}
+			return report, newHostVerificationError(hostVerification, report.Summary)
+		}
+		if hostVerification == nil || !hostVerification.Valid {
+			reason := "host verification returned no valid evidence"
+			if hostVerification != nil {
+				reason = firstNonEmptyIntake(hostVerification.InvalidatedReason, hostVerification.FailureReason, reason)
+			}
+			report, reportErr := s.hostVerificationFailureReport(req, featureRef, featureSHA, gathered, hostVerification, "host verification blocked validation: "+reason)
+			if reportErr != nil {
+				return report, reportErr
+			}
+			return report, newHostVerificationError(hostVerification, report.Summary)
+		}
+	}
+
+	prompt := buildBranchValidationPrompt(req, gathered, featureSHA, hostVerification)
 	cfg := PipelineConfig{
 		Provider:     firstNonEmptyProvider(req.Provider, ProviderCodex),
 		Repo:         req.Repo,
@@ -195,6 +227,8 @@ func (s BranchValidationService) Validate(ctx context.Context, req BranchValidat
 	report.ProviderUsed = string(cfg.Provider)
 	report.ModelUsed = strings.TrimSpace(req.Model)
 	report.EffortUsed = strings.TrimSpace(req.Effort)
+	report.HostVerification = hostVerification
+	var hostVerificationErr error
 	if !branchValidationPromptPinnedToFeature(raw, report, featureSHA) {
 		report.Verdict = BranchValidationFail
 		report.Findings = append(report.Findings, BranchValidationFinding{
@@ -206,7 +240,43 @@ func (s BranchValidationService) Validate(ctx context.Context, req BranchValidat
 			report.Summary = "validator did not prove it inspected the requested feature commit"
 		}
 	}
+	if hostVerification != nil {
+		if err := CheckHostVerificationFreshness(ctx, hostVerification); err != nil {
+			invalidateHostVerification(hostVerification, err.Error())
+			report.Verdict = BranchValidationFail
+			report.Findings = []BranchValidationFinding{}
+			report.Summary = "host verification evidence was invalidated during review"
+			hostVerificationErr = newHostVerificationError(hostVerification, err.Error())
+		}
+	}
 
+	if s.Store != nil {
+		if err := s.Store.WriteReport(report); err != nil {
+			return report, err
+		}
+	}
+	if hostVerificationErr != nil {
+		return report, hostVerificationErr
+	}
+	return report, nil
+}
+
+func (s BranchValidationService) hostVerificationFailureReport(req BranchValidationRequest, featureRef, featureSHA string, gathered []BranchValidationIssue, verification *HostVerificationReport, summary string) (*BranchValidationReport, error) {
+	report := &BranchValidationReport{
+		Verdict:          BranchValidationFail,
+		Summary:          summary,
+		Repo:             req.Repo,
+		FeatureRef:       featureRef,
+		FeatureSHA:       featureSHA,
+		BaseRef:          strings.TrimSpace(req.BaseRef),
+		Issues:           issueRefs(gathered),
+		Findings:         []BranchValidationFinding{},
+		Commands:         []BranchValidationCommandResult{},
+		ACChecklist:      []BranchValidationACItem{},
+		ReportID:         firstNonEmptyIntake(req.ReportID, defaultBranchValidationReportID),
+		HostVerification: verification,
+		GeneratedAt:      time.Now(),
+	}
 	if s.Store != nil {
 		if err := s.Store.WriteReport(report); err != nil {
 			return report, err
@@ -314,7 +384,7 @@ func extractAcceptanceCriteria(body string) []string {
 	return out
 }
 
-func buildBranchValidationPrompt(req BranchValidationRequest, issues []BranchValidationIssue, featureSHA string) string {
+func buildBranchValidationPrompt(req BranchValidationRequest, issues []BranchValidationIssue, featureSHA string, verification *HostVerificationReport) string {
 	var b strings.Builder
 	b.WriteString("You are a final, adversarial, READ-ONLY feature-branch validation agent.\n")
 	b.WriteString("Your job is to decide whether this feature branch is bug-free, meets every acceptance criterion, and is safe to merge, tag, or release.\n\n")
@@ -362,7 +432,12 @@ func buildBranchValidationPrompt(req BranchValidationRequest, issues []BranchVal
 		b.WriteString("\n")
 	}
 
-	if commands := nonEmptyStrings(req.Commands); len(commands) > 0 {
+	if verification != nil {
+		b.WriteString("Host-owned verification has already executed the explicit project commands below on the exact checkout. Do not rerun compiler, test, migration, or network commands in read-only mode. Treat an invalid or failing host report as a blocker.\n")
+		b.WriteString(formatHostVerificationEvidence(verification))
+	} else if req.HostVerification != nil {
+		b.WriteString("Host-owned verification is configured and will run before this read-only review. Do not execute commands yourself.\n")
+	} else if commands := nonEmptyStrings(req.Commands); len(commands) > 0 {
 		b.WriteString("Run these validation commands where practical and report their results:\n")
 		for _, cmd := range commands {
 			fmt.Fprintf(&b, "- %s\n", cmd)
@@ -373,7 +448,11 @@ func buildBranchValidationPrompt(req BranchValidationRequest, issues []BranchVal
 	b.WriteString("Audit checklist:\n")
 	b.WriteString("- Confirm every acceptance criterion above is actually implemented on the feature ref.\n")
 	b.WriteString("- Check migrations, runtime behavior, UX, removed surfaces, and security/tool-exposure risks.\n")
-	b.WriteString("- Run focused tests/builds where practical and capture their output.\n")
+	if verification == nil {
+		b.WriteString("- Run focused tests/builds where practical and capture their output.\n")
+	} else {
+		b.WriteString("- Assess the host-captured command statuses and digests; do not execute compiler, test, migration, or network commands.\n")
+	}
 	b.WriteString("- For every blocking finding, name the impacted issue(s), file path(s), the exact risk, and a suggested fix.\n\n")
 
 	b.WriteString("OUTPUT CONTRACT (follow exactly):\n")

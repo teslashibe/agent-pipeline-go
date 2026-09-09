@@ -35,6 +35,11 @@ type StageResult struct {
 	ExitCode         int
 	Output           string
 	ReviewOutput     *ReviewOutputDiagnostics
+	// HostVerification is generated immediately before a read-only review when
+	// PipelineConfig.HostVerification is enabled. It is carried with the stage
+	// result so callers can retain the source-bound evidence alongside review
+	// diagnostics without allowing a caller to inject it.
+	HostVerification *HostVerificationReport
 	// Account is the credential-pool account name (never a token) that served
 	// this stage, stamped when a per-provider account pool is configured (#203).
 	Account string
@@ -171,18 +176,61 @@ func runProviderStage(ctx context.Context, cfg PipelineConfig, stage, workDir, p
 var RunProviderStageFunc = runProviderStage
 
 func runReviewStage(ctx context.Context, cfg PipelineConfig, agent codegen.Agent, prompt, workDir string, opts ...codegen.RunOption) (*StageResult, error) {
+	var verification *HostVerificationReport
+	if cfg.HostVerification != nil {
+		var verificationErr error
+		sourceRef := firstNonEmptyIntake(cfg.HostVerificationSourceRef, "HEAD")
+		verification, verificationErr = RunHostVerificationFunc(ctx, HostVerificationRequest{
+			RepoDir:        workDir,
+			SourceRef:      sourceRef,
+			ExpectedCommit: strings.TrimSpace(cfg.HostVerificationExpectedCommit),
+			Config:         cloneHostVerificationConfig(*cfg.HostVerification),
+		})
+		if verificationErr != nil {
+			return &StageResult{HostVerification: verification}, newHostVerificationError(verification, verificationErr.Error())
+		}
+		if verification == nil || !verification.Valid {
+			reason := "host verification returned no valid evidence"
+			if verification != nil {
+				reason = firstNonEmptyIntake(verification.InvalidatedReason, verification.FailureReason, reason)
+			}
+			return &StageResult{HostVerification: verification}, newHostVerificationError(verification, reason)
+		}
+		prompt = appendHostVerificationEvidence(prompt, verification)
+	}
 	first, err := runAgentStageOnce(ctx, cfg, agent, "review", workDir, prompt, opts...)
+	if first != nil && verification != nil {
+		first.HostVerification = verification
+	}
 	if err != nil {
 		return first, err
+	}
+	if verification != nil {
+		if freshnessErr := CheckHostVerificationFreshness(ctx, verification); freshnessErr != nil {
+			invalidateHostVerification(verification, freshnessErr.Error())
+			return first, newHostVerificationError(verification, freshnessErr.Error())
+		}
 	}
 
 	if verdict, recovery, perr := extractReviewVerdictResult(first); perr == nil {
 		return reviewStageSuccess(first, verdict, recovery), nil
 	} else {
 		strictPrompt := buildStrictReviewRetryPrompt(first.Output, perr)
+		if verification != nil {
+			strictPrompt = appendHostVerificationEvidence(strictPrompt, verification)
+		}
 		second, err := runAgentStageOnce(ctx, cfg, agent, "review", workDir, strictPrompt, opts...)
+		if second != nil && verification != nil {
+			second.HostVerification = verification
+		}
 		if err != nil {
 			return second, err
+		}
+		if verification != nil {
+			if freshnessErr := CheckHostVerificationFreshness(ctx, verification); freshnessErr != nil {
+				invalidateHostVerification(verification, freshnessErr.Error())
+				return second, newHostVerificationError(verification, freshnessErr.Error())
+			}
 		}
 		if verdict, retryRecovery, retryErr := extractReviewVerdictResult(second); retryErr == nil {
 			return reviewStageSuccess(second, verdict, retryRecovery), nil
@@ -194,6 +242,24 @@ func runReviewStage(ctx context.Context, cfg PipelineConfig, agent codegen.Agent
 			return second, fmt.Errorf("%w: could not parse ReviewVerdict JSON object after strict retry: first attempt: %v; strict retry: %v; raw output length %d", ErrReviewVerdictInvalid, perr, retryErr, len(raw))
 		}
 	}
+}
+
+func cloneHostVerificationConfig(config HostVerificationConfig) HostVerificationConfig {
+	clone := config
+	clone.Commands = append([]HostVerificationCommand(nil), config.Commands...)
+	return clone
+}
+
+func appendHostVerificationEvidence(prompt string, report *HostVerificationReport) string {
+	if report == nil {
+		return prompt
+	}
+	var b strings.Builder
+	b.WriteString(prompt)
+	b.WriteString("\n\nHOST-OWNED VERIFICATION EVIDENCE (already executed on the exact checkout):\n")
+	b.WriteString("The host ran the explicit project commands below. Do not execute compiler, test, migration, or network commands yourself; inspect source read-only and use these results as the execution evidence. Raw logs remain private on the host.\n")
+	b.WriteString(formatHostVerificationEvidence(report))
+	return b.String()
 }
 
 func reviewStageSuccess(res *StageResult, verdict *ReviewVerdict, recovery *ReviewRecovery) *StageResult {
