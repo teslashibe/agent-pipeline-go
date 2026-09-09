@@ -166,8 +166,60 @@ func TestBoundPlan(t *testing.T) {
 func TestBuildCodePromptWithBoundedPlan(t *testing.T) {
 	issue := &Issue{Number: 210, Title: "big plan", Body: "body"}
 	bounded, _ := boundPlan(strings.Repeat("y", planCharBudget+10000))
-	prompt := buildCodePrompt("owner/repo", issue, bounded)
+	prompt := buildCodePrompt("owner/repo", issue, bounded, false)
 	if len(prompt) >= codexInputCharLimit {
 		t.Fatalf("code prompt with bounded plan exceeds codex limit: %d chars", len(prompt))
+	}
+}
+
+func TestWritePromptsUseConfiguredGitOwner(t *testing.T) {
+	issue := &Issue{Number: 271, Title: "Git handoff", Body: "body"}
+	verdict := &ReviewVerdict{Summary: "needs a fix"}
+	for _, tc := range []struct {
+		name        string
+		hostOwned   bool
+		mustHave    []string
+		mustNotHave []string
+	}{
+		{
+			name:      "worker owns handoff by default",
+			hostOwned: false,
+			mustHave: []string{
+				"You MUST commit your changes",
+				"You MUST push to origin",
+				"VERIFY the push succeeded",
+			},
+			mustNotHave: []string{"Host automation owns Git metadata"},
+		},
+		{
+			name:      "host owns handoff when auto commit is enabled",
+			hostOwned: true,
+			mustHave: []string{
+				"Host automation owns Git metadata",
+				"Do NOT stage, commit, or push",
+				"the host stages, commits, pushes, and verifies the branch",
+				"Do not clone or copy the repository",
+			},
+			mustNotHave: []string{"You MUST commit", "You MUST push", "VERIFY the push succeeded"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prompts := []string{
+				buildCodePrompt("owner/repo", issue, "plan", tc.hostOwned),
+				buildFixPrompt("owner/repo", issue, "plan", "diff", verdict, nil, 1, tc.hostOwned),
+			}
+			for i, prompt := range prompts {
+				for _, want := range tc.mustHave {
+					if !strings.Contains(prompt, want) {
+						t.Fatalf("prompt %d missing %q:\n%s", i, want, prompt)
+					}
+				}
+				for _, unwanted := range tc.mustNotHave {
+					if strings.Contains(prompt, unwanted) {
+						t.Fatalf("prompt %d unexpectedly contains %q:\n%s", i, unwanted, prompt)
+					}
+				}
+			}
+		})
 	}
 }

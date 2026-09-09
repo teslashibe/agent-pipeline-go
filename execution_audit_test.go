@@ -34,7 +34,7 @@ func TestAuditCodexMediumReachesCLI(t *testing.T) {
 
 func TestAuditSkipFixRetainsTicketScope(t *testing.T) {
 	issue := &Issue{Number: 1, Title: "Bounded work", Body: "Do not add contacts. EXCLUSION_SENTINEL", Comments: []IssueComment{{Body: "Approved clarification COMMENT_SENTINEL"}}}
-	prompt := buildFixPrompt("owner/repo", issue, "Implement the issue exactly as specified.", "diff", &ReviewVerdict{}, nil, 1)
+	prompt := buildFixPrompt("owner/repo", issue, "Implement the issue exactly as specified.", "diff", &ReviewVerdict{}, nil, 1, false)
 	if !strings.Contains(prompt, "EXCLUSION_SENTINEL") {
 		t.Fatal("fix prompt omits ticket body/exclusions in skip mode")
 	}
@@ -42,7 +42,7 @@ func TestAuditSkipFixRetainsTicketScope(t *testing.T) {
 
 func TestAuditCodeRetainsApprovedClarification(t *testing.T) {
 	issue := &Issue{Number: 1, Title: "Bounded work", Body: "Original body", Comments: []IssueComment{{Body: "Approved clarification COMMENT_SENTINEL"}}}
-	prompt := buildCodePrompt("owner/repo", issue, "Implement the issue exactly as specified.")
+	prompt := buildCodePrompt("owner/repo", issue, "Implement the issue exactly as specified.", false)
 	if !strings.Contains(prompt, "COMMENT_SENTINEL") {
 		t.Fatal("code prompt omits issue comments in skip mode although review includes them")
 	}

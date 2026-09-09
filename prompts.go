@@ -106,7 +106,25 @@ func boundPlan(plan string) (string, bool) {
 	return string(runes[:planCharBudget]) + marker, true
 }
 
-func buildCodePrompt(repo string, issue *Issue, plan string) string {
+// gitHandoffInstructions describes who owns Git metadata for a write stage.
+func gitHandoffInstructions(hostOwnedAutoCommit bool) string {
+	if hostOwnedAutoCommit {
+		return `GIT HANDOFF:
+- Host automation owns Git metadata for this run because auto-commit is enabled.
+- Make and test the changes in the current worktree, then leave file changes for the host. Do NOT stage, commit, or push.
+- Do not clone or copy the repository or work around sandbox Git permissions.
+- After you return, the host stages, commits, pushes, and verifies the branch before review.`
+	}
+	return `CRITICAL GIT REQUIREMENTS (the pipeline depends on these):
+- You MUST commit your changes. Run: git add -A && git commit -m "<message>"
+- You MUST push to origin. Run: git push -u origin HEAD
+- After pushing, VERIFY the push succeeded by running: git log --oneline origin/$(git branch --show-current) -1
+- Do not stop until git status is clean and the branch exists on origin.
+- If push fails, fix the error and retry. The pipeline cannot open a PR without a pushed branch.
+- Do not clone or copy the repository or work around sandbox Git permissions.`
+}
+
+func buildCodePrompt(repo string, issue *Issue, plan string, hostOwnedAutoCommit bool) string {
 	return ticketScopePrompt(issue) + fmt.Sprintf(`You are implementing GitHub issue #%d in the repository %s.
 
 IMPLEMENTATION INSTRUCTIONS:
@@ -116,21 +134,14 @@ You are working in a local git worktree on a feature branch. Your task:
 1. Implement the plan exactly.
 2. Follow existing repository conventions (see AGENTS.md and .cursor/rules/ if present).
 3. Ensure the code builds and any relevant tests pass.
-4. Stage and commit ALL your changes with a clear commit message.
-5. Push the branch to the origin remote (it is already configured).
 
-CRITICAL GIT REQUIREMENTS (the pipeline depends on these):
-- You MUST commit your changes. Run: git add -A && git commit -m "<message>"
-- You MUST push to origin. Run: git push -u origin HEAD
-- After pushing, VERIFY the push succeeded by running: git log --oneline origin/$(git branch --show-current) -1
-- Do not stop until git status is clean and the branch exists on origin.
-- If push fails, fix the error and retry. The pipeline cannot open a PR without a pushed branch.
+%s
 
 CONSTRAINTS:
 - Do NOT open a pull request. The pipeline handles PR creation after review.
 - Every acceptance criterion in the plan must be addressed.
 - Report validation evidence in your final response; do not commit pipeline self-review or bookkeeping files unless the ticket requires them.
-- Stay on the current branch; do not create or switch branches.`, issue.Number, repo, plan)
+- Stay on the current branch; do not create or switch branches.`, issue.Number, repo, plan, gitHandoffInstructions(hostOwnedAutoCommit))
 }
 
 func buildReviewPrompt(repo string, issue *Issue, plan string, diff string, history []ReviewHistoryEntry, iteration int) string {
@@ -182,7 +193,7 @@ ACCEPTANCE-CRITERION STATUS:
 Set "all_met" to true when no criterion is "unmet" (deferred criteria are allowed; they are auditable post-merge residuals, not silent success).`, issue.Number, repo, plan, iteration, diff, historyText, PostMergeMarker)
 }
 
-func buildFixPrompt(repo string, issue *Issue, plan string, diff string, verdict *ReviewVerdict, history []ReviewHistoryEntry, iteration int) string {
+func buildFixPrompt(repo string, issue *Issue, plan string, diff string, verdict *ReviewVerdict, history []ReviewHistoryEntry, iteration int, hostOwnedAutoCommit bool) string {
 	blockingJSON, _ := json.MarshalIndent(verdict.BlockingIssues, "", "  ")
 	acJSON, _ := json.MarshalIndent(verdict.Acceptance, "", "  ")
 	historyText := formatReviewHistoryForPrompt(history)
@@ -218,15 +229,10 @@ You are working in the same git worktree on the same branch. Your task:
 2. Ensure every acceptance criterion not yet met becomes met.
 3. Do not introduce regressions.
 4. Preserve items that were already fixed in previous iterations.
-5. Commit your fixes to the current branch and push.
 
-CRITICAL GIT REQUIREMENTS (the pipeline depends on these):
-- You MUST commit: git add -A && git commit -m "<message>"
-- You MUST push: git push origin HEAD
-- After pushing, VERIFY: git log --oneline origin/$(git branch --show-current) -1
-- Do not stop until git status is clean and the push succeeded.
+%s
 
 CONSTRAINTS:
 - Do NOT open a pull request.
-- Stay on the current branch; do not create or switch branches.`, issue.Number, repo, issue.Title, plan, diff, iteration, verdict.AllMet, verdict.Summary, acJSON, blockingJSON, historyText, convergenceText)
+- Stay on the current branch; do not create or switch branches.`, issue.Number, repo, issue.Title, plan, diff, iteration, verdict.AllMet, verdict.Summary, acJSON, blockingJSON, historyText, convergenceText, gitHandoffInstructions(hostOwnedAutoCommit))
 }

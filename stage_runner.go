@@ -394,7 +394,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		}
 	}
 	if !codeDone {
-		codePrompt := buildCodePrompt(cfg.Repo, issue, plan)
+		codePrompt := buildCodePrompt(cfg.Repo, issue, plan, cfg.AutoCommitProviderChanges)
 		codePrompt = injectRules(codePrompt, cfg, "code")
 		if _, err := runStage(ctx, cfg, store, state.ID, "code", wt.Path, codePrompt); err != nil {
 			if cancelled() {
@@ -634,7 +634,7 @@ func runPipelineAsync(ctx context.Context, gh *GHClient, cfg PipelineConfig, sta
 		store.mu.RLock()
 		fixReviewHistory := append([]ReviewHistoryEntry(nil), state.ReviewHistory...)
 		store.mu.RUnlock()
-		fixPrompt := buildFixPrompt(cfg.Repo, issue, plan, diff, verdict, fixReviewHistory, iter)
+		fixPrompt := buildFixPrompt(cfg.Repo, issue, plan, diff, verdict, fixReviewHistory, iter, cfg.AutoCommitProviderChanges)
 		fixPrompt = injectRules(fixPrompt, cfg, "fix")
 		if _, err := runStage(ctx, cfg, store, state.ID, "fix", wt.Path, fixPrompt); err != nil {
 			if cancelled() {

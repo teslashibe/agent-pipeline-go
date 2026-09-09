@@ -77,15 +77,16 @@ network in CI):
 
 ## Hook contract
 
-The infrastructure git operations inside worktree lifecycle are **fail-open**:
-the `CreateWorktree` fetch (`worktree.go:62`) and the removals in
-`Remove`/`RemoveWorktreeOnly` discard errors (`_`) — a failed fetch or leftover
-worktree never aborts the run. This is the fail-open half of the hook contract.
+Worktree creation is **fail-closed**: `CreateWorktree` returns errors from the
+base fetch, fetched-ref resolution, and `git worktree add` instead of starting a
+run from an unknown or stale commit. Cleanup is **fail-open**: removals in
+`Remove`/`RemoveWorktreeOnly` discard errors (`_`), so a leftover worktree does
+not replace the terminal pipeline result.
 
 **Auto-commit is the exception — it is fail-CLOSED in current code.** Auto-commit
-is an opt-in handoff fallback (`pipeline.go:1185-1200`) gated by
+is an opt-in handoff fallback (`handoff_gate.go:29-63`) gated by
 `cfg.AutoCommitProviderChanges` (env `AGENT_AUTO_COMMIT_PROVIDER_CHANGES=="true"`),
-running `CommitAndPush` (`worktree.go:316`: `git add -A` → `git commit` → `git push
+running `CommitAndPush` (`internal/gitops/worktree.go:384-430`: `git add -A` → `git commit` → `git push
 -u origin HEAD`). If the worktree is dirty and auto-commit is disabled the stage
 returns `dirtyWorktreeHandoffError`; if enabled but `CommitAndPush` errors, or the
 tree is still dirty afterward, the stage returns an error and the pipeline stops.
@@ -97,6 +98,11 @@ that persisted value or the live env setting. If a historical run failed before
 the branch was pushed, stack reconcile and `agent-stack recover -fix-handoff
 <node>` can verify the now-clean pushed branch and resume review without manual
 state-file edits.
+
+The code/fix prompts use the same setting: when it is enabled, the provider
+leaves Git metadata alone and the host stages, commits, pushes, and verifies
+the worktree after the provider returns; when it is disabled, the provider
+performs that handoff. Both paths remain subject to the remote-ahead check.
 
 > **Planned change (epic #137):** the sprint issue frames auto-commit as a
 > fail-open infrastructure hook alongside cleanup, but the current code fails the
