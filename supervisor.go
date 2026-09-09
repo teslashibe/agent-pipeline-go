@@ -363,7 +363,6 @@ func ClassifySupervisorFailure(st *PipelineState, cfg SupervisorConfig) FailureC
 	case st.FailureKind == PipelineFailureHostVerification:
 		fc.FailureClass = SupervisorFailureHostVerification
 		fc.RecoveryAction = SupervisorRecoveryRequestHumanInput
-		fc.HardeningEligible = true
 		fc.Reason = firstNonEmptyIntake(st.Error, "host verification evidence failed or became stale")
 	case st.FailureKind == PipelineFailureProviderOutput || st.Status == PipelineStatusManualReview:
 		fc.FailureClass = SupervisorFailureProviderOutput

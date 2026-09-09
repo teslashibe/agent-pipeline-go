@@ -17,6 +17,18 @@ import (
 	codegen "github.com/teslashibe/codegen-go"
 )
 
+func TestHostVerificationFailureRequiresExplicitRecovery(t *testing.T) {
+	state := &PipelineState{Status: PipelineStatusFailed, Stage: "review", FailureKind: PipelineFailureHostVerification, Error: "host check failed"}
+	failure := ClassifySupervisorFailure(state, SupervisorConfig{})
+	if failure.RecoveryAction != SupervisorRecoveryRequestHumanInput || failure.HardeningEligible || supervisorFailedIsTransient(state) {
+		t.Fatalf("host execution failure must block without automatic retries or tickets: %#v", failure)
+	}
+	clearReviewFailureDiagnostics(state, nil)
+	if state.FailureKind != "" {
+		t.Fatalf("successful review retained stale host failure: %s", state.FailureKind)
+	}
+}
+
 func TestHostVerificationPassesWithPrivateBoundedEvidence(t *testing.T) {
 	repo := newHostVerificationGitRepo(t)
 	report, err := (HostVerificationService{}).RunHostVerification(context.Background(), HostVerificationRequest{
