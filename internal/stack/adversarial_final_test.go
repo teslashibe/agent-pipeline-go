@@ -42,16 +42,17 @@ func TestAdversarialFinalFixesAllSeveritiesAndGatesFinalPR(t *testing.T) {
 	}
 	stack.Supervisor.Policy.Normalize()
 	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{
-		{Verdict: BranchValidationFail, Summary: "three findings", FeatureSHA: "abc123", ProviderUsed: "codex", ModelUsed: "terra", EffortUsed: "high", Findings: []BranchValidationFinding{
+		{Verdict: BranchValidationFail, Summary: "three findings", FeatureSHA: "fixture-head", BaseSHA: "base-fixture", ProviderUsed: "codex", ModelUsed: "terra", EffortUsed: "high", Findings: []BranchValidationFinding{
 			{Severity: "high", Risk: "high bug"}, {Severity: "medium", Risk: "medium bug"}, {Severity: "low", Risk: "low bug"},
 		}},
-		{Verdict: BranchValidationPass, Summary: "clear", FeatureSHA: "def456", ProviderUsed: "codex", ModelUsed: "terra", EffortUsed: "high"},
+		{Verdict: BranchValidationPass, Summary: "clear", FeatureSHA: "fixture-head", BaseSHA: "base-fixture", ProviderUsed: "codex", ModelUsed: "terra", EffortUsed: "high"},
 	}}
 	fixer := &fakeAdversarialFixer{}
 	gh := &fakeFinalValidationGitHub{}
 	service := IssueStackFinalValidationService{
-		QARunner: &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}},
-		GitHub: gh, AdversarialValidator: validator, AdversarialFixer: fixer,
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}},
+		GitHub: gh, FinalMainGate: &fakeFinalMainGate{}, AdversarialValidator: validator, AdversarialFixer: fixer,
 	}
 	for i := 0; i < 3; i++ {
 		if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now.Add(time.Duration(i)*time.Minute)); err != nil {
@@ -109,10 +110,10 @@ func TestAdversarialPassWithRisksRequiresExplicitAcceptance(t *testing.T) {
 	stack.Supervisor.Policy.Normalize()
 	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{{
 		Verdict: BranchValidationPassWithRisks, Summary: "minor risk", ProviderUsed: "codex",
-		Findings: []BranchValidationFinding{{Severity: "low", Risk: "documented residual"}},
+		FeatureSHA: "fixture-head", BaseSHA: "base-fixture", Findings: []BranchValidationFinding{{Severity: "low", Risk: "documented residual"}},
 	}}}
 	gh := &fakeFinalValidationGitHub{}
-	service := IssueStackFinalValidationService{QARunner: &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true}}}}, GitHub: gh, AdversarialValidator: validator}
+	service := IssueStackFinalValidationService{HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil }, QARunner: &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true}}}}, GitHub: gh, FinalMainGate: &fakeFinalMainGate{}, AdversarialValidator: validator}
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -177,9 +178,9 @@ func TestAdversarialOnFailFollowUpTracksFindingsWithoutSkippingFixLoop(t *testin
 	initialNodes := len(stack.Nodes)
 	stack.Supervisor.Policy.AdversarialFinal = SupervisorAdversarialFinalPolicy{Enabled: true, OnFail: SupervisorAdversarialOnFailFollowUp}
 	stack.Supervisor.Policy.Normalize()
-	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{{Verdict: BranchValidationFail, ProviderUsed: "codex", Findings: []BranchValidationFinding{{Severity: "medium", Risk: "tracked blocker"}}}}}
+	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{{Verdict: BranchValidationFail, FeatureSHA: "fixture-head", BaseSHA: "base-fixture", ProviderUsed: "codex", Findings: []BranchValidationFinding{{Severity: "medium", Risk: "tracked blocker"}}}}}
 	gh := &fakeFinalValidationGitHub{}
-	service := IssueStackFinalValidationService{QARunner: &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true}}}}, GitHub: gh, AdversarialValidator: validator, AdversarialFixer: &fakeAdversarialFixer{}}
+	service := IssueStackFinalValidationService{HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil }, QARunner: &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true}}}}, GitHub: gh, FinalMainGate: &fakeFinalMainGate{}, AdversarialValidator: validator, AdversarialFixer: &fakeAdversarialFixer{}}
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
 		t.Fatal(err)
 	}

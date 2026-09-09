@@ -23,7 +23,7 @@ func repairFixture(t *testing.T) (*IssueStack, IssueStackFinalValidationService)
 	st.Supervisor.Policy.Normalize()
 	st.FinalValidation = &IssueStackFinalValidation{Phase: IssueStackFinalPhaseBlocked, ReviewedHead: "before", Codex: &IssueStackFinalCodexReview{Clean: false, Summary: "checks failed"}, Findings: []IssueStackFinalFinding{{ID: "checks", Kind: IssueStackFinalFindingResidual, Status: IssueStackFinalFindingOpen, Detail: "race check failed", RecommendedAction: "repair timing and record exact-commit checks"}}}
 	st.Status = IssueStackStatusBlocked
-	return st, IssueStackFinalValidationService{HeadResolver: func(context.Context, string) (string, error) { return "after", nil }, AdversarialFixer: &fakeAdversarialFixer{}, QARunner: &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true}}}}, GitHub: &fakeFinalValidationGitHub{}}
+	return st, IssueStackFinalValidationService{HeadResolver: func(context.Context, string) (string, error) { return "after", nil }, FinalMainGate: &fakeFinalMainGate{revisions: []FinalMainRevision{{BaseSHA: "base-fixture", FeatureSHA: "after"}}}, AdversarialFixer: &fakeAdversarialFixer{}, QARunner: &fakeFinalQARunner{}, Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true}}}}, GitHub: &fakeFinalValidationGitHub{prEvidence: &IssueStackPREvidence{BaseBranch: "main", HeadBranch: "feature/issue-stack", BaseSHA: "base-fixture", HeadSHA: "after", MergeStateStatus: "CLEAN"}}}
 }
 
 func TestFinalRepairRequiresFreshCleanReview(t *testing.T) {
@@ -81,8 +81,8 @@ func TestFinalReadinessReusedOnlyForSameCommit(t *testing.T) {
 	st.Supervisor.Policy.Normalize()
 	head := "before"
 	reviewer := &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true}}}}
-	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{{Verdict: BranchValidationFail, FeatureSHA: head, Findings: []BranchValidationFinding{{Severity: "low", Risk: "bug", SuggestedFix: "repair"}}}, {Verdict: BranchValidationPass, FeatureSHA: "after"}}}
-	s := IssueStackFinalValidationService{HeadResolver: func(context.Context, string) (string, error) { return head, nil }, QARunner: &fakeFinalQARunner{}, Reviewer: reviewer, GitHub: &fakeFinalValidationGitHub{}, AdversarialValidator: validator, AdversarialFixer: &fakeAdversarialFixer{}}
+	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{{Verdict: BranchValidationFail, FeatureSHA: head, BaseSHA: "base-fixture", Findings: []BranchValidationFinding{{Severity: "low", Risk: "bug", SuggestedFix: "repair"}}}, {Verdict: BranchValidationPass, FeatureSHA: "after", BaseSHA: "base-fixture"}}}
+	s := IssueStackFinalValidationService{HeadResolver: func(context.Context, string) (string, error) { return head, nil }, FinalMainGate: &fakeFinalMainGate{resolve: func() FinalMainRevision { return FinalMainRevision{BaseSHA: "base-fixture", FeatureSHA: head} }}, QARunner: &fakeFinalQARunner{}, Reviewer: reviewer, GitHub: &fakeFinalValidationGitHub{prEvidence: &IssueStackPREvidence{BaseBranch: "main", HeadBranch: "feature/issue-stack", BaseSHA: "base-fixture", HeadSHA: "after", MergeStateStatus: "CLEAN"}}, AdversarialValidator: validator, AdversarialFixer: &fakeAdversarialFixer{}}
 	for i := 0; i < 3; i++ {
 		if i == 2 {
 			head = "after"

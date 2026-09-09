@@ -77,6 +77,7 @@ type BranchValidationReport struct {
 	FeatureRef       string                          `json:"feature_ref"`
 	FeatureSHA       string                          `json:"feature_sha,omitempty"`
 	BaseRef          string                          `json:"base_ref,omitempty"`
+	BaseSHA          string                          `json:"base_sha,omitempty"`
 	Issues           []string                        `json:"issues,omitempty"`
 	Findings         []BranchValidationFinding       `json:"findings"`
 	Commands         []BranchValidationCommandResult `json:"commands"`
@@ -163,6 +164,15 @@ func (s BranchValidationService) Validate(ctx context.Context, req BranchValidat
 	if err := branchValidationDriftGuard(ctx, resolver, repoDir, featureRef, req.BaseRef, featureSHA); err != nil {
 		return nil, err
 	}
+	baseSHA := ""
+	baseRef := strings.TrimSpace(req.BaseRef)
+	if baseRef != "" {
+		if strings.EqualFold(featureRef, baseRef) {
+			baseSHA = featureSHA
+		} else if resolved, resolveErr := resolver.ResolveRef(ctx, repoDir, baseRef); resolveErr == nil {
+			baseSHA = strings.TrimSpace(resolved)
+		}
+	}
 
 	gathered, err := s.gatherIssues(ctx, req.Repo, issues)
 	if err != nil {
@@ -197,7 +207,7 @@ func (s BranchValidationService) Validate(ctx context.Context, req BranchValidat
 		}
 	}
 
-	prompt := buildBranchValidationPrompt(req, gathered, featureSHA, hostVerification)
+	prompt := buildBranchValidationPrompt(req, gathered, featureSHA, baseSHA, hostVerification)
 	cfg := PipelineConfig{
 		Provider:     firstNonEmptyProvider(req.Provider, ProviderCodex),
 		Repo:         req.Repo,
@@ -222,6 +232,7 @@ func (s BranchValidationService) Validate(ctx context.Context, req BranchValidat
 	report.FeatureRef = featureRef
 	report.FeatureSHA = featureSHA
 	report.BaseRef = strings.TrimSpace(req.BaseRef)
+	report.BaseSHA = baseSHA
 	report.Issues = issueRefs(gathered)
 	report.ReportID = firstNonEmptyIntake(req.ReportID, defaultBranchValidationReportID)
 	report.ProviderUsed = string(cfg.Provider)
@@ -384,7 +395,7 @@ func extractAcceptanceCriteria(body string) []string {
 	return out
 }
 
-func buildBranchValidationPrompt(req BranchValidationRequest, issues []BranchValidationIssue, featureSHA string, verification *HostVerificationReport) string {
+func buildBranchValidationPrompt(req BranchValidationRequest, issues []BranchValidationIssue, featureSHA, baseSHA string, verification *HostVerificationReport) string {
 	var b strings.Builder
 	b.WriteString("You are a final, adversarial, READ-ONLY feature-branch validation agent.\n")
 	b.WriteString("Your job is to decide whether this feature branch is bug-free, meets every acceptance criterion, and is safe to merge, tag, or release.\n\n")
@@ -396,6 +407,9 @@ func buildBranchValidationPrompt(req BranchValidationRequest, issues []BranchVal
 	}
 	if strings.TrimSpace(req.BaseRef) != "" {
 		fmt.Fprintf(&b, "Base ref (for comparison only): %s\n", strings.TrimSpace(req.BaseRef))
+		if strings.TrimSpace(baseSHA) != "" {
+			fmt.Fprintf(&b, "Resolved base commit: %s\n", strings.TrimSpace(baseSHA))
+		}
 	}
 	b.WriteString("\n")
 
@@ -405,6 +419,9 @@ func buildBranchValidationPrompt(req BranchValidationRequest, issues []BranchVal
 	b.WriteString("- You are READ-ONLY: do NOT commit, push, stage, edit, create, or delete any files. Inspect only.\n")
 	if strings.TrimSpace(featureSHA) != "" {
 		fmt.Fprintf(&b, "- Your report JSON summary or findings MUST cite resolved feature commit %s (or short SHA %s) so the caller can prove you inspected the requested feature tree.\n", strings.TrimSpace(featureSHA), shortSHA(featureSHA))
+	}
+	if strings.TrimSpace(baseSHA) != "" {
+		fmt.Fprintf(&b, "- Your report JSON summary or findings MUST cite resolved base commit %s (or short SHA %s) so the caller can prove the comparison used the current base tree.\n", strings.TrimSpace(baseSHA), shortSHA(baseSHA))
 	}
 	b.WriteString("\n")
 

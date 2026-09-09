@@ -374,7 +374,14 @@ type IssueStackNode struct {
 }
 
 type IssueStackFinalValidation struct {
-	ReviewedHead          string                         `json:"reviewed_head,omitempty"`
+	ReviewedHead string `json:"reviewed_head,omitempty"`
+	// ReviewedBase binds readiness evidence to the exact base revision that was
+	// present when ReviewedHead was checked. A head-only cache can silently
+	// reuse a review after main advances.
+	ReviewedBase string `json:"reviewed_base,omitempty"`
+	// EvidenceStale forces a fresh QA/review after either source revision
+	// changes. Prior findings remain attached for the fresh reviewer to resolve.
+	EvidenceStale         bool                           `json:"evidence_stale,omitempty"`
 	RepairIterations      int                            `json:"repair_iterations,omitempty"`
 	RepairPending         bool                           `json:"repair_pending,omitempty"`
 	ReviewHistory         []IssueStackFinalReviewAttempt `json:"review_history,omitempty"`
@@ -396,7 +403,11 @@ type IssueStackFinalValidation struct {
 }
 
 type IssueStackFinalReviewAttempt struct {
-	Head     string                      `json:"head,omitempty"`
+	Head string `json:"head,omitempty"`
+	// Base records the exact integration base paired with Head for this review.
+	// Keeping both revisions in history preserves the audit trail when main
+	// advances and the active evidence is invalidated.
+	Base     string                      `json:"base,omitempty"`
 	Review   *IssueStackFinalCodexReview `json:"review,omitempty"`
 	Findings []IssueStackFinalFinding    `json:"findings,omitempty"`
 }
@@ -413,15 +424,21 @@ const (
 )
 
 type IssueStackAdversarialFinal struct {
-	Status            string                          `json:"status,omitempty"`
-	Verdict           string                          `json:"verdict,omitempty"`
-	Summary           string                          `json:"summary,omitempty"`
-	Provider          string                          `json:"provider,omitempty"`
-	Model             string                          `json:"model,omitempty"`
-	Effort            string                          `json:"effort,omitempty"`
-	ReportID          string                          `json:"report_id,omitempty"`
-	ReportPath        string                          `json:"report_path,omitempty"`
-	FeatureSHA        string                          `json:"feature_sha,omitempty"`
+	Status     string `json:"status,omitempty"`
+	Verdict    string `json:"verdict,omitempty"`
+	Summary    string `json:"summary,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Model      string `json:"model,omitempty"`
+	Effort     string `json:"effort,omitempty"`
+	ReportID   string `json:"report_id,omitempty"`
+	ReportPath string `json:"report_path,omitempty"`
+	FeatureSHA string `json:"feature_sha,omitempty"`
+	// BaseSHA scopes an adversarial verdict to the same base revision as the
+	// feature tree. Missing/changed revisions must force a fresh audit.
+	BaseSHA string `json:"base_sha,omitempty"`
+	// ConfigFingerprint binds the audit to the verification provider/model and
+	// command/focus configuration that produced it.
+	ConfigFingerprint string                          `json:"config_fingerprint,omitempty"`
 	Issues            []string                        `json:"issues,omitempty"`
 	Findings          []IssueStackAdversarialFinding  `json:"findings,omitempty"`
 	Commands          []BranchValidationCommandResult `json:"commands,omitempty"`
@@ -488,6 +505,16 @@ type IssueStackFinalPullRequest struct {
 	OpenedAt time.Time `json:"opened_at,omitempty"`
 	Ready    bool      `json:"ready,omitempty"`
 	Approved bool      `json:"approved,omitempty"`
+	// HeadSHA/BaseSHA and MergeStateStatus are the last verified GitHub
+	// mergeability evidence for this final PR. They are persisted so a ready
+	// flag can never stand alone as proof that the PR is mergeable.
+	HeadSHA           string    `json:"head_sha,omitempty"`
+	BaseSHA           string    `json:"base_sha,omitempty"`
+	MergeStateStatus  string    `json:"merge_state_status,omitempty"`
+	MergeabilityCheck time.Time `json:"mergeability_check,omitempty"`
+	// MergeabilityAttempts bounds retries while GitHub is still calculating the
+	// final PR's merge state. Unknown is never treated as clean or completed.
+	MergeabilityAttempts int `json:"mergeability_attempts,omitempty"`
 }
 
 type IssueStackFinalEvidence struct {
@@ -876,8 +903,41 @@ func InsertIssueStackFinalFollowUp(stack *IssueStack, issue TicketRef, findingID
 		stack.FinalValidation.Phase = IssueStackFinalPhaseFollowUp
 		stack.FinalValidation.UpdatedAt = now
 	}
+	InvalidateIssueStackFinalValidationForAppend(stack, now)
 	stack.appendAudit(IssueStackAuditFinalFollowUp, node.ID, "", node.Status, "inserted final validation follow-up for "+strings.TrimSpace(findingID), now)
 	return node, true, nil
+}
+
+// InvalidateIssueStackFinalValidationForAppend keeps a readiness result from
+// being reused after a new node changes the set of acceptance criteria. The
+// prior review, findings, and repair budgets remain persisted for the fresh
+// reviewer; only the active readiness marker is made stale. Adversarial
+// evidence is put back in pending state for the same reason.
+func InvalidateIssueStackFinalValidationForAppend(stack *IssueStack, now time.Time) {
+	if stack == nil || stack.FinalValidation == nil {
+		return
+	}
+	fv := stack.FinalValidation
+	fv.EvidenceStale = true
+	fv.CompletedAt = nil
+	fv.UpdatedAt = now
+	// Appending a pending node reopens the stack. A stale production-ready
+	// phase would let direct final-validation calls treat the old completion as
+	// eligible before the new node is merged; preserve an already-follow-up
+	// phase set by the caller.
+	if fv.Phase == IssueStackFinalPhaseProductionReady {
+		fv.Phase = IssueStackFinalPhaseFollowUp
+	}
+	if fv.FinalPR != nil {
+		fv.FinalPR.Ready = false
+	}
+	if fv.Adversarial != nil {
+		fv.Adversarial.Status = IssueStackAdversarialPending
+		fv.Adversarial.Verdict = ""
+		fv.Adversarial.ConfigFingerprint = ""
+		fv.Adversarial.FinishedAt = nil
+		fv.Adversarial.UpdatedAt = now
+	}
 }
 
 func AcceptIssueStackResidualRisk(stack *IssueStack, findingID, actor, reason string, now time.Time) error {

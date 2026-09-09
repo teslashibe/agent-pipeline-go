@@ -99,9 +99,20 @@ See [`issue-stack.md`](./issue-stack.md) for how this fits the reconcile tick.
 When `supervisor.policy.adversarial_final.enabled` is true, a second gate follows
 the clean production-readiness result and precedes final-PR creation. It reuses
 `BranchValidationService` above, persists its verdict/findings on
-`final_validation.adversarial`, and runs an unlimited fix/push/re-audit loop for
-all high/medium/low findings. `production_ready` is never a substitute for this
-gate. Disabled policy preserves the historical production-readiness-only flow.
+`final_validation.adversarial`, and runs a persisted, bounded fix/push/re-audit
+loop for all configured high/medium/low findings. When the repair budget is
+exhausted, unresolved findings remain visible and the gate requests human input;
+it never loops without a bound. `production_ready` is never a substitute for
+this gate. Disabled policy preserves the historical production-readiness-only
+flow.
+
+Before final validation can complete, the feature branch is refreshed against
+the current remote base. A clean merge may be committed and pushed with a
+normal push; a dirty worktree, diverged local branch, fetch failure, merge
+conflict, or remote ref race fails closed. QA, review, and adversarial evidence
+is bound to both the exact base and feature commit. The final PR is marked ready
+only after GitHub reports clean mergeability with the same pair; an unknown
+mergeability result is deferred only within the persisted retry bound.
 
 ## Persistence (`branch_validation_store.go`)
 
@@ -118,7 +129,8 @@ store is optional (nil-guarded).
   → warnings), preflight merge-permissions and base-freshness (Warn-only),
   `final_validation.go` `persistFinalState` (errors swallowed).
 - **Fail-closed (gates):** preflight `OK=false` → exit 1; cleanup input validation;
-  `validate-branch` FAIL default + drift/feature-SHA guards; the final-validation
-  QA gate and blocking-findings gate. This mirrors the agent-stage fail-closed
-  contract in [`state-machine.md`](./state-machine.md) and
-  [`review-verdict.md`](./review-verdict.md).
+  `validate-branch` FAIL default + drift/feature-SHA guards; the final-main
+  freshness/mergeability gate; the final PR's exact base/head mergeability
+  evidence; the final-validation QA gate and blocking-findings gate. This mirrors
+  the agent-stage fail-closed contract in [`state-machine.md`](./state-machine.md)
+  and [`review-verdict.md`](./review-verdict.md).

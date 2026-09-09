@@ -100,11 +100,12 @@ func TestFinalValidationNonCleanWithoutFindingsBlocksFinalPR(t *testing.T) {
 	stack := finalValidationReadyStack(t, now)
 	gh := &fakeFinalValidationGitHub{}
 	service := IssueStackFinalValidationService{
-		QARunner: &fakeFinalQARunner{},
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{},
 		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{
 			Clean: false, Summary: "not ready but no structured findings", CompletedAt: now,
 		}}}},
-		GitHub: gh,
+		GitHub: gh, FinalMainGate: &fakeFinalMainGate{},
 	}
 
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
@@ -123,9 +124,10 @@ func TestFinalValidationCleanOpensFinalPRWithEvidence(t *testing.T) {
 	stack := finalValidationReadyStack(t, now)
 	gh := &fakeFinalValidationGitHub{}
 	service := IssueStackFinalValidationService{
-		QARunner: &fakeFinalQARunner{reports: []QARuntimeReport{{ID: "backend", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportPassed, Summary: "go test passed", CompletedAt: now}}},
-		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}},
-		GitHub:   gh,
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{reports: []QARuntimeReport{{ID: "backend", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportPassed, Summary: "go test passed", CompletedAt: now}}},
+		Reviewer:     &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}},
+		GitHub:       gh, FinalMainGate: &fakeFinalMainGate{},
 	}
 
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
@@ -145,17 +147,103 @@ func TestFinalValidationCleanOpensFinalPRWithEvidence(t *testing.T) {
 	}
 }
 
+func TestFinalValidationCompletedStateBlocksAndClearsReadyOnFreshnessFailure(t *testing.T) {
+	now := time.Date(2026, 7, 14, 12, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	gate := &fakeFinalMainGate{}
+	service := IssueStackFinalValidationService{
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{},
+		Reviewer:     &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}},
+		GitHub:       &fakeFinalValidationGitHub{}, FinalMainGate: gate,
+	}
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
+		t.Fatalf("initial ReconcileFinalValidation: %v", err)
+	}
+	if stack.FinalValidation == nil || stack.FinalValidation.Phase != IssueStackFinalPhaseProductionReady || stack.FinalValidation.FinalPR == nil || !stack.FinalValidation.FinalPR.Ready {
+		t.Fatalf("initial final validation = %#v", stack.FinalValidation)
+	}
+
+	gate.err = errors.New("fetch current remote refs failed")
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now.Add(time.Minute)); err == nil {
+		t.Fatal("expected freshness failure")
+	}
+	if stack.Status != IssueStackStatusBlocked || stack.FinalValidation.Phase != IssueStackFinalPhaseBlocked {
+		t.Fatalf("status=%s final=%#v, want blocked", stack.Status, stack.FinalValidation)
+	}
+	if stack.FinalValidation.FinalPR.Ready {
+		t.Fatal("blocked final PR retained ready=true")
+	}
+	if stack.CompletedAt != nil {
+		t.Fatal("blocked stack retained CompletedAt")
+	}
+}
+
+func TestIssueStackFinalValidationAppendInvalidatesReadinessWithoutDroppingAudit(t *testing.T) {
+	now := time.Date(2026, 7, 14, 13, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	stack.FinalValidation = &IssueStackFinalValidation{
+		Phase: IssueStackFinalPhaseProductionReady, ReviewedHead: "fixture-head", ReviewedBase: "base-fixture",
+		Codex:   &IssueStackFinalCodexReview{Clean: true, Summary: "previous review"},
+		FinalPR: &IssueStackFinalPullRequest{Number: 201, Ready: true, HeadSHA: "fixture-head", BaseSHA: "base-fixture"},
+		Adversarial: &IssueStackAdversarialFinal{
+			Status: IssueStackAdversarialPass, Verdict: BranchValidationPass, ReportID: "adv-report",
+			ReportPath: "/state/adv-report.json", FeatureSHA: "fixture-head", BaseSHA: "base-fixture",
+			Commands:     []BranchValidationCommandResult{{Command: "go test ./...", Status: "pass"}},
+			Findings:     []IssueStackAdversarialFinding{{ID: "prior-risk", Risk: "prior audit context", Status: IssueStackFinalFindingAccepted}},
+			FixIteration: 1,
+		},
+	}
+	stack.Status = IssueStackStatusCompleted
+	store := newMemoryIssueStackStore(stack)
+	service := IssueStackService{Store: store, Now: func() time.Time { return now }}
+
+	result, err := service.Extend(context.Background(), IssueStackExtendRequest{
+		StackID: stack.StackID, Issues: []string{"teslashibe/agent-pipeline-go#90"},
+	})
+	if err != nil {
+		t.Fatalf("Extend: %v", err)
+	}
+	fv := result.State.FinalValidation
+	if fv == nil || !fv.EvidenceStale || fv.FinalPR == nil || fv.FinalPR.Ready {
+		t.Fatalf("final evidence after Extend = %#v", fv)
+	}
+	if fv.Phase != IssueStackFinalPhaseFollowUp {
+		t.Fatalf("final validation phase after Extend = %s, want follow_up", fv.Phase)
+	}
+	if fv.Adversarial == nil || fv.Adversarial.Verdict != "" || fv.Adversarial.Status != IssueStackAdversarialPending || fv.Adversarial.ReportID != "adv-report" || len(fv.Adversarial.Commands) != 1 || len(fv.Adversarial.Findings) != 1 || fv.Adversarial.FixIteration != 1 {
+		t.Fatalf("adversarial audit after Extend = %#v", fv.Adversarial)
+	}
+	reviewer := &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true}}}}
+	finalService := IssueStackFinalValidationService{Reviewer: reviewer, FinalMainGate: &fakeFinalMainGate{}}
+	if err := finalService.ReconcileFinalValidation(context.Background(), result.State, &SupervisorReport{}, now); err == nil || !strings.Contains(err.Error(), "not ready") {
+		t.Fatalf("final validation with unmerged appended node error = %v, want not-ready failure", err)
+	}
+	if reviewer.calls != 0 {
+		t.Fatalf("final reviewer calls with unmerged appended node = %d, want 0", reviewer.calls)
+	}
+
+	_, inserted, err := InsertIssueStackFinalFollowUp(result.State, TicketRef{Repo: stack.Repo, IssueNumber: 91}, "prior-risk", now.Add(time.Minute))
+	if err != nil || !inserted {
+		t.Fatalf("InsertIssueStackFinalFollowUp inserted=%v err=%v", inserted, err)
+	}
+	if !result.State.FinalValidation.EvidenceStale || result.State.FinalValidation.FinalPR.Ready {
+		t.Fatalf("final evidence after follow-up append = %#v", result.State.FinalValidation)
+	}
+}
+
 func TestFinalValidationConcreteFindingWithoutIssueShapeRequiresHumanInput(t *testing.T) {
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
 	stack := finalValidationReadyStack(t, now)
 	gh := &fakeFinalValidationGitHub{}
 	service := IssueStackFinalValidationService{
-		QARunner: &fakeFinalQARunner{},
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{},
 		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Summary: "needs clarification", CompletedAt: now}, findings: []IssueStackFinalFinding{{
 			ID: "missing-story", Kind: IssueStackFinalFindingConcrete, Title: "Finding lacks ticket shape",
 			Detail: "Codex did not provide user stories or acceptance criteria.",
 		}}}}},
-		GitHub: gh,
+		GitHub: gh, FinalMainGate: &fakeFinalMainGate{},
 	}
 
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
@@ -180,9 +268,9 @@ func TestFinalValidationPreparesFeatureBranchBeforeQAAndReview(t *testing.T) {
 		BranchPreparer: preparer,
 		QARunner:       &fakeFinalQARunner{reports: []QARuntimeReport{{ID: "backend", Lane: QARuntimeLaneBackendTest, Status: QARuntimeReportPassed, Summary: "go test passed", CompletedAt: now}}},
 		Reviewer:       &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}},
-		GitHub:         &fakeFinalValidationGitHub{},
-		RepoDir:        "/tmp/integrated",
-		HeadResolver:   func(context.Context, string) (string, error) { return "fixture-head", nil },
+		GitHub:         &fakeFinalValidationGitHub{}, FinalMainGate: &fakeFinalMainGate{},
+		RepoDir:      "/tmp/integrated",
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
 	}
 
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
@@ -198,7 +286,8 @@ func TestFinalValidationConcreteFindingCreatesFollowUpAndRerunsAfterCompletion(t
 	stack := finalValidationReadyStack(t, now)
 	gh := &fakeFinalValidationGitHub{nextIssue: 120}
 	service := IssueStackFinalValidationService{
-		QARunner: &fakeFinalQARunner{},
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{},
 		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{
 			{review: &IssueStackFinalCodexReview{Summary: "needs follow-up", CompletedAt: now}, findings: []IssueStackFinalFinding{{
 				ID: "fix-integrated-risk", Kind: IssueStackFinalFindingConcrete, Title: "Integrated branch misses release evidence",
@@ -207,7 +296,7 @@ func TestFinalValidationConcreteFindingCreatesFollowUpAndRerunsAfterCompletion(t
 			}}},
 			{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready after follow-up", CompletedAt: now.Add(time.Minute)}},
 		}},
-		GitHub: gh,
+		GitHub: gh, FinalMainGate: &fakeFinalMainGate{},
 	}
 
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
@@ -246,13 +335,14 @@ func TestFinalValidationReadyPRErrorPersistsDraftAndRetryDoesNotDuplicatePR(t *t
 	store := newMemoryIssueStackStore(stack)
 	gh := &fakeFinalValidationGitHub{readyErrs: []error{errors.New("ready failed"), nil}}
 	service := IssueStackFinalValidationService{
-		QARunner: &fakeFinalQARunner{},
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{},
 		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{
 			{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}},
 			{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready retry", CompletedAt: now.Add(time.Minute)}},
 		}},
-		GitHub: gh,
-		Store:  store,
+		GitHub: gh, FinalMainGate: &fakeFinalMainGate{},
+		Store: store,
 	}
 
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err == nil || !strings.Contains(err.Error(), "ready failed") {
@@ -285,11 +375,12 @@ func TestFinalValidationAmbiguousFindingRequiresHumanInput(t *testing.T) {
 	stack := finalValidationReadyStack(t, now)
 	gh := &fakeFinalValidationGitHub{}
 	service := IssueStackFinalValidationService{
-		QARunner: &fakeFinalQARunner{},
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{},
 		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Summary: "judgment needed", CompletedAt: now}, findings: []IssueStackFinalFinding{{
 			ID: "product-choice", Kind: IssueStackFinalFindingAmbiguous, Title: "Product judgment required",
 		}}}}},
-		GitHub: gh,
+		GitHub: gh, FinalMainGate: &fakeFinalMainGate{},
 	}
 
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
@@ -308,7 +399,8 @@ func TestFinalValidationAcceptedResidualRiskAllowsFinalPR(t *testing.T) {
 	stack := finalValidationReadyStack(t, now)
 	gh := &fakeFinalValidationGitHub{}
 	service := IssueStackFinalValidationService{
-		QARunner: &fakeFinalQARunner{},
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{},
 		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{
 			{review: &IssueStackFinalCodexReview{Summary: "residual", CompletedAt: now}, findings: []IssueStackFinalFinding{{
 				ID: "residual-doc-risk", Kind: IssueStackFinalFindingResidual, Title: "Documentation lag is acceptable",
@@ -317,7 +409,7 @@ func TestFinalValidationAcceptedResidualRiskAllowsFinalPR(t *testing.T) {
 				ID: "residual-doc-risk", Kind: IssueStackFinalFindingResidual, Title: "Documentation lag is acceptable",
 			}}},
 		}},
-		GitHub: gh,
+		GitHub: gh, FinalMainGate: &fakeFinalMainGate{},
 	}
 
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
@@ -345,7 +437,8 @@ func TestFinalValidationAcceptedResidualRiskSurvivesFindingIDChurn(t *testing.T)
 	stack := finalValidationReadyStack(t, now)
 	gh := &fakeFinalValidationGitHub{}
 	service := IssueStackFinalValidationService{
-		QARunner: &fakeFinalQARunner{},
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{},
 		Reviewer: &fakeFinalReviewer{reviews: []fakeFinalReview{
 			{review: &IssueStackFinalCodexReview{Summary: "residual", CompletedAt: now}, findings: []IssueStackFinalFinding{{
 				ID: "ci-race-gate-non-blocking", Kind: IssueStackFinalFindingResidual, Title: "Non-blocking -race CI gate remains accepted",
@@ -354,7 +447,7 @@ func TestFinalValidationAcceptedResidualRiskSurvivesFindingIDChurn(t *testing.T)
 				ID: "ci-race-non-blocking-183", Kind: IssueStackFinalFindingResidual, Title: "Non-blocking -race CI gate remains accepted",
 			}}},
 		}},
-		GitHub: gh,
+		GitHub: gh, FinalMainGate: &fakeFinalMainGate{},
 	}
 
 	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
@@ -499,12 +592,39 @@ type fakeFinalIssueWrite struct {
 	labels []string
 }
 
+type fakeFinalMainGate struct {
+	revisions []FinalMainRevision
+	calls     int
+	err       error
+	resolve   func() FinalMainRevision
+}
+
+func (f *fakeFinalMainGate) EnsureCurrentBase(_ context.Context, _ *IssueStack, _ string) (FinalMainRevision, error) {
+	f.calls++
+	if f.err != nil {
+		return FinalMainRevision{}, f.err
+	}
+	if f.resolve != nil {
+		return f.resolve(), nil
+	}
+	if len(f.revisions) == 0 {
+		return FinalMainRevision{BaseSHA: "base-fixture", FeatureSHA: "fixture-head"}, nil
+	}
+	idx := f.calls - 1
+	if idx >= len(f.revisions) {
+		idx = len(f.revisions) - 1
+	}
+	return f.revisions[idx], nil
+}
+
 type fakeFinalValidationGitHub struct {
 	nextIssue     int
 	createdIssues []fakeFinalIssueWrite
 	openedPRs     []CreatePRRequest
 	readyPRs      []int
 	readyErrs     []error
+	prEvidence    *IssueStackPREvidence
+	prEvidenceErr error
 }
 
 func (f *fakeFinalValidationGitHub) CreateIssue(_ context.Context, repo, title, body string, labels []string) (*Issue, error) {
@@ -532,6 +652,30 @@ func (f *fakeFinalValidationGitHub) ReadyPR(_ context.Context, _ string, number 
 		return err
 	}
 	return nil
+}
+
+func (f *fakeFinalValidationGitHub) GetPullRequestEvidence(_ context.Context, _ string, number int) (*IssueStackPREvidence, error) {
+	if f.prEvidenceErr != nil {
+		return nil, f.prEvidenceErr
+	}
+	if f.prEvidence != nil {
+		copy := *f.prEvidence
+		copy.Number = firstPositiveInt(number, copy.Number)
+		return &copy, nil
+	}
+	// Existing orchestration fixtures do not have real Git revisions. They still
+	// model a GitHub response as explicitly CLEAN so readiness cannot bypass the
+	// new evidence query.
+	return &IssueStackPREvidence{Number: number, BaseBranch: "main", HeadBranch: "feature/issue-stack", BaseSHA: "base-fixture", HeadSHA: "fixture-head", MergeStateStatus: "CLEAN", BranchFresh: true}, nil
+}
+
+func firstPositiveInt(values ...int) int {
+	for _, value := range values {
+		if value > 0 {
+			return value
+		}
+	}
+	return 0
 }
 
 func finalValidationIntString(value int) string {
@@ -631,6 +775,7 @@ func stubFinalReviewGit(t *testing.T, branch string) func() {
 	return stubGitRun(t, []gitCall{
 		{args: []string{"fetch", "origin", branch + ":" + remoteRef}},
 		{args: []string{"rev-parse", "--verify", remoteRef}, out: sha},
+		{args: []string{"branch", "--list", "--no-color", branch}, out: "  " + branch + "\n"},
 		{args: []string{"checkout", branch}},
 		{args: []string{"status", "--short"}},
 		{args: []string{"rev-parse", "--verify", "HEAD"}, out: sha},

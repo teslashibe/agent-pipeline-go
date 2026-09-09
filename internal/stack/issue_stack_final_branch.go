@@ -49,10 +49,20 @@ func (p GitIssueStackFinalBranchPreparer) PrepareFinalBranch(ctx context.Context
 	if err != nil {
 		return fmt.Errorf("final branch preparer: resolve origin/%s: %w", branch, err)
 	}
-	if out, err := p.runGit(ctx, dir, "checkout", branch); err != nil {
-		if out2, err2 := p.runGit(ctx, dir, "checkout", "-B", branch, remoteRef); err2 != nil {
-			return fmt.Errorf("final branch preparer: checkout %s: %w: %s; checkout -B: %v: %s", branch, err, out, err2, out2)
+	// Determine whether the local branch already exists before checking it out.
+	// A failed checkout of an existing branch must never fall back to checkout
+	// -B, which could move its ref away from an unpushed local commit. Creating a
+	// genuinely missing branch from the fetched remote ref is safe and explicit.
+	localBranch, err := p.runGit(ctx, dir, "branch", "--list", "--no-color", branch)
+	if err != nil {
+		return fmt.Errorf("final branch preparer: inspect local branch %s: %w: %s", branch, err, strings.TrimSpace(localBranch))
+	}
+	if strings.TrimSpace(localBranch) == "" {
+		if out, err := p.runGit(ctx, dir, "checkout", "-b", branch, remoteRef); err != nil {
+			return fmt.Errorf("final branch preparer: create checkout %s from origin/%s: %w: %s", branch, branch, err, out)
 		}
+	} else if out, err := p.runGit(ctx, dir, "checkout", branch); err != nil {
+		return fmt.Errorf("final branch preparer: checkout %s: %w: %s", branch, err, out)
 	}
 	status, err := p.runGit(ctx, dir, "status", "--short")
 	if err != nil {
@@ -66,8 +76,15 @@ func (p GitIssueStackFinalBranchPreparer) PrepareFinalBranch(ctx context.Context
 		return fmt.Errorf("final branch preparer: resolve local HEAD: %w", err)
 	}
 	if localSHA != remoteSHA {
-		if out, err := p.runGit(ctx, dir, "reset", "--hard", remoteRef); err != nil {
-			return fmt.Errorf("final branch preparer: reset %s to origin/%s: %w: %s", branch, branch, err, out)
+		// A hard reset can destroy an unpushed repair and can remove ignored
+		// paths that would collide with newly tracked files. Prove the local
+		// branch is an ancestor, then advance it with a fast-forward merge. Any
+		// local-only or diverged commit fails closed for explicit recovery.
+		if out, err := p.runGit(ctx, dir, "merge-base", "--is-ancestor", "HEAD", remoteRef); err != nil {
+			return fmt.Errorf("final branch preparer: local feature branch is not strictly behind origin/%s; refusing to discard local work: %w: %s", branch, err, strings.TrimSpace(out))
+		}
+		if out, err := p.runGit(ctx, dir, "merge", "--ff-only", remoteRef); err != nil {
+			return fmt.Errorf("final branch preparer: fast-forward %s to origin/%s: %w: %s", branch, branch, err, out)
 		}
 	}
 	finalSHA, err := p.revParse(ctx, dir, "HEAD")

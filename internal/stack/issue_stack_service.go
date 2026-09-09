@@ -336,6 +336,7 @@ func (s IssueStackService) Extend(ctx context.Context, req IssueStackExtendReque
 			stack.AppendOperatorAudit(IssueStackAuditOperatorExtend, id, IssueStackNodePending, IssueStackActorOperator, "", "node appended via extend", now)
 		}
 		stack.UpdatedAt = now
+		invalidateFinalEvidenceAppend(stack, now)
 		// The CAS store owns the version bump; do not increment here or the
 		// stored version double-counts and the next reader's expectation desyncs.
 		// Reopen the stack so reconcile picks up the new pending nodes even if it

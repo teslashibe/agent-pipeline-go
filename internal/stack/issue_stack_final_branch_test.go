@@ -58,10 +58,12 @@ func TestGitIssueStackFinalBranchPreparerResetsStaleLocalBranch(t *testing.T) {
 	restore := stubGitRun(t, []gitCall{
 		{args: []string{"fetch", "origin", "feature/stack:refs/remotes/origin/feature/stack"}, out: ""},
 		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/feature/stack"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"branch", "--list", "--no-color", "feature/stack"}, out: "  feature/stack\n"},
 		{args: []string{"checkout", "feature/stack"}, out: ""},
 		{args: []string{"status", "--short"}, out: ""},
 		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"},
-		{args: []string{"reset", "--hard", "refs/remotes/origin/feature/stack"}, out: "HEAD is now at bbbbbbb\n"},
+		{args: []string{"merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/feature/stack"}, out: ""},
+		{args: []string{"merge", "--ff-only", "refs/remotes/origin/feature/stack"}, out: "Updating aaaaaaa..bbbbbbb\n"},
 		{args: []string{"rev-parse", "--verify", "HEAD"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
 	})
 	defer restore()
@@ -76,6 +78,7 @@ func TestGitIssueStackFinalBranchPreparerRejectsDirtyWorktreeBeforeReset(t *test
 	restore := stubGitRun(t, []gitCall{
 		{args: []string{"fetch", "origin", "feature/stack:refs/remotes/origin/feature/stack"}, out: ""},
 		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/feature/stack"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"branch", "--list", "--no-color", "feature/stack"}, out: "  feature/stack\n"},
 		{args: []string{"checkout", "feature/stack"}, out: ""},
 		{args: []string{"status", "--short"}, out: " M issue_stack.go\n"},
 	})
@@ -88,5 +91,21 @@ func TestGitIssueStackFinalBranchPreparerRejectsDirtyWorktreeBeforeReset(t *test
 	}
 	if !strings.Contains(err.Error(), "local changes") || !strings.Contains(err.Error(), "issue_stack.go") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestGitIssueStackFinalBranchPreparerDoesNotResetExistingLocalBranchOnCheckoutFailure(t *testing.T) {
+	restore := stubGitRun(t, []gitCall{
+		{args: []string{"fetch", "origin", "feature/stack:refs/remotes/origin/feature/stack"}, out: ""},
+		{args: []string{"rev-parse", "--verify", "refs/remotes/origin/feature/stack"}, out: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"},
+		{args: []string{"branch", "--list", "--no-color", "feature/stack"}, out: "  feature/stack\n"},
+		{args: []string{"checkout", "feature/stack"}, out: "local changes would be overwritten", err: errors.New("checkout refused")},
+	})
+	defer restore()
+
+	preparer := GitIssueStackFinalBranchPreparer{RepoDir: "/tmp/repo"}
+	err := preparer.PrepareFinalBranch(context.Background(), "feature/stack")
+	if err == nil || !strings.Contains(err.Error(), "checkout feature/stack") {
+		t.Fatalf("error = %v, want checkout failure", err)
 	}
 }

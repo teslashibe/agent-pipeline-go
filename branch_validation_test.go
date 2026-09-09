@@ -74,7 +74,7 @@ func TestBuildBranchValidationPromptContract(t *testing.T) {
 		Body:               "Body text here.",
 		AcceptanceCriteria: []string{"Report starts with PASS/FAIL.", "Runs read-only."},
 	}}
-	prompt := buildBranchValidationPrompt(req, issues, "abc123def456", nil)
+	prompt := buildBranchValidationPrompt(req, issues, "abc123def456", "", nil)
 
 	mustContain := []string{
 		"feature/smore-app-first",

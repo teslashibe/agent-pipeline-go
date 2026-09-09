@@ -191,6 +191,7 @@ func defaultIssueStackSupervisor(store IssueStackStore, now func() time.Time, ti
 			BranchPreparer:       finalValidationBranchPreparer{RepoDir: repoDir},
 			Store:                store,
 			RepoDir:              repoDir,
+			FinalMainGate:        GitFinalMainFreshnessGate{RepoDir: repoDir, Timeout: firstPositiveDuration(timeouts.FinalReview, DefaultIssueStackPrepareTimeout)},
 			StageTimeout:         timeouts.FinalReview,
 			AdversarialValidator: BranchValidationService{GitHub: gh, Store: NewBranchValidationDiskStoreAt(""), RepoDir: repoDir},
 			AdversarialFixer:     ProviderIssueStackAdversarialFixer{RepoDir: repoDir},

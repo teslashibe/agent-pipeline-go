@@ -28,6 +28,7 @@ type IssueStackFinalGitHub interface {
 	CreateIssue(ctx context.Context, repo, title, body string, labels []string) (*Issue, error)
 	OpenPR(ctx context.Context, repo string, in CreatePRRequest) (*PullRequest, error)
 	ReadyPR(ctx context.Context, repo string, number int) error
+	GetPullRequestEvidence(ctx context.Context, repo string, number int) (*IssueStackPREvidence, error)
 }
 
 type FinalValidationBranchPreparer interface {
@@ -53,6 +54,7 @@ type IssueStackFinalValidationService struct {
 	BranchPreparer           FinalValidationBranchPreparer
 	Store                    IssueStackStore
 	RepoDir                  string
+	FinalMainGate            FinalMainFreshnessGate
 	StageTimeout             time.Duration
 	HeadResolver             func(context.Context, string) (string, error)
 	AdversarialValidator     IssueStackAdversarialValidator
@@ -72,15 +74,29 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if stack.FinalValidation != nil && stack.FinalValidation.Phase == IssueStackFinalPhaseProductionReady {
-		return nil
-	}
 	ready, reason := IssueStackReadyForFinalValidation(stack)
-	if !ready {
+	completed := stack.FinalValidation != nil && stack.FinalValidation.Phase == IssueStackFinalPhaseProductionReady
+	if !ready && !completed {
 		return fmt.Errorf("final validation: stack is not ready: %s", reason)
+	}
+	// The supervisor may leave the shared checkout on a child branch after the
+	// last child merge. Prepare the feature branch before the freshness gate so
+	// the gate's branch identity check cannot reject a normal transition.
+	if err := s.prepareFinalBranch(ctx, stack); err != nil {
+		if completed {
+			return s.blockFinalIntegration(stack, report, "final branch preparation while revalidating completed evidence: "+err.Error(), now)
+		}
+		return err
 	}
 
 	fv := ensureIssueStackFinalValidation(stack, now)
+	revision, err := s.ensureCurrentFinalMain(ctx, stack)
+	if err != nil {
+		return s.blockFinalIntegration(stack, report, "current main freshness/mergeability gate: "+err.Error(), now)
+	}
+	if finalValidationEvidenceChanged(fv, revision) || finalValidationAdversarialConfigChanged(fv, stack.Supervisor.Policy.AdversarialFinal) {
+		invalidateFinalValidationEvidence(stack, fv, revision, now)
+	}
 	fv.Findings = assignFinalFindingSignatures(stack.Repo, fv.Findings)
 	backfillAcceptedResidualSignatures(fv)
 	s.resolveCompletedFinalFindings(stack, fv, now)
@@ -89,6 +105,9 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 		return nil
 	}
 	if fv.FinalPR != nil && fv.FinalPR.Number > 0 && fv.FinalPR.Ready {
+		if err := s.verifyFinalPRMergeability(ctx, stack, fv.FinalPR, revision, now); err != nil {
+			return s.handleFinalPRMergeabilityError(stack, report, fv, err, now)
+		}
 		fv.Phase = IssueStackFinalPhaseProductionReady
 		applyFinalValidationPhase(stack, now)
 		return nil
@@ -102,15 +121,9 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	fv.UpdatedAt = now
 	stack.AppendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, fmt.Sprintf("started final validation iteration %d for %s", fv.Iteration, stack.FeatureBranch), now)
 
-	if err := s.prepareFinalBranch(ctx, stack); err != nil {
-		return err
+	if err := s.validateDuplicateMigrations(stack, now); err != nil {
+		return s.blockFinalIntegration(stack, report, err.Error(), now)
 	}
-	// Two DAG nodes branched from the same base can each create the next goose
-	// migration `000NN_*.sql`; both merge and the integration branch then carries
-	// a duplicate version → `panic: goose: duplicate version NN` breaks every
-	// subsequent PR's `go` CI. Detect and auto-renumber before validating so the
-	// final branch is not left with a poison migration (#209 AC2).
-	s.reconcileDuplicateMigrations(ctx, stack, now)
 	qaReports, err := s.runQALanes(ctx, stack, now)
 	if err != nil {
 		return err
@@ -136,9 +149,12 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	if err != nil {
 		return err
 	}
+	if revision.FeatureSHA != "" && head != revision.FeatureSHA {
+		return s.blockFinalIntegration(stack, report, fmt.Sprintf("final review source head %s does not match freshly integrated remote feature %s", finalShortSHA(head), finalShortSHA(revision.FeatureSHA)), now)
+	}
 	review := fv.Codex
 	var findings []IssueStackFinalFinding
-	cached := head != "" && head == fv.ReviewedHead && review != nil && review.Clean && !fv.RepairPending && !finalValidationHasBlockingHumanFindings(fv) && !finalValidationHasOpenConcreteFindings(fv)
+	cached := head != "" && head == fv.ReviewedHead && revision.BaseSHA == fv.ReviewedBase && revision.FeatureSHA == fv.ReviewedHead && review != nil && review.Clean && !fv.EvidenceStale && !fv.RepairPending && !finalValidationHasBlockingHumanFindings(fv) && !finalValidationHasOpenConcreteFindings(fv)
 	if !cached {
 		review, findings, err = s.reviewFinalBranch(ctx, stack, qaSummary, now)
 		if err != nil {
@@ -149,10 +165,10 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 			return headErr
 		}
 		if head != after {
-			return errors.New("final review source commit changed during validation")
+			return s.blockFinalIntegration(stack, report, "final review source commit changed during validation", now)
 		}
 		if fv.Codex != nil {
-			fv.ReviewHistory = append(fv.ReviewHistory, pipeline.IssueStackFinalReviewAttempt{Head: fv.ReviewedHead, Review: fv.Codex, Findings: append([]IssueStackFinalFinding(nil), fv.Findings...)})
+			fv.ReviewHistory = append(fv.ReviewHistory, pipeline.IssueStackFinalReviewAttempt{Head: fv.ReviewedHead, Base: fv.ReviewedBase, Review: fv.Codex, Findings: append([]IssueStackFinalFinding(nil), fv.Findings...)})
 		}
 		if fv.RepairPending && review != nil && review.Clean && len(findings) == 0 {
 			for i := range fv.Findings {
@@ -161,6 +177,8 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 			fv.RepairPending = false
 		}
 		fv.ReviewedHead = head
+		fv.ReviewedBase = revision.BaseSHA
+		fv.EvidenceStale = false
 	}
 	findings = assignFinalFindingSignatures(stack.Repo, findings)
 	fv.Codex = review
@@ -234,6 +252,10 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 		if err != nil {
 			return err
 		}
+		expectedAdversarialConfig := adversarialFinalConfigFingerprint(stack.Supervisor.Policy.AdversarialFinal)
+		if cleared && (fv.Adversarial == nil || fv.Adversarial.BaseSHA != revision.BaseSHA || fv.Adversarial.FeatureSHA != revision.FeatureSHA || fv.Adversarial.ConfigFingerprint != expectedAdversarialConfig) {
+			return s.blockFinalIntegration(stack, report, "adversarial final evidence is missing or scoped to a different base/head revision", now)
+		}
 		if !cleared {
 			action := stack.Supervisor.Policy.AdversarialFinal.OnFail
 			if fv.Adversarial != nil && fv.Adversarial.Verdict == BranchValidationPassWithRisks {
@@ -263,14 +285,25 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 			return nil
 		}
 	}
+	latestRevision, err := s.ensureCurrentFinalMain(ctx, stack)
+	if err != nil {
+		return s.blockFinalIntegration(stack, report, "current main freshness/mergeability gate before final PR: "+err.Error(), now)
+	}
+	if latestRevision.BaseSHA != revision.BaseSHA || latestRevision.FeatureSHA != revision.FeatureSHA {
+		invalidateFinalValidationEvidence(stack, fv, latestRevision, now)
+		return nil
+	}
+	if latestRevision.FeatureSHA != "" && fv.ReviewedHead != latestRevision.FeatureSHA {
+		return s.blockFinalIntegration(stack, report, fmt.Sprintf("final review evidence is scoped to feature %s, current remote feature is %s", finalShortSHA(fv.ReviewedHead), finalShortSHA(latestRevision.FeatureSHA)), now)
+	}
 
 	pr, err := s.openFinalPR(ctx, stack, fv, now, true)
 	if err != nil {
-		return err
+		return s.handleFinalPRMergeabilityError(stack, report, fv, err, now)
 	}
 	fv.Phase = IssueStackFinalPhaseProductionReady
-	completed := now
-	fv.CompletedAt = &completed
+	completedAt := now
+	fv.CompletedAt = &completedAt
 	applyFinalValidationPhase(stack, now)
 	stack.UpdatedAt = now
 	stack.AppendAudit(IssueStackAuditFinalPR, "", "", fv.Phase, fmt.Sprintf("final PR ready: #%d %s", pr.Number, pr.URL), now)
@@ -337,54 +370,204 @@ func materializeAdversarialFollowUps(fv *IssueStackFinalValidation) {
 	}
 }
 
-// reconcileDuplicateMigrations detects colliding goose migration versions on the
-// prepared feature branch and auto-renumbers the later siblings, committing and
-// pushing the fix so CI recomputes against a clean base (#209 AC2). It is
-// best-effort: without a checkout dir, without a migrations dir, or on any git
-// failure it records an audit event and returns without failing the reconcile.
-func (s IssueStackFinalValidationService) reconcileDuplicateMigrations(ctx context.Context, stack *IssueStack, now time.Time) {
+type finalPRMergeabilityPendingError struct {
+	status string
+}
+
+func (e *finalPRMergeabilityPendingError) Error() string {
+	return fmt.Sprintf("final PR mergeability is not known yet (mergeStateStatus=%s)", firstNonEmptyIntake(e.status, "UNKNOWN"))
+}
+
+func (s IssueStackFinalValidationService) ensureCurrentFinalMain(ctx context.Context, stack *IssueStack) (FinalMainRevision, error) {
+	gate := s.FinalMainGate
+	if gate == nil {
+		return FinalMainRevision{}, errors.New("final main freshness gate is required")
+	}
+	revision, err := gate.EnsureCurrentBase(ctx, stack, s.RepoDir)
+	if err != nil {
+		return FinalMainRevision{}, err
+	}
+	if strings.TrimSpace(revision.BaseSHA) == "" || strings.TrimSpace(revision.FeatureSHA) == "" {
+		return FinalMainRevision{}, errors.New("final main freshness gate returned incomplete base/head revision evidence")
+	}
+	return revision, nil
+}
+
+func finalValidationEvidenceChanged(fv *IssueStackFinalValidation, revision FinalMainRevision) bool {
+	if fv == nil {
+		return false
+	}
+	if fv.EvidenceStale {
+		// A stale marker normally clears FinalPR.Ready at the mutation site.
+		// Treat a stale ready marker as changed as well so malformed or legacy
+		// persisted state cannot take the ready fast path.
+		return fv.FinalPR != nil && fv.FinalPR.Ready
+	}
+	hasEvidence := fv.ReviewedHead != "" || fv.ReviewedBase != "" || fv.Codex != nil || fv.QARuntime != nil || fv.QASummary != nil || len(fv.Evidence) > 0 || len(fv.Findings) > 0 || fv.FinalPR != nil || fv.Adversarial != nil
+	if !hasEvidence {
+		return false
+	}
+	// Any persisted readiness material must carry the complete base/head pair.
+	// Treat legacy or partially-written evidence as stale instead of allowing a
+	// head-only cache to pass the final gate.
+	if strings.TrimSpace(fv.ReviewedHead) == "" || strings.TrimSpace(fv.ReviewedBase) == "" {
+		return true
+	}
+	if fv.ReviewedHead != "" && fv.ReviewedHead != revision.FeatureSHA {
+		return true
+	}
+	if fv.ReviewedBase != "" && fv.ReviewedBase != revision.BaseSHA {
+		return true
+	}
+	if fv.Codex != nil && (fv.ReviewedHead != revision.FeatureSHA || fv.ReviewedBase != revision.BaseSHA) {
+		return true
+	}
+	if fv.FinalPR != nil && (strings.TrimSpace(fv.FinalPR.HeadSHA) != "" || strings.TrimSpace(fv.FinalPR.BaseSHA) != "") && (fv.FinalPR.HeadSHA != revision.FeatureSHA || fv.FinalPR.BaseSHA != revision.BaseSHA) {
+		return true
+	}
+	if fv.Adversarial != nil && (fv.Adversarial.FeatureSHA != revision.FeatureSHA || fv.Adversarial.BaseSHA != revision.BaseSHA) {
+		return true
+	}
+	return false
+}
+
+func finalValidationAdversarialConfigChanged(fv *IssueStackFinalValidation, policy SupervisorAdversarialFinalPolicy) bool {
+	if fv == nil || !policy.Enabled || fv.Adversarial == nil {
+		return false
+	}
+	adv := fv.Adversarial
+	hasEvidence := strings.TrimSpace(adv.ReportID) != "" || strings.TrimSpace(adv.Verdict) != "" || strings.TrimSpace(adv.FeatureSHA) != "" || strings.TrimSpace(adv.BaseSHA) != "" || adv.FinishedAt != nil || len(adv.Findings) > 0 || len(adv.Commands) > 0 || len(adv.ACChecklist) > 0
+	if !hasEvidence {
+		return false
+	}
+	return strings.TrimSpace(adv.ConfigFingerprint) == "" || adv.ConfigFingerprint != adversarialFinalConfigFingerprint(policy)
+}
+
+func invalidateFinalValidationEvidence(stack *IssueStack, fv *IssueStackFinalValidation, revision FinalMainRevision, now time.Time) {
+	if stack == nil || fv == nil {
+		return
+	}
+	if fv.Codex != nil {
+		fv.ReviewHistory = append(fv.ReviewHistory, pipeline.IssueStackFinalReviewAttempt{
+			Head: fv.ReviewedHead, Base: fv.ReviewedBase, Review: fv.Codex, Findings: append([]IssueStackFinalFinding(nil), fv.Findings...),
+		})
+	}
+	fv.ReviewedHead = ""
+	fv.ReviewedBase = ""
+	fv.RepairPending = true
+	fv.EvidenceStale = true
+	// The prior review remains available in ReviewHistory; a nil current review
+	// prevents the stale verdict from being mistaken for the fresh one.
+	fv.Codex = nil
+	if fv.FinalPR != nil {
+		fv.FinalPR.Ready = false
+		fv.FinalPR.HeadSHA = ""
+		fv.FinalPR.BaseSHA = ""
+		fv.FinalPR.MergeStateStatus = ""
+		fv.FinalPR.MergeabilityCheck = time.Time{}
+	}
+	if fv.Adversarial != nil {
+		fv.Adversarial.Status = IssueStackAdversarialPending
+		fv.Adversarial.Verdict = ""
+		fv.Adversarial.ConfigFingerprint = ""
+		fv.Adversarial.FinishedAt = nil
+	}
+	fv.Phase = IssueStackFinalPhaseValidation
+	fv.CompletedAt = nil
+	fv.UpdatedAt = now
+	stack.BlockingReason = ""
+	applyFinalValidationPhase(stack, now)
+	stack.AppendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase,
+		fmt.Sprintf("invalidated final validation evidence after source/base revision changed to base=%s head=%s", finalShortSHA(revision.BaseSHA), finalShortSHA(revision.FeatureSHA)), now)
+}
+
+func (s IssueStackFinalValidationService) blockFinalIntegration(stack *IssueStack, report *SupervisorReport, reason string, now time.Time) error {
+	if stack == nil {
+		return errors.New(reason)
+	}
+	fv := ensureIssueStackFinalValidation(stack, now)
+	fv.Phase = IssueStackFinalPhaseBlocked
+	fv.CompletedAt = nil
+	fv.UpdatedAt = now
+	stack.CompletedAt = nil
+	if fv.FinalPR != nil {
+		fv.FinalPR.Ready = false
+	}
+	stack.BlockingReason = strings.TrimSpace(reason)
+	applyFinalValidationPhase(stack, now)
+	stack.AppendAudit(IssueStackAuditFinalValidation, "", "", fv.Phase, stack.BlockingReason, now)
+	if report != nil {
+		report.Decisions = append(report.Decisions, SupervisorDecision{
+			Type: SupervisorDecisionHumanInput, Action: SupervisorRecoveryRequestHumanInput,
+			Repo: stack.Repo, Severity: "info", Reason: stack.BlockingReason, CreatedAt: now,
+		})
+	}
+	if err := s.persistFinalState(stack); err != nil {
+		return fmt.Errorf("%s; persist blocked final integration: %w", reason, err)
+	}
+	return errors.New(reason)
+}
+
+func (s IssueStackFinalValidationService) handleFinalPRMergeabilityError(stack *IssueStack, report *SupervisorReport, fv *IssueStackFinalValidation, err error, now time.Time) error {
+	if err == nil {
+		return nil
+	}
+	var pending *finalPRMergeabilityPendingError
+	if !errors.As(err, &pending) {
+		// ReadyPR/OpenPR failures retain their existing retryable state. Only a
+		// completed final PR with unknown/non-clean mergeability is a final gate.
+		if !strings.Contains(strings.ToLower(err.Error()), "final pr mergeability") {
+			return err
+		}
+		return s.blockFinalIntegration(stack, report, err.Error(), now)
+	}
+	if fv == nil || fv.FinalPR == nil {
+		return s.blockFinalIntegration(stack, report, pending.Error(), now)
+	}
+	fv.FinalPR.MergeabilityAttempts++
+	fv.FinalPR.Ready = false
+	fv.FinalPR.MergeStateStatus = pending.status
+	fv.FinalPR.MergeabilityCheck = now
+	if fv.FinalPR.MergeabilityAttempts >= DefaultIssueStackGHOpsMaxDeferAttempts {
+		return s.blockFinalIntegration(stack, report, fmt.Sprintf("%s after %d bounded retries", pending.Error(), fv.FinalPR.MergeabilityAttempts), now)
+	}
+	fv.Phase = IssueStackFinalPhaseFinalPR
+	fv.UpdatedAt = now
+	stack.BlockingReason = ""
+	applyFinalValidationPhase(stack, now)
+	stack.AppendAudit(IssueStackAuditFinalPR, "", "", fv.Phase,
+		fmt.Sprintf("final PR mergeability pending (%d/%d); retrying next reconcile", fv.FinalPR.MergeabilityAttempts, DefaultIssueStackGHOpsMaxDeferAttempts), now)
+	if persistErr := s.persistFinalState(stack); persistErr != nil {
+		return persistErr
+	}
+	return nil
+}
+
+// validateDuplicateMigrations detects colliding goose migration versions on the
+// prepared feature branch. Released base migrations are immutable and duplicate
+// numbering is an integration blocker; recovery must be an explicit scoped
+// change rather than an automatic rename/push by final validation.
+func (s IssueStackFinalValidationService) validateDuplicateMigrations(stack *IssueStack, now time.Time) error {
 	repoDir := strings.TrimSpace(s.RepoDir)
 	if repoDir == "" {
-		return
+		return nil
 	}
 	migDir := firstNonEmptyIntake(strings.TrimSpace(os.Getenv("AGENT_STACK_MIGRATIONS_DIR")), "db/migrations")
 	dir := filepath.Join(repoDir, migDir)
 	files, err := ScanMigrationDir(dir)
-	if err != nil || len(files) == 0 {
-		return
+	if err != nil {
+		return fmt.Errorf("final validation: inspect migrations: %w", err)
+	}
+	if len(files) == 0 {
+		return nil
 	}
 	dups := DuplicateMigrationVersionList(files)
 	if len(dups) == 0 {
-		return
+		return nil
 	}
-	renames, rerr := RepairDuplicateMigrations(dir)
-	if rerr != nil || len(renames) == 0 {
-		stack.AppendAudit(IssueStackAuditMigrationRenumber, "", "", stack.Status,
-			fmt.Sprintf("detected duplicate migration version(s) %v but could not auto-renumber: %v", dups, rerr), now)
-		return
-	}
-	summary := make([]string, 0, len(renames))
-	for _, r := range renames {
-		summary = append(summary, filepath.Base(r.OldPath)+"->"+filepath.Base(r.NewPath))
-	}
-	msg := "chore(migrations): auto-renumber duplicate goose versions " + strings.Join(summary, ", ")
-	if gerr := s.commitMigrationRenumber(ctx, repoDir, stack.FeatureBranch, msg); gerr != nil {
-		stack.AppendAudit(IssueStackAuditMigrationRenumber, "", "", stack.Status,
-			fmt.Sprintf("renumbered duplicate migrations %v but push failed: %v", dups, gerr), now)
-		return
-	}
-	stack.AppendAudit(IssueStackAuditMigrationRenumber, "", "", stack.Status,
-		fmt.Sprintf("auto-renumbered duplicate migration version(s) %v: %s", dups, strings.Join(summary, ", ")), now)
-}
-
-func (s IssueStackFinalValidationService) commitMigrationRenumber(ctx context.Context, repoDir, branch, message string) error {
-	if err := runFinalGit(ctx, repoDir, "add", "-A"); err != nil {
-		return err
-	}
-	if err := runFinalGit(ctx, repoDir, "commit", "-m", message); err != nil {
-		return err
-	}
-	return runFinalGit(ctx, repoDir, "push", "origin", "HEAD:"+strings.TrimSpace(branch))
+	msg := fmt.Sprintf("duplicate migration version(s) %v detected; resolve numbering in an explicit scoped change before final validation", dups)
+	stack.AppendAudit(IssueStackAuditMigrationRenumber, "", "", stack.Status, msg, now)
+	return errors.New(msg)
 }
 
 func (s IssueStackFinalValidationService) prepareFinalBranch(ctx context.Context, stack *IssueStack) error {
@@ -536,19 +719,41 @@ func (s IssueStackFinalValidationService) createFollowUpIssues(ctx context.Conte
 
 func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack *IssueStack, fv *IssueStackFinalValidation, now time.Time, makeReady bool) (*IssueStackFinalPullRequest, error) {
 	if fv.FinalPR != nil && fv.FinalPR.Number > 0 {
-		if makeReady && !fv.FinalPR.Ready {
-			gh := s.GitHub
-			if gh == nil {
-				gh = issueStackFinalGHClient{GH: NewGH("")}
-			}
-			if err := gh.ReadyPR(ctx, stack.Repo, fv.FinalPR.Number); err != nil {
+		gh := s.GitHub
+		if gh == nil {
+			gh = issueStackFinalGHClient{GH: NewGH("")}
+		}
+		if makeReady {
+			revision := FinalMainRevision{BaseSHA: fv.ReviewedBase, FeatureSHA: fv.ReviewedHead}
+			// Verify the exact base/head pair while the PR is still draft. A Ready
+			// flag is only committed after clean, revision-matched evidence.
+			if err := s.verifyFinalPRMergeability(ctx, stack, fv.FinalPR, revision, now); err != nil {
 				return fv.FinalPR, err
 			}
+			if !fv.FinalPR.Ready {
+				if err := gh.ReadyPR(ctx, stack.Repo, fv.FinalPR.Number); err != nil {
+					return fv.FinalPR, err
+				}
+				fv.FinalPR.Body = RenderIssueStackFinalPRBody(stack)
+				fv.FinalPR.Title = firstNonEmptyIntake(fv.FinalPR.Title, fmt.Sprintf("Final PR for stack %s", stack.StackID))
+				fv.UpdatedAt = now
+				if err := s.persistFinalState(stack); err != nil {
+					return fv.FinalPR, err
+				}
+				// GitHub may recalculate mergeability after changing draft state;
+				// require a second clean observation before marking it ready.
+				if err := s.verifyFinalPRMergeability(ctx, stack, fv.FinalPR, revision, now); err != nil {
+					return fv.FinalPR, err
+				}
+			}
 			fv.FinalPR.Ready = true
+			fv.FinalPR.MergeabilityAttempts = 0
 			fv.FinalPR.Body = RenderIssueStackFinalPRBody(stack)
 			fv.FinalPR.Title = firstNonEmptyIntake(fv.FinalPR.Title, fmt.Sprintf("Final PR for stack %s", stack.StackID))
 			fv.UpdatedAt = now
-			_ = s.persistFinalState(stack)
+			if err := s.persistFinalState(stack); err != nil {
+				return fv.FinalPR, err
+			}
 		}
 		return fv.FinalPR, nil
 	}
@@ -568,6 +773,9 @@ func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack
 	if err != nil {
 		return nil, err
 	}
+	if pr == nil || pr.Number <= 0 {
+		return nil, errors.New("final validation: opened final PR did not include a number")
+	}
 	finalPR := &IssueStackFinalPullRequest{
 		Number: pr.Number, URL: pr.URL, Head: stack.FeatureBranch, Base: stack.BaseBranch,
 		Title: title, Body: body, OpenedAt: now,
@@ -578,16 +786,69 @@ func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack
 	if err := s.persistFinalState(stack); err != nil {
 		return finalPR, err
 	}
-	if makeReady && pr != nil && pr.Number > 0 {
+	finalPR.Body = RenderIssueStackFinalPRBody(stack)
+	if makeReady {
+		revision := FinalMainRevision{BaseSHA: fv.ReviewedBase, FeatureSHA: fv.ReviewedHead}
+		// Keep the PR draft until the first exact mergeability observation is
+		// clean, then observe again after GitHub changes its draft state.
+		if err := s.verifyFinalPRMergeability(ctx, stack, finalPR, revision, now); err != nil {
+			return finalPR, err
+		}
 		if err := gh.ReadyPR(ctx, stack.Repo, pr.Number); err != nil {
 			return finalPR, err
 		}
+		if err := s.verifyFinalPRMergeability(ctx, stack, finalPR, revision, now); err != nil {
+			return finalPR, err
+		}
+		finalPR.Ready = true
+		finalPR.MergeabilityAttempts = 0
 	}
-	finalPR.Ready = makeReady
-	finalPR.Body = RenderIssueStackFinalPRBody(stack)
 	fv.UpdatedAt = now
-	_ = s.persistFinalState(stack)
+	if err := s.persistFinalState(stack); err != nil {
+		return finalPR, err
+	}
 	return finalPR, nil
+}
+
+func (s IssueStackFinalValidationService) verifyFinalPRMergeability(ctx context.Context, stack *IssueStack, pr *IssueStackFinalPullRequest, revision FinalMainRevision, now time.Time) error {
+	if stack == nil || pr == nil || pr.Number <= 0 {
+		return errors.New("final PR mergeability evidence is missing")
+	}
+	gh := s.GitHub
+	if gh == nil {
+		gh = issueStackFinalGHClient{GH: NewGH("")}
+	}
+	evidence, err := gh.GetPullRequestEvidence(ctx, stack.Repo, pr.Number)
+	if err != nil {
+		return fmt.Errorf("final PR mergeability evidence: %w", err)
+	}
+	if evidence == nil {
+		return errors.New("final PR mergeability evidence is missing")
+	}
+	if strings.TrimSpace(revision.FeatureSHA) == "" || strings.TrimSpace(revision.BaseSHA) == "" {
+		return errors.New("final PR mergeability evidence is missing exact source base/head revisions")
+	}
+	status := strings.ToUpper(strings.TrimSpace(evidence.MergeStateStatus))
+	if status == "" || status == "UNKNOWN" || status == "UNSTABLE" {
+		return &finalPRMergeabilityPendingError{status: status}
+	}
+	if status != "CLEAN" {
+		return fmt.Errorf("final PR mergeability is not clean (mergeStateStatus=%s)", status)
+	}
+	if strings.TrimSpace(evidence.HeadBranch) != strings.TrimSpace(stack.FeatureBranch) || strings.TrimSpace(evidence.BaseBranch) != strings.TrimSpace(stack.BaseBranch) {
+		return fmt.Errorf("final PR mergeability evidence has wrong branches (base=%q head=%q)", evidence.BaseBranch, evidence.HeadBranch)
+	}
+	if strings.TrimSpace(evidence.HeadSHA) == "" || strings.TrimSpace(evidence.BaseSHA) == "" {
+		return errors.New("final PR mergeability evidence is missing exact head/base commit OIDs")
+	}
+	if strings.TrimSpace(evidence.HeadSHA) != strings.TrimSpace(revision.FeatureSHA) || strings.TrimSpace(evidence.BaseSHA) != strings.TrimSpace(revision.BaseSHA) {
+		return fmt.Errorf("final PR mergeability evidence is stale (base=%s head=%s)", finalShortSHA(evidence.BaseSHA), finalShortSHA(evidence.HeadSHA))
+	}
+	pr.HeadSHA = strings.TrimSpace(evidence.HeadSHA)
+	pr.BaseSHA = strings.TrimSpace(evidence.BaseSHA)
+	pr.MergeStateStatus = status
+	pr.MergeabilityCheck = now
+	return nil
 }
 
 func (s IssueStackFinalValidationService) persistFinalState(stack *IssueStack) error {
@@ -759,6 +1020,10 @@ func (c issueStackFinalGHClient) OpenPR(ctx context.Context, repo string, in Cre
 
 func (c issueStackFinalGHClient) ReadyPR(ctx context.Context, repo string, number int) error {
 	return c.gh().ReadyPR(ctx, repo, number)
+}
+
+func (c issueStackFinalGHClient) GetPullRequestEvidence(ctx context.Context, repo string, number int) (*IssueStackPREvidence, error) {
+	return NewGitHubEvidenceClient(c.gh()).GetPullRequestEvidence(ctx, repo, number)
 }
 
 func (c issueStackFinalGHClient) gh() *GHClient {

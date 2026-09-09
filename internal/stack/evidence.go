@@ -36,7 +36,7 @@ func (g GitHubEvidenceClient) GetPullRequestEvidence(ctx context.Context, repo s
 	// PRs routinely exceed reconcile tick deadlines (context deadline exceeded),
 	// leaving stacks stuck with MERGED PRs that never flip node.merged=true.
 	out, err := g.Run(ctx, "pr", "view", fmt.Sprintf("%d", number), "-R", repo,
-		"--json", "number,url,state,mergedAt,headRefName,baseRefName,reviewDecision,mergeStateStatus,closingIssuesReferences")
+		"--json", "number,url,state,mergedAt,headRefName,baseRefName,headRefOid,baseRefOid,reviewDecision,mergeStateStatus,closingIssuesReferences")
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +85,8 @@ func parseIssueStackPREvidence(out string) (*IssueStackPREvidence, error) {
 		MergedAt       *time.Time `json:"mergedAt"`
 		HeadRefName    string     `json:"headRefName"`
 		BaseRefName    string     `json:"baseRefName"`
+		HeadRefOID     string     `json:"headRefOid"`
+		BaseRefOID     string     `json:"baseRefOid"`
 		ReviewDecision string     `json:"reviewDecision"`
 		MergeState     string     `json:"mergeStateStatus"`
 		Commits        []struct {
@@ -106,6 +108,7 @@ func parseIssueStackPREvidence(out string) (*IssueStackPREvidence, error) {
 	}
 	ev := &IssueStackPREvidence{
 		Number: raw.Number, URL: raw.URL, BaseBranch: raw.BaseRefName, HeadBranch: raw.HeadRefName,
+		BaseSHA: raw.BaseRefOID, HeadSHA: raw.HeadRefOID,
 		State: raw.State, Merged: raw.MergedAt != nil || strings.EqualFold(raw.State, "merged"),
 		ReviewPresent:    strings.TrimSpace(raw.ReviewDecision) != "",
 		ReviewAllMet:     strings.EqualFold(raw.ReviewDecision, "APPROVED"),

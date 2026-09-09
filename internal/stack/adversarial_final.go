@@ -77,6 +77,7 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 		fv.Adversarial = &pipeline.IssueStackAdversarialFinal{Status: pipeline.IssueStackAdversarialPending, UpdatedAt: now}
 	}
 	adv := fv.Adversarial
+	adv.ConfigFingerprint = adversarialFinalConfigFingerprint(policy)
 	applyAcceptedAdversarialResiduals(adv)
 	if adversarialReportCleared(adv) {
 		return true, nil
@@ -189,7 +190,7 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 		return false, err
 	}
 	finished := now
-	adv.Verdict, adv.Summary, adv.ReportID, adv.FeatureSHA = report.Verdict, report.Summary, report.ReportID, report.FeatureSHA
+	adv.Verdict, adv.Summary, adv.ReportID, adv.FeatureSHA, adv.BaseSHA = report.Verdict, report.Summary, report.ReportID, report.FeatureSHA, report.BaseSHA
 	adv.Issues, adv.Commands, adv.ACChecklist = report.Issues, report.Commands, report.ACChecklist
 	adv.Provider, adv.Model, adv.Effort = report.ProviderUsed, report.ModelUsed, report.EffortUsed
 	adv.Findings = mergeAdversarialFindings(adv, report.Findings)
@@ -257,6 +258,16 @@ func applyAcceptedAdversarialResiduals(adv *pipeline.IssueStackAdversarialFinal)
 			adv.Findings[i].Status = pipeline.IssueStackFinalFindingAccepted
 		}
 	}
+}
+
+func adversarialFinalConfigFingerprint(policy SupervisorAdversarialFinalPolicy) string {
+	payload := strings.Join([]string{
+		strings.TrimSpace(policy.Provider), strings.TrimSpace(policy.Model), strings.TrimSpace(policy.Effort),
+		fmt.Sprint(policy.TimeoutSeconds), fmt.Sprint(policy.IncludeEpic), fmt.Sprint(policy.RequireBeforeFinalPR),
+		strings.Join(policy.Focus, "\x00"), strings.Join(policy.Commands, "\x00"),
+	}, "\x1f")
+	sum := sha1.Sum([]byte(payload))
+	return fmt.Sprintf("adversarial-config:%x", sum[:8])
 }
 
 func adversarialReportCleared(adv *pipeline.IssueStackAdversarialFinal) bool {

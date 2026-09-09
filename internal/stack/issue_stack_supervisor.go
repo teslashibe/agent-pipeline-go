@@ -67,6 +67,8 @@ type IssueStackPREvidence struct {
 	URL                     string
 	BaseBranch              string
 	HeadBranch              string
+	BaseSHA                 string
+	HeadSHA                 string
 	State                   string
 	Merged                  bool
 	MergeSHA                string
