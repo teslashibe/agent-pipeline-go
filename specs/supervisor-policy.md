@@ -75,6 +75,13 @@ providers:
     claude: [claude-a, claude-b]
     codex: [codex-a]
   account_rotation: round_robin   # round_robin | least_recently_limited
+host_verification:
+  commands:
+    - target: package/x
+      command: go test ./...
+      timeout_seconds: 900
+  timeout_seconds: 1800
+  max_output_bytes: 65536
 ```
 
 ## Defaults
@@ -107,6 +114,7 @@ providers:
 | `providers.on_session_limit` | `sleep` | `sleep` (reset-aware wait) or `failover` (#200) |
 | `providers.accounts` | empty | per-provider credential-account pools, account names only (#203) |
 | `providers.account_rotation` | `round_robin` | `round_robin` or `least_recently_limited` (#203) |
+| `host_verification` | absent | explicit host-owned command lane; absent preserves legacy reviewer behavior |
 
 The `cleanup` block is **schema + defaults only** in this ticket; execution
 lands with the supervise-daemon ticket.
@@ -210,6 +218,20 @@ Environment overrides use the `AGENT_STACK_ADVERSARIAL_*` prefix: `ENABLED`,
 `ON_PASS_WITH_RISKS`, `FOCUS`, `COMMANDS`, `INCLUDE_EPIC`,
 `REQUIRE_BEFORE_FINAL_PR`, plus `FIX_LOOP_ENABLED`, `FIX_SEVERITIES`,
 `FIX_MAX_ITERATIONS`, `FIX_ON_PROVIDER_TIMEOUT`, and `FIX_REQUIRE_PASS`.
+
+## Host-owned verification lane
+
+`host_verification` is an explicit, top-level policy block shared by ordinary
+child pipeline reviews and final integrated-branch validation consumers. Each
+entry names a stable target and the project-owned command to run on the host.
+The verifier binds the commands to the selected source commit, keeps their raw
+logs private, and passes only generated bounded evidence to the reviewer. The
+block is validated when a policy file is loaded and again by the runner; an
+invalid block fails closed before its reviewer is invoked. An absent block
+leaves the existing read-only reviewer path unchanged. The `agent-stack
+validate-branch -host-verification <file.json>` flag supplies the same config
+for one-off validation. Its `-command` flag remains the reviewer command list
+and does not enable host execution.
 
 ## Authority semantics
 

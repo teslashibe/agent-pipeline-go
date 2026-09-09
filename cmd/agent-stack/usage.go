@@ -319,6 +319,7 @@ FLAGS:
   -issue                  issue ref owner/repo#number or number; repeatable
   -focus                  validation focus area; repeatable
   -command                validation command to run; repeatable
+  -host-verification      JSON file with explicit host-owned verification commands
   -provider               provider preset (codex recommended for PR Main Audit)
   -model                  validation model alias
   -effort                 validation reasoning effort

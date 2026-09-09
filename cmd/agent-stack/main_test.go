@@ -157,11 +157,13 @@ func withFakeCleanup(t *testing.T, fake cleanupService) {
 }
 
 type fakeBranchValidationService struct {
-	req pipeline.BranchValidationRequest
-	err error
+	req   pipeline.BranchValidationRequest
+	err   error
+	calls int
 }
 
 func (f *fakeBranchValidationService) Validate(_ context.Context, req pipeline.BranchValidationRequest) (*pipeline.BranchValidationReport, error) {
+	f.calls++
 	f.req = req
 	if f.err != nil {
 		return nil, f.err
@@ -231,6 +233,74 @@ func TestRunValidateBranchParsesFlagsAndWritesReport(t *testing.T) {
 	}
 	if got["verdict"] != pipeline.BranchValidationPass {
 		t.Fatalf("verdict = %#v", got["verdict"])
+	}
+}
+
+func TestRunValidateBranchLoadsHostVerificationJSONWithoutReinterpretingCommands(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "host-verification.json")
+	raw := `{"commands":[{"target":"unit","command":"go test ./...","timeout_seconds":120}],"timeout_seconds":900,"max_output_bytes":4096}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeBranchValidationService{}
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"validate-branch",
+		"--repo", "teslashibe/agent-pipeline-go",
+		"--repo-dir", "/tmp/checkout",
+		"--feature-branch", "feature/x",
+		"--issue", "90",
+		"--command", "reviewer suggestion",
+		"--host-verification", path,
+	}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} }, func(string) branchValidationService { return fake })
+	if code != 0 {
+		t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+	}
+	if fake.calls != 1 {
+		t.Fatalf("validator calls = %d, want 1", fake.calls)
+	}
+	if len(fake.req.Commands) != 1 || fake.req.Commands[0] != "reviewer suggestion" {
+		t.Fatalf("reviewer commands = %#v", fake.req.Commands)
+	}
+	config := fake.req.HostVerification
+	if config == nil || config.TimeoutSeconds != 900 || config.MaxOutputBytes != 4096 || len(config.Commands) != 1 {
+		t.Fatalf("host verification config = %#v", config)
+	}
+	if config.Commands[0].Target != "unit" || config.Commands[0].Command != "go test ./..." || config.Commands[0].TimeoutSeconds != 120 {
+		t.Fatalf("host verification command = %#v", config.Commands[0])
+	}
+}
+
+func TestRunValidateBranchRejectsInvalidHostVerificationBeforeValidator(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "unknown field", raw: `{"commands":[{"target":"unit","command":"true"}],"unexpected":true}`},
+		{name: "empty commands", raw: `{"commands":[]}`},
+		{name: "trailing content", raw: `{"commands":[{"target":"unit","command":"true"}]} {}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "host-verification.json")
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			fake := &fakeBranchValidationService{}
+			var stdout, stderr bytes.Buffer
+			code := run(context.Background(), []string{
+				"validate-branch", "--issue", "90", "--host-verification", path,
+			}, &stdout, &stderr, func(string) stackService { return &fakeStackService{} }, func(string) branchValidationService { return fake })
+			if code != 2 {
+				t.Fatalf("exit = %d stderr=%s", code, stderr.String())
+			}
+			if fake.calls != 0 {
+				t.Fatalf("validator calls = %d, want 0 for invalid config", fake.calls)
+			}
+			if !strings.Contains(stderr.String(), "host verification config") {
+				t.Fatalf("stderr = %s", stderr.String())
+			}
+		})
 	}
 }
 
