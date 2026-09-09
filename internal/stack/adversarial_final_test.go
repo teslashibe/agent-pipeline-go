@@ -2,9 +2,12 @@ package stack
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	pipeline "github.com/teslashibe/agent-pipeline-go"
 )
 
 type fakeAdversarialValidator struct {
@@ -24,6 +27,49 @@ func (f *fakeAdversarialValidator) Validate(_ context.Context, req BranchValidat
 type fakeAdversarialFixer struct {
 	calls    int
 	findings [][]IssueStackAdversarialFinding
+}
+
+type failingHostAdversarialValidator struct {
+	report *BranchValidationReport
+	err    error
+}
+
+func (f failingHostAdversarialValidator) Validate(context.Context, BranchValidationRequest) (*BranchValidationReport, error) {
+	return f.report, f.err
+}
+
+func TestAdversarialHostVerificationFailureIsHumanGateWithoutFix(t *testing.T) {
+	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	stack.Supervisor.Policy.HostVerification = &pipeline.HostVerificationConfig{
+		Commands: []pipeline.HostVerificationCommand{{Target: "backend", Command: "go test ./..."}},
+	}
+	stack.Supervisor.Policy.AdversarialFinal = SupervisorAdversarialFinalPolicy{
+		Enabled: true, FixLoop: pipeline.SupervisorAdversarialFixLoopPolicy{Enabled: true, MaxIterations: 3},
+	}
+	stack.Supervisor.Policy.Normalize()
+	verification := &pipeline.HostVerificationReport{
+		Status: pipeline.HostVerificationReportFailed, FailureReason: "backend command failed",
+	}
+	validator := failingHostAdversarialValidator{
+		report: &BranchValidationReport{Verdict: BranchValidationFail, FeatureSHA: "feature-sha", HostVerification: verification},
+		err:    &pipeline.HostVerificationError{Report: verification, Reason: "backend command failed"},
+	}
+	fixer := &fakeAdversarialFixer{}
+	fv := &IssueStackFinalValidation{Adversarial: &IssueStackAdversarialFinal{Status: IssueStackAdversarialPending}}
+	cleared, err := (IssueStackFinalValidationService{AdversarialValidator: validator, AdversarialFixer: fixer}).reconcileAdversarialFinal(context.Background(), stack, fv, now)
+	if !errors.Is(err, pipeline.ErrHostVerificationFailed) {
+		t.Fatalf("reconcileAdversarialFinal: got %v, want host execution error", err)
+	}
+	if cleared || fixer.calls != 0 {
+		t.Fatalf("cleared=%v fixer calls=%d, want blocked without fix", cleared, fixer.calls)
+	}
+	if fv.Adversarial.Status != IssueStackAdversarialHumanGate || fv.Adversarial.Verdict != "" || fv.Adversarial.HostVerification != verification {
+		t.Fatalf("adversarial state = %#v", fv.Adversarial)
+	}
+	if !strings.Contains(stack.BlockingReason, "backend command failed") {
+		t.Fatalf("blocking reason = %q", stack.BlockingReason)
+	}
 }
 
 func (f *fakeAdversarialFixer) Fix(_ context.Context, _ *IssueStack, findings []IssueStackAdversarialFinding, _ SupervisorAdversarialFinalPolicy) error {

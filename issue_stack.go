@@ -400,6 +400,7 @@ type IssueStackFinalValidation struct {
 	FinalPR               *IssueStackFinalPullRequest    `json:"final_pr,omitempty"`
 	Evidence              []IssueStackFinalEvidence      `json:"evidence,omitempty"`
 	Adversarial           *IssueStackAdversarialFinal    `json:"adversarial,omitempty"`
+	HostVerification      *HostVerificationReport        `json:"host_verification,omitempty"`
 }
 
 type IssueStackFinalReviewAttempt struct {
@@ -449,6 +450,7 @@ type IssueStackAdversarialFinal struct {
 	StartedAt         time.Time                       `json:"started_at,omitempty"`
 	FinishedAt        *time.Time                      `json:"finished_at,omitempty"`
 	UpdatedAt         time.Time                       `json:"updated_at,omitempty"`
+	HostVerification  *HostVerificationReport         `json:"host_verification,omitempty"`
 }
 
 type IssueStackAdversarialFinding struct {
@@ -463,11 +465,12 @@ type IssueStackAdversarialFinding struct {
 }
 
 type IssueStackFinalCodexReview struct {
-	Summary      string    `json:"summary,omitempty"`
-	Clean        bool      `json:"clean"`
-	RawOutput    string    `json:"raw_output,omitempty"`
-	ProviderUsed string    `json:"provider_used,omitempty"`
-	CompletedAt  time.Time `json:"completed_at,omitempty"`
+	Summary          string                  `json:"summary,omitempty"`
+	Clean            bool                    `json:"clean"`
+	RawOutput        string                  `json:"raw_output,omitempty"`
+	ProviderUsed     string                  `json:"provider_used,omitempty"`
+	HostVerification *HostVerificationReport `json:"host_verification,omitempty"`
+	CompletedAt      time.Time               `json:"completed_at,omitempty"`
 }
 
 type IssueStackFinalFinding struct {

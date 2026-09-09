@@ -447,6 +447,18 @@ func NormalizeHostVerificationConfig(config HostVerificationConfig) (HostVerific
 	return config, nil
 }
 
+// HostVerificationConfigSHA256 returns the digest of the normalized host
+// verification contract. The digest covers the complete effective config,
+// including defaulted timeouts and output bounds, so a changed policy cannot
+// reuse evidence captured under a different command contract.
+func HostVerificationConfigSHA256(config HostVerificationConfig) (string, error) {
+	normalized, err := NormalizeHostVerificationConfig(config)
+	if err != nil {
+		return "", err
+	}
+	return hostVerificationConfigHash(normalized), nil
+}
+
 func hostVerificationTimeoutTooLarge(seconds int) bool {
 	return seconds > int(maxHostVerificationTimeout/time.Second)
 }
@@ -563,6 +575,13 @@ func formatHostVerificationEvidence(report *HostVerificationReport) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+// FormatHostVerificationEvidence formats generated host evidence for a
+// read-only reviewer prompt. It includes source and digest/status metadata but
+// never includes command output or private artifact contents.
+func FormatHostVerificationEvidence(report *HostVerificationReport) string {
+	return formatHostVerificationEvidence(report)
 }
 
 type hostVerificationLogWriter struct {

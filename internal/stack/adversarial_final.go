@@ -80,7 +80,15 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 	adv.ConfigFingerprint = adversarialFinalConfigFingerprint(policy)
 	applyAcceptedAdversarialResiduals(adv)
 	if adversarialReportCleared(adv) {
-		return true, nil
+		if adversarialHostVerificationCacheValid(ctx, stack, adv) {
+			return true, nil
+		}
+		// A prior PASS cannot satisfy a newly enabled or changed host contract.
+		// Re-enter the audit path so the host owns fresh evidence for this exact
+		// source/config pair.
+		adv.Status = pipeline.IssueStackAdversarialPending
+		adv.Verdict = ""
+		adv.UpdatedAt = now
 	}
 
 	// A failed/risky audit is fixed on the next supervisor action. One fix is
@@ -177,10 +185,20 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 	report, err := validator.Validate(ctx, BranchValidationRequest{
 		RepoDir: s.RepoDir, Repo: stack.Repo, FeatureRef: stack.FeatureBranch, BaseRef: stack.BaseBranch,
 		Issues: issues, FocusAreas: policy.Focus, Commands: policy.Commands, Provider: Provider(policy.Provider),
-		Model: policy.Model, Effort: policy.Effort, StageTimeout: time.Duration(policy.TimeoutSeconds) * time.Second,
+		HostVerification: stack.Supervisor.Policy.HostVerification,
+		Model:            policy.Model, Effort: policy.Effort, StageTimeout: time.Duration(policy.TimeoutSeconds) * time.Second,
 		ReportID: fmt.Sprintf("%s-adversarial-%d", stack.StackID, adv.Iteration),
 	})
 	if err != nil {
+		var hostErr *pipeline.HostVerificationError
+		if errors.As(err, &hostErr) {
+			verification := hostErr.Report
+			if report != nil && verification == nil {
+				verification = report.HostVerification
+			}
+			blockAdversarialHostVerification(stack, adv, verification, err, now)
+			return false, err
+		}
 		if (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) && policy.FixLoop.OnProviderTimeout == pipeline.SupervisorAdversarialTimeoutResume {
 			adv.Status = pipeline.IssueStackAdversarialPending
 			adv.UpdatedAt = now
@@ -189,9 +207,19 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 		}
 		return false, err
 	}
+	if report == nil {
+		blockAdversarialHostVerification(stack, adv, nil, errors.New("adversarial validator returned no report"), now)
+		return false, nil
+	}
+	if stack.Supervisor.Policy.HostVerification != nil && !adversarialHostVerificationCacheValid(ctx, stack, &pipeline.IssueStackAdversarialFinal{FeatureSHA: report.FeatureSHA, HostVerification: report.HostVerification}) {
+		hostErr := finalHostVerificationError(report.HostVerification, "adversarial reviewer returned missing or stale host evidence")
+		blockAdversarialHostVerification(stack, adv, report.HostVerification, hostErr, now)
+		return false, hostErr
+	}
 	finished := now
 	adv.Verdict, adv.Summary, adv.ReportID, adv.FeatureSHA, adv.BaseSHA = report.Verdict, report.Summary, report.ReportID, report.FeatureSHA, report.BaseSHA
 	adv.Issues, adv.Commands, adv.ACChecklist = report.Issues, report.Commands, report.ACChecklist
+	adv.HostVerification = report.HostVerification
 	adv.Provider, adv.Model, adv.Effort = report.ProviderUsed, report.ModelUsed, report.EffortUsed
 	adv.Findings = mergeAdversarialFindings(adv, report.Findings)
 	adv.FinishedAt, adv.UpdatedAt = &finished, now

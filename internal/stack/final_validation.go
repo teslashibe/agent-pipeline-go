@@ -101,8 +101,22 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	backfillAcceptedResidualSignatures(fv)
 	s.resolveCompletedFinalFindings(stack, fv, now)
 	applyAcceptedIssueStackResidualRisks(fv, now)
-	if fv.Phase == IssueStackFinalPhaseBlocked && (stack.Supervisor.Policy.StrictScope || finalValidationHasBlockingHumanFindings(fv)) {
-		return nil
+	if fv.Phase == IssueStackFinalPhaseBlocked {
+		// A failed host command is a persisted execution gate. Keep an
+		// unchanged failure blocked instead of re-running a potentially
+		// destructive project setup on every daemon tick; source/config changes
+		// or explicit recovery make the lane eligible again.
+		if stack.Supervisor.Policy.HostVerification != nil && fv.HostVerification != nil && !fv.HostVerification.Valid {
+			if currentHead, headErr := s.finalHead(ctx); headErr == nil && finalHostVerificationBlockUnchanged(ctx, stack, fv.HostVerification, currentHead) {
+				return nil
+			}
+		}
+		if (stack.Supervisor.Policy.StrictScope || finalValidationHasBlockingHumanFindings(fv)) && finalHostVerificationCacheValid(ctx, stack, fv.HostVerification, "") {
+			return nil
+		}
+	}
+	if fv.FinalPR != nil && fv.FinalPR.Ready && !finalHostVerificationCacheValid(ctx, stack, fv.HostVerification, revision.FeatureSHA) {
+		invalidateFinalValidationEvidence(stack, fv, revision, now)
 	}
 	if fv.FinalPR != nil && fv.FinalPR.Number > 0 && fv.FinalPR.Ready {
 		if err := s.verifyFinalPRMergeability(ctx, stack, fv.FinalPR, revision, now); err != nil {
@@ -154,11 +168,31 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 	}
 	review := fv.Codex
 	var findings []IssueStackFinalFinding
-	cached := head != "" && head == fv.ReviewedHead && revision.BaseSHA == fv.ReviewedBase && revision.FeatureSHA == fv.ReviewedHead && review != nil && review.Clean && !fv.EvidenceStale && !fv.RepairPending && !finalValidationHasBlockingHumanFindings(fv) && !finalValidationHasOpenConcreteFindings(fv)
+	cached := head != "" && head == fv.ReviewedHead && revision.BaseSHA == fv.ReviewedBase && revision.FeatureSHA == fv.ReviewedHead && review != nil && review.Clean && !fv.EvidenceStale && !fv.RepairPending && !finalValidationHasBlockingHumanFindings(fv) && !finalValidationHasOpenConcreteFindings(fv) && finalHostVerificationCacheValid(ctx, stack, fv.HostVerification, head)
 	if !cached {
+		var hostVerification *pipeline.HostVerificationReport
+		if stack.Supervisor.Policy.HostVerification != nil {
+			hostVerification, err = runFinalHostVerification(ctx, stack, s.RepoDir, head)
+			fv.HostVerification = hostVerification
+			if err != nil {
+				return s.blockFinalHostVerification(stack, fv, report, hostVerification, err, now)
+			}
+			if err := s.persistFinalState(stack); err != nil {
+				return err
+			}
+		}
 		review, findings, err = s.reviewFinalBranch(ctx, stack, qaSummary, now)
 		if err != nil {
 			return err
+		}
+		if hostVerification != nil {
+			if err := pipeline.CheckHostVerificationFreshness(ctx, hostVerification); err != nil {
+				invalidateFinalHostVerification(hostVerification, err.Error())
+				return s.blockFinalHostVerification(stack, fv, report, hostVerification, err, now)
+			}
+			if review != nil {
+				review.HostVerification = hostVerification
+			}
 		}
 		after, headErr := s.finalHead(ctx)
 		if headErr != nil {
@@ -250,6 +284,10 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 		applyFinalValidationPhase(stack, now)
 		cleared, err := s.reconcileAdversarialFinal(ctx, stack, fv, now)
 		if err != nil {
+			var hostErr *pipeline.HostVerificationError
+			if errors.As(err, &hostErr) {
+				return s.blockFinalHostVerification(stack, fv, report, hostErr.Report, err, now)
+			}
 			return err
 		}
 		expectedAdversarialConfig := adversarialFinalConfigFingerprint(stack.Supervisor.Policy.AdversarialFinal)
@@ -966,7 +1004,32 @@ func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, 
 		appendCandidate(Provider(fo))
 	}
 
+	var hostVerification *pipeline.HostVerificationReport
+	if stack.Supervisor.Policy.HostVerification != nil {
+		// ReconcileFinalValidation normally runs this lane before invoking the
+		// reviewer and leaves the report on FinalValidation. Direct callers of
+		// this reviewer still get the same source-bound gate, without a second
+		// execution when the service already captured evidence for this attempt.
+		if stack.FinalValidation != nil {
+			hostVerification = stack.FinalValidation.HostVerification
+		}
+		if !finalHostVerificationCacheValid(ctx, stack, hostVerification, "") {
+			head, headErr := runFinalGitOutput(ctx, firstNonEmptyIntake(r.RepoDir, "."), "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+			if headErr != nil {
+				return nil, nil, finalHostVerificationError(hostVerification, fmt.Sprintf("resolve final review HEAD: %v", headErr))
+			}
+			hostVerification, headErr = runFinalHostVerification(ctx, stack, firstNonEmptyIntake(r.RepoDir, "."), strings.TrimSpace(head))
+			if headErr != nil {
+				return nil, nil, headErr
+			}
+		}
+	}
+
 	prompt := buildIssueStackFinalReviewPrompt(stack, qa)
+	if hostVerification != nil {
+		prompt += "\nHost-owned verification has already executed the explicit project commands on the exact checkout. Do not execute compiler, test, migration, or network commands in read-only review; assess the generated statuses and digests below.\n"
+		prompt += pipeline.FormatHostVerificationEvidence(hostVerification)
+	}
 	var lastErr error
 	for i, candidate := range candidates {
 		cfg := PipelineConfig{Provider: candidate, Repo: stack.Repo, BaseBranch: stack.FeatureBranch, RepoDir: firstNonEmptyIntake(r.RepoDir, "."), PlanModel: model, Effort: policy.Effort, StageTimeout: timeout}
@@ -991,8 +1054,15 @@ func (r ProviderIssueStackFinalReviewer) ReviewFinalBranch(ctx context.Context, 
 		if err != nil {
 			return nil, nil, err
 		}
+		if hostVerification != nil {
+			if freshnessErr := pipeline.CheckHostVerificationFreshness(ctx, hostVerification); freshnessErr != nil {
+				invalidateFinalHostVerification(hostVerification, freshnessErr.Error())
+				return nil, nil, finalHostVerificationError(hostVerification, freshnessErr.Error())
+			}
+		}
 		parsed.RawOutput = raw
 		parsed.ProviderUsed = string(candidate)
+		parsed.HostVerification = hostVerification
 		return parsed, findings, nil
 	}
 	if lastErr == nil {
@@ -1409,6 +1479,11 @@ func RenderIssueStackFinalPRBody(stack *IssueStack) string {
 		}
 		if fv.Codex != nil {
 			fmt.Fprintf(&b, "- Codex final validation: clean=%v; %s\n", fv.Codex.Clean, fv.Codex.Summary)
+		}
+		if verification := fv.HostVerification; verification != nil {
+			fmt.Fprintf(&b, "- Host verification: status=%s valid=%v source=%s commit=%s tree=%s config_sha256=%s command_set_sha256=%s log_sha256=%s\n",
+				verification.Status, verification.Valid, verification.SourceRef, verification.CommitSHA, verification.TreeSHA,
+				verification.ConfigSHA256, verification.CommandSetSHA256, verification.LogSHA256)
 		}
 		if fv.Adversarial != nil {
 			fmt.Fprintf(&b, "- Adversarial final: verdict=%s; provider=%s; model=%s; %s\n", fv.Adversarial.Verdict, fv.Adversarial.Provider, fv.Adversarial.Model, fv.Adversarial.Summary)

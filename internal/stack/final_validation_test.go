@@ -3,10 +3,15 @@ package stack
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	pipeline "github.com/teslashibe/agent-pipeline-go"
 )
 
 func TestIssueStackReadyForFinalValidationRequiresCompletedMergedFeatureBranch(t *testing.T) {
@@ -229,6 +234,84 @@ func TestIssueStackFinalValidationAppendInvalidatesReadinessWithoutDroppingAudit
 	}
 	if !result.State.FinalValidation.EvidenceStale || result.State.FinalValidation.FinalPR.Ready {
 		t.Fatalf("final evidence after follow-up append = %#v", result.State.FinalValidation)
+	}
+}
+
+func TestFinalValidationHostVerificationFeedsReviewerAndPersistsEvidence(t *testing.T) {
+	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	repoDir, commit, tree := newFinalHostVerificationRepo(t, stack.FeatureBranch)
+	config := pipeline.HostVerificationConfig{Commands: []pipeline.HostVerificationCommand{{Target: "backend", Command: "go test ./..."}}}
+	configSHA, err := pipeline.HostVerificationConfigSHA256(config)
+	if err != nil {
+		t.Fatalf("config digest: %v", err)
+	}
+	runnerCalls := 0
+	failHost := false
+	originalRunner := pipeline.RunHostVerificationFunc
+	pipeline.RunHostVerificationFunc = func(_ context.Context, req pipeline.HostVerificationRequest) (*pipeline.HostVerificationReport, error) {
+		runnerCalls++
+		if req.RepoDir != repoDir || req.SourceRef != stack.FeatureBranch || req.ExpectedCommit != commit {
+			t.Fatalf("host request = %#v", req)
+		}
+		if failHost {
+			return &pipeline.HostVerificationReport{Status: pipeline.HostVerificationReportFailed, RepoDir: repoDir, SourceRef: stack.FeatureBranch, CommitSHA: commit, TreeSHA: tree, HeadRef: stack.FeatureBranch, ConfigSHA256: configSHA, FailureReason: "fixture command failed"}, nil
+		}
+		return &pipeline.HostVerificationReport{
+			Status: pipeline.HostVerificationReportPassed, Valid: true, RepoDir: repoDir, SourceRef: stack.FeatureBranch,
+			CommitSHA: commit, TreeSHA: tree, HeadRef: stack.FeatureBranch, FinalCommitSHA: commit, FinalTreeSHA: tree,
+			FinalHeadRef: stack.FeatureBranch, ConfigSHA256: configSHA, CommandSetSHA256: "command-set", LogSHA256: "log",
+			Commands: []pipeline.HostVerificationCommandResult{{Target: "backend", Command: "go test ./...", Status: pipeline.HostVerificationCommandPassed, ExitCode: 0}},
+		}, nil
+	}
+	defer func() { pipeline.RunHostVerificationFunc = originalRunner }()
+	stack.Supervisor.Policy.HostVerification = &config
+	reviewer := &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}}
+	gh := &fakeFinalValidationGitHub{prEvidence: &IssueStackPREvidence{BaseBranch: stack.BaseBranch, HeadBranch: stack.FeatureBranch, BaseSHA: "base-fixture", HeadSHA: commit, MergeStateStatus: "CLEAN"}}
+	service := IssueStackFinalValidationService{
+		RepoDir: repoDir, HeadResolver: func(context.Context, string) (string, error) { return commit, nil },
+		QARunner: &fakeFinalQARunner{}, Reviewer: reviewer, GitHub: gh,
+		BranchPreparer: &fakeFinalBranchPreparer{},
+		FinalMainGate:  &fakeFinalMainGate{revisions: []FinalMainRevision{{BaseSHA: "base-fixture", FeatureSHA: commit}}},
+	}
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
+		t.Fatalf("ReconcileFinalValidation: %v", err)
+	}
+	if runnerCalls != 1 || reviewer.calls != 1 {
+		t.Fatalf("host runner calls=%d reviewer calls=%d, want one each", runnerCalls, reviewer.calls)
+	}
+	if stack.FinalValidation == nil || stack.FinalValidation.HostVerification == nil || stack.FinalValidation.Codex == nil || stack.FinalValidation.Codex.HostVerification == nil {
+		t.Fatalf("final host evidence was not attached: %#v", stack.FinalValidation)
+	}
+	body := stack.FinalValidation.FinalPR.Body
+	for _, want := range []string{"Host verification", commit, tree, configSHA, "log"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("final PR body missing %q:\n%s", want, body)
+		}
+	}
+
+	config.TimeoutSeconds = 601
+	configSHA, _ = pipeline.HostVerificationConfigSHA256(config)
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("changed config revalidation: %v", err)
+	}
+	if runnerCalls != 2 || reviewer.calls != 2 {
+		t.Fatalf("changed config reused ready evidence: host=%d review=%d", runnerCalls, reviewer.calls)
+	}
+	failHost = true
+	config.TimeoutSeconds = 602
+	configSHA, _ = pipeline.HostVerificationConfigSHA256(config)
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now.Add(2*time.Minute)); !errors.Is(err, pipeline.ErrHostVerificationFailed) {
+		t.Fatalf("failed host gate: %v", err)
+	}
+	if stack.FinalValidation.FinalPR.Ready || runnerCalls != 3 || reviewer.calls != 2 || len(gh.createdIssues) != 0 {
+		t.Fatal("failed host lane must invalidate ready without reviewing or creating tickets")
+	}
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if runnerCalls != 3 {
+		t.Fatal("unchanged failed host gate was automatically rerun")
 	}
 }
 
@@ -517,6 +600,31 @@ func finalValidationReadyStack(t *testing.T, now time.Time) *IssueStack {
 	completeStackNode(t, stack, "teslashibe/agent-pipeline-go#88", 10, stack.FeatureBranch, now)
 	completeStackNode(t, stack, "teslashibe/agent-pipeline-go#89", 11, stack.FeatureBranch, now)
 	return stack
+}
+
+func newFinalHostVerificationRepo(t *testing.T, branch string) (string, string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	run := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		} else {
+			return strings.TrimSpace(string(out))
+		}
+		return ""
+	}
+	run("init", "--quiet")
+	run("config", "user.email", "host-verification-test@example.invalid")
+	run("config", "user.name", "host-verification-test")
+	os.WriteFile(filepath.Join(dir, "README"), []byte("host verification fixture\n"), 0o600)
+	run("add", "README")
+	run("commit", "--quiet", "-m", "fixture")
+	run("checkout", "--quiet", "-b", branch)
+	commit := run("rev-parse", "HEAD")
+	tree := run("rev-parse", "HEAD^{tree}")
+	return dir, commit, tree
 }
 
 func completeStackNode(t *testing.T, stack *IssueStack, nodeID string, pr int, branch string, now time.Time) {
