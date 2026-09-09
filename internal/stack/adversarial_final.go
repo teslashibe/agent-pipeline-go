@@ -183,8 +183,9 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 	adv.Provider, adv.Model, adv.Effort = policy.Provider, policy.Model, policy.Effort
 	stack.AppendAudit(IssueStackAuditAdversarialFinal, "", "", adv.Status, fmt.Sprintf("started adversarial audit iteration %d provider=%s model=%s", adv.Iteration, policy.Provider, policy.Model), now)
 	report, err := validator.Validate(ctx, BranchValidationRequest{
-		RepoDir: s.RepoDir, Repo: stack.Repo, FeatureRef: stack.FeatureBranch, BaseRef: stack.BaseBranch,
-		Issues: issues, FocusAreas: policy.Focus, Commands: policy.Commands, Provider: Provider(policy.Provider),
+		RepoDir: s.RepoDir, Repo: stack.Repo, FeatureRef: stack.FeatureBranch,
+		BaseRef: firstNonEmptyIntake(fv.ReviewedBase, "refs/remotes/origin/"+stack.BaseBranch),
+		Issues:  issues, FocusAreas: policy.Focus, Commands: policy.Commands, Provider: Provider(policy.Provider),
 		HostVerification: stack.Supervisor.Policy.HostVerification,
 		Model:            policy.Model, Effort: policy.Effort, StageTimeout: time.Duration(policy.TimeoutSeconds) * time.Second,
 		ReportID: fmt.Sprintf("%s-adversarial-%d", stack.StackID, adv.Iteration),

@@ -6,7 +6,8 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/agent-slack-server ./cmd/agent-slack-server \
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/agent-stack ./cmd/agent-stack \
+	&& CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/agent-slack-server ./cmd/agent-slack-server \
 	&& CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/agent-mcp ./cmd/agent-mcp \
 	&& CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/agent-mcp-worker ./cmd/agent-mcp-worker \
 	&& CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/agent-dashboard ./cmd/agent-dashboard
@@ -26,6 +27,7 @@ RUN apt-get update \
 	&& rm -rf /var/lib/apt/lists/* /root/.npm
 
 COPY --from=build /out/agent-slack-server /usr/local/bin/agent-slack-server
+COPY --from=build /out/agent-stack /usr/local/bin/agent-stack
 COPY --from=build /out/agent-mcp /usr/local/bin/agent-mcp
 COPY --from=build /out/agent-mcp-worker /usr/local/bin/agent-mcp-worker
 COPY --from=build /out/agent-dashboard /usr/local/bin/agent-dashboard

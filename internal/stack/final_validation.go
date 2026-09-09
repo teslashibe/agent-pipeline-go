@@ -1160,6 +1160,7 @@ func buildIssueStackFinalReviewPrompt(stack *IssueStack, qa QARuntimeGateSummary
 	}
 
 	fmt.Fprintf(&b, "Repository: %s\nBase branch: %s\nFeature branch: %s\nStack ID: %s\n\n", stack.Repo, stack.BaseBranch, stack.FeatureBranch, stack.StackID)
+	fmt.Fprintf(&b, "Compare against the freshly fetched refs/remotes/origin/%s, not the potentially stale local base branch.\n", stack.BaseBranch)
 	b.WriteString("Child issues and merged PRs:\n")
 	for _, node := range stack.Nodes {
 		fmt.Fprintf(&b, "- %s status=%s merged=%v pr=%d branch=%s finding=%s\n", node.IssueRef, node.Status, node.Merged, node.PRNumber, node.MergedBranch, node.FinalFindingID)

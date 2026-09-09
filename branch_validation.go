@@ -169,7 +169,11 @@ func (s BranchValidationService) Validate(ctx context.Context, req BranchValidat
 	if baseRef != "" {
 		if strings.EqualFold(featureRef, baseRef) {
 			baseSHA = featureSHA
-		} else if resolved, resolveErr := resolver.ResolveRef(ctx, repoDir, baseRef); resolveErr == nil {
+		} else {
+			resolved, resolveErr := resolver.ResolveRef(ctx, repoDir, baseRef)
+			if resolveErr != nil || strings.TrimSpace(resolved) == "" {
+				return nil, fmt.Errorf("branch validation: cannot resolve comparison base %q: %v", baseRef, resolveErr)
+			}
 			baseSHA = strings.TrimSpace(resolved)
 		}
 	}

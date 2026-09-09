@@ -77,6 +77,20 @@ not add a general workflow engine or automatically broaden tickets.
 6. **Reduce avoidable model overhead.** Measure supported minimal context configuration before changing defaults. The one-word authentication smoke consumed 15,319 input tokens (12,160 cached) and included unrelated tool catalog context.
 7. **Make cross-repository handoff explicit.** Record the reviewed library release and immutable revision as a dependency before starting the consuming stack. Release publication and final merge were operator steps in this run; they are not yet a single unattended pipeline contract.
 
+## Solo release review — 2026-09-08
+
+A subsequent solo forensic review found and fixed three release blockers: the
+adversarial request could resolve a stale local base after remote-base integration;
+an explicit comparison base resolution failure could be silently ignored; and the
+container omitted the primary `agent-stack` CLI. Adversarial review now uses the
+validated immutable base, unresolved comparison bases fail closed, and the image
+includes and smoke-checks the CLI. Regression tests cover the first two cases.
+
+Full tests, race tests, build, vet, and the Linux amd64 container build and smoke
+passed locally. GitHub Actions returned `startup_failure` without jobs, so these
+results are local verification, not successful remote CI. No live provider run
+or production deployment was performed as part of this release review.
+
 ## Research harness lessons
 
 Codex exec JSON in CLI 0.153.4 lost native openPage action metadata. A narrow native app-server adapter preserved search/open results without building another agent loop. Capability probes must exercise the actual transport. Structured output schemas must agree with deterministic validators, including unknown values and enum vocabulary. Search snippets do not prove a page was opened; company-hosted regulatory disclosures do not constitute independent editorial corroboration. Process cancellation tests need separate bounded startup and shutdown allowances under host load.

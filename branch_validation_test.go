@@ -333,7 +333,7 @@ func TestBranchValidationHostFailureIsTypedAndHasNoSyntheticFinding(t *testing.T
 		GitHub: &fakeBranchValidationGitHub{issues: map[string]*Issue{
 			"teslashibe/agent-pipeline-go#86": {Number: 86, Title: "x", Body: ""},
 		}},
-		Resolver: fakeBranchValidationResolver{shas: map[string]string{"feature/x": "featuresha000"}},
+		Resolver: fakeBranchValidationResolver{shas: map[string]string{"feature/x": "featuresha000", "main": "basesha000"}},
 		Store:    store,
 	}
 	report, err := svc.Validate(context.Background(), BranchValidationRequest{
@@ -399,5 +399,13 @@ PASS WITH RISKS
 	}
 	if len(report.Findings) != 1 || report.Findings[0].Risk != "commands could not execute in read-only sandbox" {
 		t.Fatalf("findings = %#v", report.Findings)
+	}
+}
+
+func TestBranchValidationRejectsUnresolvableComparisonBase(t *testing.T) {
+	service := BranchValidationService{Resolver: fakeBranchValidationResolver{shas: map[string]string{"feature/x": "head"}}}
+	_, err := service.Validate(context.Background(), BranchValidationRequest{Repo: "owner/repo", FeatureRef: "feature/x", BaseRef: "missing", Issues: []string{"1"}})
+	if err == nil || !strings.Contains(err.Error(), "cannot resolve comparison base") {
+		t.Fatalf("expected base resolution failure, got %v", err)
 	}
 }

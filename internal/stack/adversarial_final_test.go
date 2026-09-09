@@ -246,3 +246,28 @@ func auditContains(stack *IssueStack, action, text string) bool {
 	}
 	return false
 }
+
+func TestAdversarialReviewUsesValidatedBaseWhenLocalMainIsStale(t *testing.T) {
+	repo, stack := setupFinalMainGateRepo(t)
+	oldBase := finalGateGit(t, repo, "rev-parse", "main")
+	advanceBaseBranch(t, repo)
+	revision, err := (GitFinalMainFreshnessGate{}).EnsureCurrentBase(context.Background(), stack, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalGateGit(t, repo, "update-ref", "refs/heads/main", oldBase)
+	stack.Supervisor.Policy.AdversarialFinal.Enabled = true
+	stack.Supervisor.Policy.Normalize()
+	validator := &fakeAdversarialValidator{reports: []*BranchValidationReport{{Verdict: BranchValidationPass, FeatureSHA: revision.FeatureSHA, BaseSHA: revision.BaseSHA}}}
+	fv := &IssueStackFinalValidation{ReviewedHead: revision.FeatureSHA, ReviewedBase: revision.BaseSHA}
+	cleared, err := (IssueStackFinalValidationService{RepoDir: repo, AdversarialValidator: validator}).reconcileAdversarialFinal(context.Background(), stack, fv, time.Now())
+	if err != nil || !cleared {
+		t.Fatalf("review: cleared=%v err=%v", cleared, err)
+	}
+	if len(validator.requests) != 1 || validator.requests[0].BaseRef != revision.BaseSHA {
+		t.Fatalf("review did not pin validated remote base: %#v", validator.requests)
+	}
+	if finalGateGit(t, repo, "rev-parse", validator.requests[0].BaseRef) == oldBase {
+		t.Fatal("review resolved stale local main")
+	}
+}
