@@ -32,17 +32,43 @@ GitHub Actions could not start because the account was locked for billing. Local
 
 The pilot required operator recovery while these defects were found and repaired. It therefore demonstrates supervised completion, not reliable unattended execution.
 
-## Next improvements, ordered by operational value
+## Follow-up reliability change and remaining work
+
+The follow-up reliability change addresses three parts of this list: current-main
+validation, explicit host verification, and Git ownership in ordinary code/fix
+stages. It does not make the pilot retrospectively unattended or change the
+production rollout status above.
+
+The final gate refreshes the remote base and feature, integrates a conflict-free
+base without discarding local work, and binds readiness to both commits. Conflicts
+and duplicate migration versions require a scoped recovery. Final GitHub evidence
+must match those commits; unknown mergeability receives bounded retries. Final
+merge remains an operator action.
+
+Host verification is opt-in and executes explicit project-owned commands before
+read-only review. Each target receives a private scratch directory; the project's
+script owns database creation, migration, and cleanup. This supplies a place to
+implement the per-package isolation learned during the pilot, not automatic
+database provisioning. Command deadlines, bounded private logs, and source/config
+digests make verification inspectable. A failed or stale host check blocks review;
+it is not successful remote CI or a new product requirement.
+
+With auto-commit enabled, ordinary code and fix workers now edit and test while
+the host commits and pushes. Existing worker-owned Git remains available when
+auto-commit is disabled.
+
+The remaining items below include executable account/tool preflight, total run
+budgets, immutable ticket contracts, child recovery, execution attestation, and
+cross-repository release coordination. Those are separate work; this change does
+not add a general workflow engine or automatically broaden tickets.
 
 1. **Make preflight executable.** Probe the selected account/model/effort, the exact native tool transport, actual sandbox cache writes, database isolation, and CI availability. Create and migrate separate databases for independent test packages; sharing a disposable container still allowed queued-fixture interference. Checking configuration text or generic model access missed real failures here.
-2. **Separate verification from read-only review.** Run bounded checks in a writable host job tied to the exact commit; supply command, exit status, output digest and source revision to reviewers. A read-only cache error must not be confused with a product defect or successful validation.
-3. **Bound total work.** Add a cumulative deadline and usage budget across workers, reviews, fixes and operators. Limit concurrent heavy checks on the host and record queue time separately. Per-stage limits alone do not bound the whole run.
-4. **Freeze the entire ticket contract once.** Hash issue body, comments and epic constraints at submission, use that snapshot throughout, and require explicit audited amendments. Exact checkbox matching needs relevant code evidence to prevent reviewers attaching scope expansion to a valid criterion.
-5. **Finish recovery and Git ownership.** Apply host-owned commits consistently to ordinary coding/fix stages when auto-commit is enabled. Make refresh_stale_branch actually update a clean child safely. Provide an audited evidence-and-revalidate action for exhausted child review, equivalent in spirit to repair-final.
-6. **Attest execution.** Bind results to source commit, binary hash, model/effort and nonsecret account-profile identity. The Go build stamp reported the primary checkout rather than the linked build source; this run used a separate build manifest.
-7. **Reduce avoidable model overhead.** Measure supported minimal context configuration before changing defaults. The one-word authentication smoke consumed 15,319 input tokens (12,160 cached) and included unrelated tool catalog context.
-8. **Validate against current main before completion.** Track the base revision and final PR mergeability, then bound conflict resolution and revalidation. This pilot finished its feature reviews on an older base and opened a conflicting final PR, requiring operator integration. Migration-number collisions and new auth contracts were missed by the old-base checks.
-9. **Make cross-repository handoff explicit.** Record the reviewed library release and immutable revision as a dependency before starting the consuming stack. Release publication and final merge were operator steps in this run; they are not yet a single unattended pipeline contract.
+2. **Bound total work.** Add a cumulative deadline and usage budget across workers, reviews, fixes and operators. Limit concurrent heavy checks on the host and record queue time separately. Per-stage limits alone do not bound the whole run.
+3. **Freeze the entire ticket contract once.** Hash issue body, comments and epic constraints at submission, use that snapshot throughout, and require explicit audited amendments. Exact checkbox matching needs relevant code evidence to prevent reviewers attaching scope expansion to a valid criterion.
+4. **Finish child recovery.** Make refresh_stale_branch actually update a clean child safely. Provide an audited evidence-and-revalidate action for exhausted child review, equivalent in spirit to repair-final.
+5. **Attest execution.** Bind results to source commit, binary hash, model/effort and nonsecret account-profile identity. The Go build stamp reported the primary checkout rather than the linked build source; this run used a separate build manifest.
+6. **Reduce avoidable model overhead.** Measure supported minimal context configuration before changing defaults. The one-word authentication smoke consumed 15,319 input tokens (12,160 cached) and included unrelated tool catalog context.
+7. **Make cross-repository handoff explicit.** Record the reviewed library release and immutable revision as a dependency before starting the consuming stack. Release publication and final merge were operator steps in this run; they are not yet a single unattended pipeline contract.
 
 ## Research harness lessons
 
