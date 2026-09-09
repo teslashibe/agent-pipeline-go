@@ -91,6 +91,7 @@ only the numbered build specs and the product spec are historical.)
   [`specs/`](./specs/README.md) — the original multi-surface GitHub-issue build
   specs, kept separate from the living per-subsystem specs in the same directory.
 - [`product-spec.md`](./product-spec.md) — the original product spec.
+- [`prospecting-pipeline-audit.md`](./prospecting-pipeline-audit.md) — September 2026 pilot outcomes, shipped reliability fixes, retained validation evidence, and remaining operational improvements.
 
 ## Deferred Slack / optional MCP notes
 
