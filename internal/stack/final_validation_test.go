@@ -152,6 +152,77 @@ func TestFinalValidationCleanOpensFinalPRWithEvidence(t *testing.T) {
 	}
 }
 
+func TestFinalValidationDraftPRRequiresCleanPostReadyEvidence(t *testing.T) {
+	now := time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	gh := &fakeFinalValidationGitHub{prEvidenceSequence: []*IssueStackPREvidence{
+		finalPRMergeabilityEvidence("DRAFT", true),
+		finalPRMergeabilityEvidence("CLEAN", false),
+	}}
+	service := IssueStackFinalValidationService{
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{},
+		Reviewer:     &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}},
+		GitHub:       gh, FinalMainGate: &fakeFinalMainGate{},
+	}
+
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
+		t.Fatalf("ReconcileFinalValidation: %v", err)
+	}
+	if len(gh.openedPRs) != 1 || len(gh.readyPRs) != 1 {
+		t.Fatalf("openedPRs=%d readyPRs=%v, want one draft and one transition", len(gh.openedPRs), gh.readyPRs)
+	}
+	if stack.FinalValidation == nil || stack.FinalValidation.FinalPR == nil || !stack.FinalValidation.FinalPR.Ready || stack.FinalValidation.FinalPR.IsDraft {
+		t.Fatalf("final validation = %#v, want clean non-draft ready PR", stack.FinalValidation)
+	}
+	if stack.Status != IssueStackStatusCompleted {
+		t.Fatalf("stack status = %s, want completed after CLEAN post-ready evidence", stack.Status)
+	}
+}
+
+func TestFinalValidationPostReadyUnknownDoesNotRepeatReadyPR(t *testing.T) {
+	now := time.Date(2026, 7, 15, 13, 0, 0, 0, time.UTC)
+	stack := finalValidationReadyStack(t, now)
+	store := newMemoryIssueStackStore(stack)
+	gh := &fakeFinalValidationGitHub{prEvidenceSequence: []*IssueStackPREvidence{
+		finalPRMergeabilityEvidence("DRAFT", true),
+		finalPRMergeabilityEvidence("UNKNOWN", false),
+		finalPRMergeabilityEvidence("CLEAN", false),
+	}}
+	service := IssueStackFinalValidationService{
+		HeadResolver: func(context.Context, string) (string, error) { return "fixture-head", nil },
+		QARunner:     &fakeFinalQARunner{},
+		Reviewer:     &fakeFinalReviewer{reviews: []fakeFinalReview{{review: &IssueStackFinalCodexReview{Clean: true, Summary: "ready", CompletedAt: now}}}},
+		GitHub:       gh, FinalMainGate: &fakeFinalMainGate{}, Store: store,
+	}
+
+	if err := service.ReconcileFinalValidation(context.Background(), stack, &SupervisorReport{}, now); err != nil {
+		t.Fatalf("first ReconcileFinalValidation: %v", err)
+	}
+	if stack.FinalValidation == nil || stack.FinalValidation.FinalPR == nil || stack.FinalValidation.FinalPR.Ready {
+		t.Fatalf("first final validation = %#v, want pending after UNKNOWN", stack.FinalValidation)
+	}
+	if stack.Status == IssueStackStatusCompleted {
+		t.Fatal("stack completed before CLEAN post-ready evidence")
+	}
+	persisted, ok := store.ReadState(stack.StackID)
+	if !ok {
+		t.Fatal("pending final PR was not persisted")
+	}
+	if err := service.ReconcileFinalValidation(context.Background(), persisted, &SupervisorReport{}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("second ReconcileFinalValidation: %v", err)
+	}
+	if len(gh.openedPRs) != 1 || len(gh.readyPRs) != 1 {
+		t.Fatalf("openedPRs=%d readyPRs=%v, want no duplicate PR or ReadyPR", len(gh.openedPRs), gh.readyPRs)
+	}
+	if persisted.FinalValidation == nil || persisted.FinalValidation.FinalPR == nil || !persisted.FinalValidation.FinalPR.Ready {
+		t.Fatalf("second final validation = %#v, want ready after CLEAN", persisted.FinalValidation)
+	}
+	if persisted.Status != IssueStackStatusCompleted {
+		t.Fatalf("second stack status = %s, want completed", persisted.Status)
+	}
+}
+
 func TestFinalValidationCompletedStateBlocksAndClearsReadyOnFreshnessFailure(t *testing.T) {
 	now := time.Date(2026, 7, 14, 12, 0, 0, 0, time.UTC)
 	stack := finalValidationReadyStack(t, now)
@@ -726,13 +797,24 @@ func (f *fakeFinalMainGate) EnsureCurrentBase(_ context.Context, _ *IssueStack, 
 }
 
 type fakeFinalValidationGitHub struct {
-	nextIssue     int
-	createdIssues []fakeFinalIssueWrite
-	openedPRs     []CreatePRRequest
-	readyPRs      []int
-	readyErrs     []error
-	prEvidence    *IssueStackPREvidence
-	prEvidenceErr error
+	nextIssue          int
+	createdIssues      []fakeFinalIssueWrite
+	openedPRs          []CreatePRRequest
+	readyPRs           []int
+	readyErrs          []error
+	readyTransitioned  bool
+	prEvidence         *IssueStackPREvidence
+	prEvidenceSequence []*IssueStackPREvidence
+	prEvidenceCalls    int
+	prEvidenceErr      error
+}
+
+func finalPRMergeabilityEvidence(status string, isDraft bool) *IssueStackPREvidence {
+	return &IssueStackPREvidence{
+		BaseBranch: "main", HeadBranch: "feature/issue-stack",
+		BaseSHA: "base-fixture", HeadSHA: "fixture-head",
+		IsDraft: isDraft, Mergeable: "MERGEABLE", MergeStateStatus: status, BranchFresh: true,
+	}
 }
 
 func (f *fakeFinalValidationGitHub) CreateIssue(_ context.Context, repo, title, body string, labels []string) (*Issue, error) {
@@ -757,8 +839,11 @@ func (f *fakeFinalValidationGitHub) ReadyPR(_ context.Context, _ string, number 
 	if len(f.readyErrs) > 0 {
 		err := f.readyErrs[0]
 		f.readyErrs = f.readyErrs[1:]
-		return err
+		if err != nil {
+			return err
+		}
 	}
+	f.readyTransitioned = true
 	return nil
 }
 
@@ -766,15 +851,34 @@ func (f *fakeFinalValidationGitHub) GetPullRequestEvidence(_ context.Context, _ 
 	if f.prEvidenceErr != nil {
 		return nil, f.prEvidenceErr
 	}
-	if f.prEvidence != nil {
-		copy := *f.prEvidence
+	if len(f.prEvidenceSequence) > 0 {
+		index := f.prEvidenceCalls
+		f.prEvidenceCalls++
+		if index >= len(f.prEvidenceSequence) {
+			index = len(f.prEvidenceSequence) - 1
+		}
+		if f.prEvidenceSequence[index] == nil {
+			return nil, nil
+		}
+		copy := *f.prEvidenceSequence[index]
 		copy.Number = firstPositiveInt(number, copy.Number)
 		return &copy, nil
 	}
-	// Existing orchestration fixtures do not have real Git revisions. They still
-	// model a GitHub response as explicitly CLEAN so readiness cannot bypass the
-	// new evidence query.
-	return &IssueStackPREvidence{Number: number, BaseBranch: "main", HeadBranch: "feature/issue-stack", BaseSHA: "base-fixture", HeadSHA: "fixture-head", MergeStateStatus: "CLEAN", BranchFresh: true}, nil
+	if f.prEvidence != nil {
+		copy := *f.prEvidence
+		copy.Number = firstPositiveInt(number, copy.Number)
+		if copy.Mergeable == "" {
+			copy.Mergeable = "MERGEABLE"
+		}
+		return &copy, nil
+	}
+	// Existing orchestration fixtures do not have real Git revisions. They model
+	// the actual draft-to-ready transition: the first observation is DRAFT and
+	// the observation after a successful ReadyPR is CLEAN.
+	if f.readyTransitioned {
+		return &IssueStackPREvidence{Number: number, BaseBranch: "main", HeadBranch: "feature/issue-stack", BaseSHA: "base-fixture", HeadSHA: "fixture-head", IsDraft: false, Mergeable: "MERGEABLE", MergeStateStatus: "CLEAN", BranchFresh: true}, nil
+	}
+	return &IssueStackPREvidence{Number: number, BaseBranch: "main", HeadBranch: "feature/issue-stack", BaseSHA: "base-fixture", HeadSHA: "fixture-head", IsDraft: true, Mergeable: "MERGEABLE", MergeStateStatus: "DRAFT", BranchFresh: true}, nil
 }
 
 func firstPositiveInt(values ...int) int {

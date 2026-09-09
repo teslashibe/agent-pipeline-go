@@ -119,7 +119,7 @@ func (s IssueStackFinalValidationService) ReconcileFinalValidation(ctx context.C
 		invalidateFinalValidationEvidence(stack, fv, revision, now)
 	}
 	if fv.FinalPR != nil && fv.FinalPR.Number > 0 && fv.FinalPR.Ready {
-		if err := s.verifyFinalPRMergeability(ctx, stack, fv.FinalPR, revision, now); err != nil {
+		if err := s.verifyFinalPRMergeability(ctx, stack, fv.FinalPR, revision, now, false); err != nil {
 			return s.handleFinalPRMergeabilityError(stack, report, fv, err, now)
 		}
 		fv.Phase = IssueStackFinalPhaseProductionReady
@@ -765,10 +765,14 @@ func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack
 			revision := FinalMainRevision{BaseSHA: fv.ReviewedBase, FeatureSHA: fv.ReviewedHead}
 			// Verify the exact base/head pair while the PR is still draft. A Ready
 			// flag is only committed after clean, revision-matched evidence.
-			if err := s.verifyFinalPRMergeability(ctx, stack, fv.FinalPR, revision, now); err != nil {
-				return fv.FinalPR, err
+			precheckErr := s.verifyFinalPRMergeability(ctx, stack, fv.FinalPR, revision, now, true)
+			// A previous ReadyPR may have succeeded before the process crashed or
+			// mergeability became UNKNOWN. Re-read isDraft on every attempt and do
+			// not call ReadyPR again once GitHub says the PR is already ready.
+			if precheckErr != nil && (fv.FinalPR.IsDraft || !isFinalPRMergeabilityPending(precheckErr)) {
+				return fv.FinalPR, precheckErr
 			}
-			if !fv.FinalPR.Ready {
+			if !fv.FinalPR.Ready && fv.FinalPR.IsDraft {
 				if err := gh.ReadyPR(ctx, stack.Repo, fv.FinalPR.Number); err != nil {
 					return fv.FinalPR, err
 				}
@@ -780,7 +784,9 @@ func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack
 				}
 				// GitHub may recalculate mergeability after changing draft state;
 				// require a second clean observation before marking it ready.
-				if err := s.verifyFinalPRMergeability(ctx, stack, fv.FinalPR, revision, now); err != nil {
+			}
+			if !fv.FinalPR.Ready {
+				if err := s.verifyFinalPRMergeability(ctx, stack, fv.FinalPR, revision, now, false); err != nil {
 					return fv.FinalPR, err
 				}
 			}
@@ -829,13 +835,19 @@ func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack
 		revision := FinalMainRevision{BaseSHA: fv.ReviewedBase, FeatureSHA: fv.ReviewedHead}
 		// Keep the PR draft until the first exact mergeability observation is
 		// clean, then observe again after GitHub changes its draft state.
-		if err := s.verifyFinalPRMergeability(ctx, stack, finalPR, revision, now); err != nil {
-			return finalPR, err
+		precheckErr := s.verifyFinalPRMergeability(ctx, stack, finalPR, revision, now, true)
+		if precheckErr != nil && (finalPR.IsDraft || !isFinalPRMergeabilityPending(precheckErr)) {
+			return finalPR, precheckErr
 		}
-		if err := gh.ReadyPR(ctx, stack.Repo, pr.Number); err != nil {
-			return finalPR, err
+		if finalPR.IsDraft {
+			if err := gh.ReadyPR(ctx, stack.Repo, pr.Number); err != nil {
+				return finalPR, err
+			}
+			if err := s.persistFinalState(stack); err != nil {
+				return finalPR, err
+			}
 		}
-		if err := s.verifyFinalPRMergeability(ctx, stack, finalPR, revision, now); err != nil {
+		if err := s.verifyFinalPRMergeability(ctx, stack, finalPR, revision, now, false); err != nil {
 			return finalPR, err
 		}
 		finalPR.Ready = true
@@ -848,7 +860,7 @@ func (s IssueStackFinalValidationService) openFinalPR(ctx context.Context, stack
 	return finalPR, nil
 }
 
-func (s IssueStackFinalValidationService) verifyFinalPRMergeability(ctx context.Context, stack *IssueStack, pr *IssueStackFinalPullRequest, revision FinalMainRevision, now time.Time) error {
+func (s IssueStackFinalValidationService) verifyFinalPRMergeability(ctx context.Context, stack *IssueStack, pr *IssueStackFinalPullRequest, revision FinalMainRevision, now time.Time, allowDraft bool) error {
 	if stack == nil || pr == nil || pr.Number <= 0 {
 		return errors.New("final PR mergeability evidence is missing")
 	}
@@ -866,13 +878,6 @@ func (s IssueStackFinalValidationService) verifyFinalPRMergeability(ctx context.
 	if strings.TrimSpace(revision.FeatureSHA) == "" || strings.TrimSpace(revision.BaseSHA) == "" {
 		return errors.New("final PR mergeability evidence is missing exact source base/head revisions")
 	}
-	status := strings.ToUpper(strings.TrimSpace(evidence.MergeStateStatus))
-	if status == "" || status == "UNKNOWN" || status == "UNSTABLE" {
-		return &finalPRMergeabilityPendingError{status: status}
-	}
-	if status != "CLEAN" {
-		return fmt.Errorf("final PR mergeability is not clean (mergeStateStatus=%s)", status)
-	}
 	if strings.TrimSpace(evidence.HeadBranch) != strings.TrimSpace(stack.FeatureBranch) || strings.TrimSpace(evidence.BaseBranch) != strings.TrimSpace(stack.BaseBranch) {
 		return fmt.Errorf("final PR mergeability evidence has wrong branches (base=%q head=%q)", evidence.BaseBranch, evidence.HeadBranch)
 	}
@@ -882,11 +887,48 @@ func (s IssueStackFinalValidationService) verifyFinalPRMergeability(ctx context.
 	if strings.TrimSpace(evidence.HeadSHA) != strings.TrimSpace(revision.FeatureSHA) || strings.TrimSpace(evidence.BaseSHA) != strings.TrimSpace(revision.BaseSHA) {
 		return fmt.Errorf("final PR mergeability evidence is stale (base=%s head=%s)", finalShortSHA(evidence.BaseSHA), finalShortSHA(evidence.HeadSHA))
 	}
+	pr.IsDraft = evidence.IsDraft
+	mergeable := strings.ToUpper(strings.TrimSpace(evidence.Mergeable))
+	status := strings.ToUpper(strings.TrimSpace(evidence.MergeStateStatus))
+	if mergeable == "" || mergeable == "UNKNOWN" {
+		return &finalPRMergeabilityPendingError{status: status}
+	}
+	if mergeable != "MERGEABLE" {
+		return fmt.Errorf("final PR mergeability is not mergeable (mergeable=%s)", mergeable)
+	}
+	if allowDraft && evidence.IsDraft {
+		if status == "" || status == "UNKNOWN" || status == "UNSTABLE" {
+			return &finalPRMergeabilityPendingError{status: status}
+		}
+		// DRAFT and BLOCKED can describe a PR awaiting human review/checks;
+		// explicit MERGEABLE plus exact OIDs proves there is no content conflict
+		// before the one-way ReadyPR transition.
+		if status == "DRAFT" || status == "BLOCKED" || status == "CLEAN" {
+			pr.MergeStateStatus = status
+			pr.MergeabilityCheck = now
+			return nil
+		}
+		return fmt.Errorf("final PR mergeability has unsupported draft state %s", status)
+	}
+	if evidence.IsDraft {
+		return &finalPRMergeabilityPendingError{status: firstNonEmptyIntake(status, "DRAFT")}
+	}
+	if status == "" || status == "UNKNOWN" || status == "UNSTABLE" {
+		return &finalPRMergeabilityPendingError{status: status}
+	}
+	if status != "CLEAN" {
+		return fmt.Errorf("final PR mergeability is not clean (mergeStateStatus=%s)", status)
+	}
 	pr.HeadSHA = strings.TrimSpace(evidence.HeadSHA)
 	pr.BaseSHA = strings.TrimSpace(evidence.BaseSHA)
 	pr.MergeStateStatus = status
 	pr.MergeabilityCheck = now
 	return nil
+}
+
+func isFinalPRMergeabilityPending(err error) bool {
+	var pending *finalPRMergeabilityPendingError
+	return errors.As(err, &pending)
 }
 
 func (s IssueStackFinalValidationService) persistFinalState(stack *IssueStack) error {

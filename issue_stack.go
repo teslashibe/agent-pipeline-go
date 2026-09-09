@@ -511,8 +511,12 @@ type IssueStackFinalPullRequest struct {
 	// HeadSHA/BaseSHA and MergeStateStatus are the last verified GitHub
 	// mergeability evidence for this final PR. They are persisted so a ready
 	// flag can never stand alone as proof that the PR is mergeable.
-	HeadSHA           string    `json:"head_sha,omitempty"`
-	BaseSHA           string    `json:"base_sha,omitempty"`
+	HeadSHA string `json:"head_sha,omitempty"`
+	BaseSHA string `json:"base_sha,omitempty"`
+	// IsDraft is refreshed from GitHub on every mergeability check. It is never
+	// trusted on its own after a restart; it only records the last observation so
+	// a successful ReadyPR followed by an inconclusive check is retried safely.
+	IsDraft           bool      `json:"is_draft,omitempty"`
 	MergeStateStatus  string    `json:"merge_state_status,omitempty"`
 	MergeabilityCheck time.Time `json:"mergeability_check,omitempty"`
 	// MergeabilityAttempts bounds retries while GitHub is still calculating the
