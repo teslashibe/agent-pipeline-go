@@ -41,7 +41,8 @@ func runStandalonePlanningStage(ctx context.Context, cfg PipelineConfig, prompt 
 // RunPipeline executes the plan -> code -> review/fix loop -> PR pipeline
 // asynchronously in the current process. Prefer RunPipelineDetached (which
 // spawns a worker subprocess) for production use; this entry point is kept for
-// the in-process E2E harness and tests.
+// the in-process E2E harness and tests. The returned state is a snapshot of the
+// pipeline as it starts; read its progress with store.Get.
 func RunPipeline(parentCtx context.Context, gh *GHClient, cfg PipelineConfig, store *pipelineStore) (*PipelineState, error) {
 	if gh == nil {
 		return nil, fmt.Errorf("pipeline: gh client is required")
@@ -66,10 +67,15 @@ func RunPipeline(parentCtx context.Context, gh *GHClient, cfg PipelineConfig, st
 		Slack:     cfg.Slack,
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, cfg.Timeout)
+	// The caller gets a copy taken before the state is shared: runPipelineAsync
+	// rewrites *state (under store.mu) for the pipeline's whole life, so handing
+	// back the live pointer made every read of it, even started.ID, race with
+	// the pipeline. Later state comes from store.Get, which also returns a copy.
+	started := clonePipelineState(state)
 	store.Add(pid, state, cancel)
 
 	go runPipelineAsync(ctx, gh, cfg, state, store, nil)
-	return state, nil
+	return started, nil
 }
 
 // RunPipelineDetached runs the pipeline synchronously in the current process
