@@ -856,7 +856,7 @@ func TestPipelineConfigForNodeUsesPersistedReviewPolicy(t *testing.T) {
 	stack.Supervisor.Policy.Review.MaxIterations = 7
 	stack.Supervisor.Policy.Review.DeferredACs = pipeline.SupervisorDeferredACsAllow
 	stack.Supervisor.Policy.HostVerification = &pipeline.HostVerificationConfig{
-		Commands: []pipeline.HostVerificationCommand{{Target: "package/x", Command: "go test ./...", TimeoutSeconds: 120}},
+		Commands:       []pipeline.HostVerificationCommand{{Target: "package/x", Command: "go test ./...", TimeoutSeconds: 120}},
 		TimeoutSeconds: 900,
 		MaxOutputBytes: 4096,
 	}
