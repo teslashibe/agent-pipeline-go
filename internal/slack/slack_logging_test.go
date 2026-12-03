@@ -8,10 +8,12 @@ import (
 
 func TestRedactSlackSecretsCoversTokenShapesAndConfiguredSecrets(t *testing.T) {
 	t.Setenv("AGENT_SLACK_SIGNING_SECRET", "plain-signing-secret")
-	t.Setenv("SOME_PRIVATE_KEY", "-----BEGIN PRIVATE KEY-----abc123")
+	// A fake key, joined at run time so the source holds no private-key block for secret scanners.
+	fakeKey := "-----BEGIN " + "PRIVATE KEY-----abc123"
+	t.Setenv("SOME_PRIVATE_KEY", fakeKey)
 
-	got := redactSlackSecrets("bot=xoxb-1234567890-abcdef github=github_pat_abcdef123456 signing_secret=plain-signing-secret key=-----BEGIN PRIVATE KEY-----abc123")
-	for _, leaked := range []string{"xoxb-1234567890-abcdef", "github_pat_abcdef123456", "plain-signing-secret", "-----BEGIN PRIVATE KEY-----abc123"} {
+	got := redactSlackSecrets("bot=xoxb-1234567890-abcdef github=github_pat_abcdef123456 signing_secret=plain-signing-secret key=" + fakeKey)
+	for _, leaked := range []string{"xoxb-1234567890-abcdef", "github_pat_abcdef123456", "plain-signing-secret", fakeKey} {
 		if strings.Contains(got, leaked) {
 			t.Fatalf("redacted value leaked %q in %q", leaked, got)
 		}
