@@ -2,6 +2,8 @@ module github.com/teslashibe/agent-pipeline-go
 
 go 1.25.5
 
+toolchain go1.26.11
+
 require (
 	github.com/mark3labs/mcp-go v0.55.0
 	github.com/teslashibe/codegen-go v0.2.1-0.20260908221238-fb9d5e21091b
