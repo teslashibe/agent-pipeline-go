@@ -57,7 +57,7 @@ func (d *DiskStore) Dir() string {
 
 // EnsureDir creates the state directory if it does not exist.
 func (d *DiskStore) EnsureDir() error {
-	return os.MkdirAll(d.dir, 0o755)
+	return os.MkdirAll(d.dir, 0o700)
 }
 
 // StateFilePath returns the absolute path to the state file for one pipeline.
@@ -65,19 +65,33 @@ func (d *DiskStore) StateFilePath(id string) string {
 	return d.statePath(id)
 }
 
+func validPipelineID(id string) bool {
+	return strings.TrimSpace(id) == id && filepath.IsLocal(id) && filepath.Base(id) == id &&
+		id != "." && !strings.ContainsAny(id, "\\\x00") && !strings.HasSuffix(id, ".config")
+}
+
 // statePath returns the absolute path to the state file for one pipeline.
 func (d *DiskStore) statePath(id string) string {
+	if !validPipelineID(id) {
+		return ""
+	}
 	return filepath.Join(d.dir, id+".json")
 }
 
 // configPath returns the path to the config file passed to the worker.
 func (d *DiskStore) configPath(id string) string {
+	if !validPipelineID(id) {
+		return ""
+	}
 	return filepath.Join(d.dir, id+".config.json")
 }
 
 // reviewRawArtifactPath returns the path to the sidecar file holding the full
 // raw review provider output for one pipeline.
 func (d *DiskStore) reviewRawArtifactPath(id string) string {
+	if !validPipelineID(id) {
+		return ""
+	}
 	return filepath.Join(d.dir, id+".review-raw.txt")
 }
 
@@ -88,14 +102,14 @@ func (d *DiskStore) WriteReviewRawArtifact(id, raw string) (string, error) {
 	if d == nil {
 		return "", nil
 	}
-	if strings.TrimSpace(id) == "" {
+	if !validPipelineID(id) {
 		return "", fmt.Errorf("disk: pipeline id is required for review raw artifact")
 	}
 	if err := d.EnsureDir(); err != nil {
 		return "", fmt.Errorf("disk: ensure dir for review raw artifact: %w", err)
 	}
 	path := d.reviewRawArtifactPath(id)
-	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+	if err := writePrivateFile(path, []byte(raw)); err != nil {
 		return "", fmt.Errorf("disk: write review raw artifact: %w", err)
 	}
 	return path, nil
@@ -113,7 +127,7 @@ func (d *DiskStore) RemoveReviewRawArtifact(id string) {
 // WriteState atomically writes the pipeline state to disk. The WorkerPID field
 // is set from pid (use 0 to leave unchanged).
 func (d *DiskStore) WriteState(state *PipelineState, pid int) error {
-	if state == nil || state.ID == "" {
+	if state == nil || !validPipelineID(state.ID) {
 		return fmt.Errorf("disk: state and state.ID are required")
 	}
 	if pid != 0 {
@@ -124,14 +138,7 @@ func (d *DiskStore) WriteState(state *PipelineState, pid int) error {
 	if err != nil {
 		return fmt.Errorf("disk: marshal: %w", err)
 	}
-	tmp := d.statePath(state.ID) + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("disk: write tmp: %w", err)
-	}
-	if err := os.Rename(tmp, d.statePath(state.ID)); err != nil {
-		return fmt.Errorf("disk: rename: %w", err)
-	}
-	return nil
+	return writePrivateFile(d.statePath(state.ID), data)
 }
 
 // ReadState loads one pipeline state from disk. Returns (nil, false) if the
@@ -142,7 +149,7 @@ func (d *DiskStore) ReadState(id string) (*PipelineState, bool) {
 		return nil, false
 	}
 	var st PipelineState
-	if err := json.Unmarshal(data, &st); err != nil {
+	if err := json.Unmarshal(data, &st); err != nil || st.ID != id {
 		return nil, false
 	}
 	return &st, true
@@ -202,11 +209,14 @@ func (d *DiskStore) ListStates() []*PipelineState {
 
 // WriteConfig writes the pipeline config to disk for the worker to read.
 func (d *DiskStore) WriteConfig(id string, cfg PipelineConfig) error {
+	if !validPipelineID(id) {
+		return fmt.Errorf("invalid pipeline ID")
+	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("disk: marshal config: %w", err)
 	}
-	return os.WriteFile(d.configPath(id), data, 0o644)
+	return writePrivateFile(d.configPath(id), data)
 }
 
 // ReadConfig loads the pipeline config from disk (used by the worker).
@@ -224,6 +234,9 @@ func (d *DiskStore) ReadConfig(id string) (*PipelineConfig, error) {
 
 // Delete removes all state and config files for one pipeline.
 func (d *DiskStore) Delete(id string) {
+	if !validPipelineID(id) {
+		return
+	}
 	_ = os.Remove(d.statePath(id))
 	_ = os.Remove(d.configPath(id))
 	_ = os.Remove(d.statePath(id) + ".tmp")
@@ -236,6 +249,9 @@ func (d *DiskStore) Delete(id string) {
 func (d *DiskStore) Cancel(id string) bool {
 	st, ok := d.ReadState(id)
 	if !ok {
+		return false
+	}
+	if st.Status != "" && st.Status != "running" {
 		return false
 	}
 	// Kill the worker subprocess if it is still running.
@@ -283,4 +299,25 @@ func (d *DiskStore) ApplyPipelineCommand(id string, input PipelineCommandInput) 
 		return PipelineCommandResult{}, err
 	}
 	return result, nil
+}
+
+// writePrivateFile atomically replaces an artifact, including a legacy 0644 file.
+func writePrivateFile(path string, data []byte) error {
+	if path == "" {
+		return fmt.Errorf("invalid artifact path")
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".pipeline-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
 }

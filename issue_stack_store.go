@@ -47,7 +47,7 @@ func (s *IssueStackDiskStore) Dir() string {
 }
 
 func (s *IssueStackDiskStore) EnsureDir() error {
-	return os.MkdirAll(s.dir, 0o755)
+	return os.MkdirAll(s.dir, 0o700)
 }
 
 func (s *IssueStackDiskStore) StateFilePath(id string) string {
@@ -147,14 +147,7 @@ func (s *IssueStackDiskStore) writeStateFile(state *IssueStack) error {
 	if err != nil {
 		return fmt.Errorf("issue stack disk: marshal: %w", err)
 	}
-	tmp := s.statePath(state.StackID) + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("issue stack disk: write tmp: %w", err)
-	}
-	if err := os.Rename(tmp, s.statePath(state.StackID)); err != nil {
-		return fmt.Errorf("issue stack disk: rename: %w", err)
-	}
-	return nil
+	return writePrivateFile(s.statePath(state.StackID), data)
 }
 
 func (s *IssueStackDiskStore) ReadState(id string) (*IssueStack, bool) {

@@ -23,6 +23,7 @@ type SlackServerConfig struct {
 	StageTimeout          time.Duration
 	Timeout               time.Duration
 	WorkerBin             string
+	TeamDeskChannels      []string
 	IdentityMappings      []SlackUserMapping
 	Presentation          SlackPresentationConfig
 }
@@ -63,6 +64,11 @@ func LoadSlackServerConfigFromEnv() (SlackServerConfig, error) {
 		return SlackServerConfig{}, err
 	}
 	cfg.IdentityMappings = mappings
+	for _, id := range strings.Split(os.Getenv("AGENT_SLACK_TEAM_DESK_CHANNEL_IDS"), ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			cfg.TeamDeskChannels = append(cfg.TeamDeskChannels, id)
+		}
+	}
 	presentation, err := loadSlackPresentationConfig()
 	if err != nil {
 		return SlackServerConfig{}, err

@@ -7,6 +7,8 @@
 > classifies the MCP server as **Secondary / optional (removable)** and states
 > that **no surface is slated for deletion** under the current refactor.
 
+The stdio adapter runs with its host account's privileges. Give each trusted operator a separate server process. Pipeline commands, releases and handoffs use the server's `AGENT_MCP_GITHUB_LOGIN` and `AGENT_MCP_ROLE`. Both settings are required for these operations.
+
 ## Decision: isolate, do not delete
 
 The MCP server is kept as an **optional, removable adapter** around the core

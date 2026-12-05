@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 
 	pipeline "github.com/teslashibe/agent-pipeline-go"
 	"github.com/teslashibe/agent-pipeline-go/internal/slack"
@@ -29,7 +30,8 @@ func main() {
 		log.Fatalf("server: %v", err)
 	}
 	log.Printf("listening on %s", cfg.Addr)
-	if err := http.ListenAndServe(cfg.Addr, server.Handler()); err != nil {
+	httpServer := &http.Server{Addr: cfg.Addr, Handler: server.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	if err := httpServer.ListenAndServe(); err != nil {
 		log.Fatalf("http: %v", err)
 	}
 }

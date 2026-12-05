@@ -271,3 +271,14 @@ func TestAdversarialReviewUsesValidatedBaseWhenLocalMainIsStale(t *testing.T) {
 		t.Fatal("review resolved stale local main")
 	}
 }
+
+func TestAdversarialGateRequiresConsistentVerdictAndFindings(t *testing.T) {
+	for _, adv := range []pipeline.IssueStackAdversarialFinal{
+		{Verdict: BranchValidationPass, Findings: []pipeline.IssueStackAdversarialFinding{{Status: pipeline.IssueStackFinalFindingOpen}}},
+		{Verdict: BranchValidationPassWithRisks},
+	} {
+		if adversarialReportCleared(&adv) {
+			t.Fatalf("contradictory final cleared: %+v", adv)
+		}
+	}
+}

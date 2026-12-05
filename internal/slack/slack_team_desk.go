@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 )
 
@@ -14,6 +15,7 @@ type slackTeamDeskClient interface {
 }
 
 type slackTeamDeskService struct {
+	Channels     []string
 	Discovery    pipeline.IssueDiscoveryService
 	Intake       *pipeline.IntakeService
 	Handoff      *pipeline.HandoffService
@@ -43,6 +45,10 @@ type slackTeamDeskResult struct {
 }
 
 func (s slackTeamDeskService) Handle(ctx context.Context, event slackTeamDeskEvent) (slackTeamDeskResult, error) {
+	actor, mapped := s.Identity.Resolve(event.UserID)
+	if !mapped || actor.GitHubLogin == "" || event.ChannelID == "" || !slices.Contains(s.Channels, event.ChannelID) {
+		return slackTeamDeskResult{}, fmt.Errorf("team desk: unauthorized user or channel")
+	}
 	text := stripSlackMentions(event.Text)
 	thread := pipeline.SlackThreadRef{
 		TeamID:    event.TeamID,

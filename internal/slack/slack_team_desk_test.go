@@ -22,11 +22,13 @@ func TestSlackTeamDeskDiscoveryAndMultiIssueKickoff(t *testing.T) {
 		},
 	}}
 	service := slackTeamDeskService{
+		Channels:  []string{"C123"},
+		Identity:  NewSlackIdentityMapper([]SlackUserMapping{{SlackUserID: "U123", GitHubLogin: "operator"}}),
 		Discovery: IssueDiscoveryService{GitHub: gh, Workspaces: oneWorkspaceRegistry(), IntakeStore: store},
 		Intake:    &IntakeService{Store: store, Workspaces: oneWorkspaceRegistry(), Slack: slack},
 		Slack:     slack,
 	}
-	result, err := service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", Text: "<@U999> what issues can we work on?"})
+	result, err := service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", UserID: "U123", Text: "<@U999> what issues can we work on?"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,14 +36,14 @@ func TestSlackTeamDeskDiscoveryAndMultiIssueKickoff(t *testing.T) {
 		t.Fatalf("discovery result=%#v replies=%#v", result, slack.teamReplies)
 	}
 
-	result, err = service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.2", Text: "start issue 5 and issue 7"})
+	result, err = service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.2", UserID: "U123", Text: "start issue 5 and issue 7"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.Intent != "start" || len(result.Started) != 2 || slack.posts != 2 || len(slack.issueReplies) != 2 {
 		t.Fatalf("kickoff result=%#v posts=%d replies=%#v", result, slack.posts, slack.issueReplies)
 	}
-	result, err = service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.3", Text: "start issue 5"})
+	result, err = service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.3", UserID: "U123", Text: "start issue 5"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,6 +60,8 @@ func TestSlackHTTPServerAppMentionRoutesTeamDesk(t *testing.T) {
 		SigningSecret: "secret",
 		Now:           func() time.Time { return time.Unix(1710000000, 0) },
 		TeamDesk: &slackTeamDeskService{
+			Channels:  []string{"C123"},
+			Identity:  NewSlackIdentityMapper([]SlackUserMapping{{SlackUserID: "U123", GitHubLogin: "operator"}}),
 			Discovery: IssueDiscoveryService{GitHub: &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{"teslashibe/verum": {{Number: 5, Title: "Ready", Labels: []string{ReadyForDevLabel}}}}}, Workspaces: oneWorkspaceRegistry()},
 			Slack:     slack,
 		},
@@ -84,6 +88,8 @@ func TestSlackHTTPServerDedupesMentionAndMessageDelivery(t *testing.T) {
 		Now:           func() time.Time { return time.Unix(1710000000, 0) },
 		Dedupe:        newSlackEventDedupe(100, time.Minute),
 		TeamDesk: &slackTeamDeskService{
+			Channels:  []string{"C123"},
+			Identity:  NewSlackIdentityMapper([]SlackUserMapping{{SlackUserID: "U123", GitHubLogin: "operator"}}),
 			Discovery: IssueDiscoveryService{GitHub: &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{"teslashibe/verum": {{Number: 5, Title: "Ready", Labels: []string{ReadyForDevLabel}}}}}, Workspaces: oneWorkspaceRegistry()},
 			Slack:     slack,
 		},
@@ -117,6 +123,8 @@ func TestSlackHTTPServerDiscoveryThreadSelectionWithoutMention(t *testing.T) {
 		Dedupe:           newSlackEventDedupe(100, time.Minute),
 		DiscoveryThreads: newSlackDiscoveryThreadRegistry(time.Hour),
 		TeamDesk: &slackTeamDeskService{
+			Channels:  []string{"C123"},
+			Identity:  NewSlackIdentityMapper([]SlackUserMapping{{SlackUserID: "U123", GitHubLogin: "operator"}}),
 			Discovery: IssueDiscoveryService{GitHub: &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{"teslashibe/verum": {{Number: 5, Title: "Ready", Labels: []string{DefaultIntakeReadyLabel}}}}}, Workspaces: oneWorkspaceRegistry(), IntakeStore: store},
 			Intake:    &IntakeService{Store: store, Workspaces: oneWorkspaceRegistry(), Slack: slack},
 			Slack:     slack,
@@ -148,6 +156,8 @@ func TestSlackHTTPServerIgnoresRandomChannelMessage(t *testing.T) {
 		SigningSecret: "secret",
 		Now:           func() time.Time { return time.Unix(1710000000, 0) },
 		TeamDesk: &slackTeamDeskService{
+			Channels:  []string{"C123"},
+			Identity:  NewSlackIdentityMapper([]SlackUserMapping{{SlackUserID: "U123", GitHubLogin: "operator"}}),
 			Discovery: IssueDiscoveryService{GitHub: &fakeIssueDiscoveryGitHub{}, Workspaces: oneWorkspaceRegistry()},
 			Slack:     slack,
 		},
@@ -175,6 +185,8 @@ func TestSlackTeamDeskAmbiguousSelectionIsVisible(t *testing.T) {
 		{ID: "smore", PrimaryRepo: "teslashibe/smore", DefaultAgentRole: IntakeRoleScopingAgent},
 	}}
 	service := slackTeamDeskService{
+		Channels: []string{"C123"},
+		Identity: NewSlackIdentityMapper([]SlackUserMapping{{SlackUserID: "U123", GitHubLogin: "operator"}}),
 		Discovery: IssueDiscoveryService{
 			GitHub: &fakeIssueDiscoveryGitHub{issues: map[string][]DashboardIssue{
 				"teslashibe/verum": {{Number: 5, Title: "Verum", Labels: []string{DefaultIntakeReadyLabel}}},
@@ -185,7 +197,7 @@ func TestSlackTeamDeskAmbiguousSelectionIsVisible(t *testing.T) {
 		Intake: &IntakeService{Store: store, Workspaces: workspaces, Slack: slack},
 		Slack:  slack,
 	}
-	result, err := service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", Text: "start issue 5"})
+	result, err := service.Handle(context.Background(), slackTeamDeskEvent{TeamID: "T123", ChannelID: "C123", MessageTS: "1.1", UserID: "U123", Text: "start issue 5"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,6 +220,8 @@ func TestSlackTeamDeskStartsReadyForDevWorkflowWhenScoped(t *testing.T) {
 		"teslashibe/verum#123": {Number: 123, Labels: []string{ReadyForDevLabel}},
 	}}
 	service := slackTeamDeskService{
+		Channels: []string{"C123"},
+
 		Discovery: IssueDiscoveryService{Workspaces: oneWorkspaceRegistry(), IntakeStore: store},
 		Intake:    &IntakeService{Store: store, Workspaces: oneWorkspaceRegistry(), Slack: slack},
 		Handoff: &HandoffService{
@@ -273,4 +287,18 @@ func (f *fakeTeamDeskSlack) PostPersonaPipelineReply(_ SlackThreadRef, text stri
 	f.pipelineIdentity = identity
 	f.issueReplies = append(f.issueReplies, text)
 	return nil
+}
+
+func TestTeamDeskRequiresMappedUserAndOperatorChannel(t *testing.T) {
+	client := &fakeTeamDeskSlack{}
+	service := slackTeamDeskService{Channels: []string{"private"}, Identity: NewSlackIdentityMapper([]SlackUserMapping{{SlackUserID: "mapped", GitHubLogin: "operator"}}), Slack: client}
+	for _, event := range []slackTeamDeskEvent{{UserID: "unmapped", ChannelID: "private"}, {UserID: "mapped", ChannelID: "other"}} {
+		event.Text = "what issues can we work on?"
+		if _, err := service.Handle(context.Background(), event); err == nil {
+			t.Fatal("unauthorized discovery allowed")
+		}
+	}
+	if len(client.teamReplies) > 0 {
+		t.Fatal("posted to an unauthorized audience")
+	}
 }

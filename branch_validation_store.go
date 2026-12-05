@@ -54,7 +54,7 @@ func (s *BranchValidationDiskStore) Dir() string {
 }
 
 func (s *BranchValidationDiskStore) EnsureDir() error {
-	return os.MkdirAll(s.dir, 0o755)
+	return os.MkdirAll(s.dir, 0o700)
 }
 
 func (s *BranchValidationDiskStore) ReportFilePath(report *BranchValidationReport) string {
@@ -76,14 +76,7 @@ func (s *BranchValidationDiskStore) WriteReport(report *BranchValidationReport) 
 		return fmt.Errorf("branch validation disk: marshal: %w", err)
 	}
 	id := branchValidationReportFileID(report)
-	tmp := s.reportPath(id) + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("branch validation disk: write tmp: %w", err)
-	}
-	if err := os.Rename(tmp, s.reportPath(id)); err != nil {
-		return fmt.Errorf("branch validation disk: rename: %w", err)
-	}
-	return nil
+	return writePrivateFile(s.reportPath(id), data)
 }
 
 func (s *BranchValidationDiskStore) ReadReport(id string) (*BranchValidationReport, bool) {

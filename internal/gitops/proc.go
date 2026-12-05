@@ -34,19 +34,18 @@ func ProcessAlive(pid int) bool {
 	return true
 }
 
-// KillProcessGroup sends SIGTERM to the process group led by pid, then SIGKILL
-// after a short grace period. The worker sets itself as a process group leader
-// (via setpgid) so its provider, git, and gh subprocesses die with it.
+// KillProcessGroup signals the detached group led by the recorded worker.
+// Never signal the group of a process that is merely a member.
 func KillProcessGroup(pid int) error {
 	if pid <= 0 {
 		return fmt.Errorf("kill: invalid pid %d", pid)
 	}
-	// Negative pid signals the whole process group.
 	pgid, err := syscall.Getpgid(pid)
-	if err == nil && pgid > 0 {
-		_ = syscall.Kill(-pgid, syscall.SIGTERM)
-	} else {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
+	if err != nil {
+		return err
 	}
-	return nil
+	if pgid != pid {
+		return fmt.Errorf("kill: process %d does not own its process group", pid)
+	}
+	return syscall.Kill(-pid, syscall.SIGTERM)
 }

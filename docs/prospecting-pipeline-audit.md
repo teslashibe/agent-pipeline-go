@@ -45,6 +45,8 @@ and duplicate migration versions require a scoped recovery. Final GitHub evidenc
 must match those commits; unknown mergeability receives bounded retries. Final
 merge remains an operator action.
 
+Host verification runs project code as the worker's OS user. Run it on a disposable, unprivileged worker for untrusted changes. Keep deploy keys, the operator home directory and credential sockets off that worker. Commands receive a fresh home and temporary directory and inherit only path, locale and time zone settings.
+
 Host verification is opt-in and executes explicit project-owned commands before
 read-only review. Each target receives a private scratch directory; the project's
 script owns database creation, migration, and cleanup. This supplies a place to
