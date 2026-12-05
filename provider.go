@@ -74,10 +74,18 @@ const providerAuthProbeTimeout = 20 * time.Second
 // classifyProviderExit deterministically without spawning a CLI.
 var probeProviderAuth = ProviderAuthStatus
 
+// namedCLI preserves the provider name in diagnostics when using fixed CLI arguments.
+type namedCLI struct {
+	codegen.Agent
+	name string
+}
+
+func (a namedCLI) Name() string { return a.name }
+
 func BuildAgent(p Provider, model string, mode StageMode) (codegen.Agent, []codegen.RunOption, error) {
 	provider := normalizeProvider(p)
 	cfg := codegen.Config{Model: model}
-	var opts []codegen.RunOption
+	opts := providerCredentialOptions()
 	if model != "" {
 		opts = append(opts, codegen.WithModel(model))
 	}
@@ -86,8 +94,13 @@ func BuildAgent(p Provider, model string, mode StageMode) (codegen.Agent, []code
 	case ProviderClaude:
 		cfg.Type = "claude-code"
 		if mode == ModeReadOnly {
-			cfg.AllowedTools = []string{"Read", "Grep", "Glob"}
-			opts = append(opts, codegen.WithAllowedTools("Read", "Grep", "Glob"))
+			// The pinned Claude adapter skips permission prompts. Use the shared
+			// CLI runner with a restricted tool set for read-only stages instead.
+			args := []string{"-p", "--output-format", "text", "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "", "--settings", `{"disableAllHooks":true}`}
+			if model != "" {
+				args = append(args, "--model", model)
+			}
+			return namedCLI{codegen.NewGenericCLI(codegen.Config{Command: "claude", Args: args}), "claude-code"}, opts, nil
 		}
 	case ProviderCodex:
 		cfg.Type = "codex"

@@ -215,6 +215,7 @@ func TestSlackHTTPServerCommandSmokeOpensIntake(t *testing.T) {
 	slack := &fakeSlackIntakeClient{thread: SlackThreadRef{TeamID: "T123", ChannelID: "C123", ParentTS: "1.1", ThreadTS: "1.1"}}
 	server := &SlackHTTPServer{
 		SigningSecret: "secret",
+		Intake:        SlackIntakeAdapter{Identity: NewSlackIdentityMapper([]SlackUserMapping{{SlackUserID: "U123", GitHubLogin: "operator"}})},
 		Now:           func() time.Time { return time.Unix(1710000000, 0) },
 		IntakeService: &IntakeService{
 			Store: store,
@@ -227,6 +228,7 @@ func TestSlackHTTPServerCommandSmokeOpensIntake(t *testing.T) {
 	form := url.Values{}
 	form.Set("text", "teslashibe/verum#123 Checkout renewal")
 	form.Set("trigger_id", "trig-1")
+	form.Set("user_id", "U123")
 	body := []byte(form.Encode())
 	rec := signedPost(t, server.Handler(), "/slack/commands", body, "secret", "1710000000")
 

@@ -12,10 +12,12 @@ permissions:
 
 jobs:
   intake:
+    # The label approves an issue, while the sender must be authorized for each update.
+    if: github.event.issue.pull_request == null
     runs-on: ubuntu-latest
     steps:
       - name: Send intake request
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           AGENT_INTAKE_URL: ${{ secrets.AGENT_INTAKE_URL }}
           AGENT_INTAKE_TOKEN: ${{ secrets.AGENT_INTAKE_TOKEN }}
@@ -35,6 +37,14 @@ jobs:
             const labels = (issue.labels || []).map((label) => label.name).filter(Boolean).sort();
             if (!labels.some((label) => label.toLowerCase() === readyLabel.toLowerCase())) {
               core.info(`Issue does not have ${readyLabel}; skipping intake.`);
+              return;
+            }
+
+            const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo, username: context.actor,
+            });
+            if (!["admin", "maintain", "write"].includes(data.permission)) {
+              core.info("Skipping an update from a sender without write access.");
               return;
             }
 

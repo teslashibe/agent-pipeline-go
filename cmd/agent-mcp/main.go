@@ -92,9 +92,6 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("command", mcp.Required(), mcp.Enum("approve", "request_changes", "pause", "cancel", "resume", "recover", "approve_release", "rollback_release", "escalate_release")),
 		mcp.WithString("action_id"),
 		mcp.WithString("body"),
-		mcp.WithString("slack_user_id"),
-		mcp.WithString("github_login"),
-		mcp.WithString("role"),
 	), handlePipelineCommand)
 
 	s.AddTool(mcp.NewTool("agent_backend_test_run",
@@ -162,9 +159,6 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithString("workspace_registry"),
 		mcp.WithString("semver_bump", mcp.Enum("patch", "minor", "major")),
 		mcp.WithBoolean("approved"),
-		mcp.WithString("slack_user_id"),
-		mcp.WithString("github_login"),
-		mcp.WithString("role"),
 	), handleReleaseStart)
 
 	s.AddTool(mcp.NewTool("agent_handoff_run",
@@ -173,9 +167,6 @@ func registerTools(s *server.MCPServer) {
 		mcp.WithBoolean("dry_run"),
 		mcp.WithString("action_id"),
 		mcp.WithString("body"),
-		mcp.WithString("slack_user_id"),
-		mcp.WithString("github_login"),
-		mcp.WithString("role"),
 		mcp.WithString("workspace_registry"),
 		mcp.WithString("feature_branch_key", mcp.Description("workspace feature-branch key resolving the pipeline base branch via the registry")),
 		mcp.WithString("repo_dir"),
@@ -295,9 +286,13 @@ func handleAgentRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTool
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	mode := pipeline.ModeWrite
-	if req.GetString("mode", "read_only") == "read_only" {
-		mode = pipeline.ModeReadOnly
+	mode := pipeline.ModeReadOnly
+	switch req.GetString("mode", "read_only") {
+	case "read_only":
+	case "write":
+		mode = pipeline.ModeWrite
+	default:
+		return mcp.NewToolResultError("invalid agent mode"), nil
 	}
 	agent, opts, err := pipeline.BuildAgent(providerArg(req), req.GetString("model", ""), mode)
 	if err != nil {
@@ -399,17 +394,16 @@ func handlePipelineCommand(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 	if actionID == "" {
 		actionID = fmt.Sprintf("mcp_%s_%d", command, time.Now().UnixNano())
 	}
-	role := req.GetString("role", pipeline.IntakeRoleMaintainer)
+	actor, err := configuredMCPActor()
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	result, err := pipeline.NewDiskStore().ApplyPipelineCommand(id, pipeline.PipelineCommandInput{
 		ActionID: actionID,
 		Command:  pipeline.PipelineCommand(command),
 		Body:     req.GetString("body", ""),
 		Now:      time.Now(),
-		Actor: pipeline.SlackActor{
-			SlackUserID: firstNonEmpty(req.GetString("slack_user_id", ""), "mcp"),
-			GitHubLogin: firstNonEmpty(req.GetString("github_login", ""), "mcp"),
-			Roles:       []string{role},
-		},
+		Actor:    actor,
 	})
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -599,7 +593,10 @@ func handleReleaseStart(ctx context.Context, req mcp.CallToolRequest) (*mcp.Call
 			UpdatedAt: now,
 		}
 	}
-	role := req.GetString("role", pipeline.IntakeRoleMaintainer)
+	actor, err := configuredMCPActor()
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	result, err := (pipeline.ReleaseService{
 		Git:    pipeline.NewGH(""),
 		Deploy: pipeline.SyntheticDeployTracker{},
@@ -611,11 +608,7 @@ func handleReleaseStart(ctx context.Context, req mcp.CallToolRequest) (*mcp.Call
 		CommitSHA:  commitSHA,
 		SemverBump: req.GetString("semver_bump", ""),
 		Approved:   req.GetBool("approved", false),
-		Actor: pipeline.SlackActor{
-			SlackUserID: firstNonEmpty(req.GetString("slack_user_id", ""), "mcp"),
-			GitHubLogin: firstNonEmpty(req.GetString("github_login", ""), "mcp"),
-			Roles:       []string{role},
-		},
+		Actor:      actor,
 	})
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -642,7 +635,10 @@ func handleHandoffRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 	if actionID == "" {
 		actionID = fmt.Sprintf("mcp_handoff_%d", time.Now().UnixNano())
 	}
-	role := req.GetString("role", pipeline.IntakeRolePipelineRunner)
+	actor, err := configuredMCPActor()
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 	input := pipeline.HandoffInput{
 		ActionID:                  actionID,
 		Body:                      req.GetString("body", ""),
@@ -654,11 +650,7 @@ func handleHandoffRun(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 		InjectAll:                 req.GetBool("inject_all", strings.EqualFold(os.Getenv("AGENT_INJECT_ALL_RULES"), "true")),
 		RemoveWorktree:            req.GetBool("remove_worktree", false),
 		AutoCommitProviderChanges: req.GetBool("auto_commit_provider_changes", strings.EqualFold(os.Getenv("AGENT_AUTO_COMMIT_PROVIDER_CHANGES"), "true")),
-		Actor: pipeline.SlackActor{
-			SlackUserID: firstNonEmpty(req.GetString("slack_user_id", ""), "mcp"),
-			GitHubLogin: firstNonEmpty(req.GetString("github_login", ""), "mcp"),
-			Roles:       []string{role},
-		},
+		Actor:                     actor,
 	}
 	if mins := req.GetInt("stage_timeout_minutes", 0); mins > 0 {
 		input.StageTimeout = time.Duration(mins) * time.Minute
@@ -900,4 +892,14 @@ func statesFromDashboardSnapshot(snap *pipeline.DashboardSnapshot) []*pipeline.P
 		out = append(out, &st)
 	}
 	return out
+}
+
+// Bind privileged commands on this stdio server to the identity configured by its operator.
+func configuredMCPActor() (pipeline.SlackActor, error) {
+	login := strings.TrimSpace(os.Getenv("AGENT_MCP_GITHUB_LOGIN"))
+	role := strings.TrimSpace(os.Getenv("AGENT_MCP_ROLE"))
+	if login == "" || role == "" {
+		return pipeline.SlackActor{}, fmt.Errorf("privileged MCP commands require AGENT_MCP_GITHUB_LOGIN and AGENT_MCP_ROLE")
+	}
+	return pipeline.SlackActor{SlackUserID: "mcp", GitHubLogin: login, Roles: []string{role}}, nil
 }

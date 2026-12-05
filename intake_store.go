@@ -46,7 +46,7 @@ func (s *IntakeDiskStore) Dir() string {
 }
 
 func (s *IntakeDiskStore) EnsureDir() error {
-	return os.MkdirAll(s.dir, 0o755)
+	return os.MkdirAll(s.dir, 0o700)
 }
 
 func (s *IntakeDiskStore) StateFilePath(id string) string {
@@ -69,14 +69,7 @@ func (s *IntakeDiskStore) WriteState(state *IntakeState) error {
 	if err != nil {
 		return fmt.Errorf("intake disk: marshal: %w", err)
 	}
-	tmp := s.statePath(state.ID) + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("intake disk: write tmp: %w", err)
-	}
-	if err := os.Rename(tmp, s.statePath(state.ID)); err != nil {
-		return fmt.Errorf("intake disk: rename: %w", err)
-	}
-	return nil
+	return writePrivateFile(s.statePath(state.ID), data)
 }
 
 func (s *IntakeDiskStore) ReadState(id string) (*IntakeState, bool) {

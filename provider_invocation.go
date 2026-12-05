@@ -11,6 +11,18 @@ import (
 	codegen "github.com/teslashibe/codegen-go"
 )
 
+// Keep supervisor credentials and the rest of the account pool out of provider children.
+func providerCredentialOptions() []codegen.RunOption {
+	unset := []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "SSH_AUTH_SOCK", "AGENT_SLACK_BOT_TOKEN", "AGENT_SLACK_SIGNING_SECRET", "AGENT_INTAKE_TOKEN"}
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "AGENT_") && strings.Contains(key, "_ACCOUNT_") || strings.HasPrefix(key, "GIT_CONFIG_") {
+			unset = append(unset, key)
+		}
+	}
+	return []codegen.RunOption{codegen.WithUnsetEnv(unset...)}
+}
+
 // One invocation boundary is shared by workers, operators and final reviewers.
 func providerInvocationOptions(cfg PipelineConfig, stage string, opts []codegen.RunOption) ([]codegen.RunOption, error) {
 	effort := effortForStage(cfg, stage)

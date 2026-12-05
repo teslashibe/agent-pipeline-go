@@ -14,6 +14,8 @@ presentation. Agent personas are display identities, not separate Slack users.
 Thread ownership and auditability come from persisted Slack thread IDs,
 GitHub issue/PR IDs, pipeline IDs, action IDs, and actor mappings.
 
+Set `AGENT_SLACK_TEAM_DESK_CHANNEL_IDS` to a comma-separated list of private operator channel IDs. Members of these channels can see issue summaries from every configured workspace. The team desk requires a mapped sender and an allowed channel. With an empty list, team desk discovery and diagnostics are disabled. Slash-command intake also requires a mapped sender.
+
 ## Persona And Thread Model
 
 > Future Slack persona exploration (Scope Cat / Pipeline Cat / Review Cat and the

@@ -539,6 +539,11 @@ func parseBranchValidationReport(raw string, now time.Time) *BranchValidationRep
 		}
 		report.Summary = strings.TrimSpace(parsed.Summary)
 		report.Findings = normalizeBranchValidationFindings(parsed.Findings)
+		if (report.Verdict == BranchValidationPass && len(parsed.Findings) > 0) ||
+			(report.Verdict == BranchValidationPassWithRisks && len(report.Findings) == 0) {
+			report.Verdict = BranchValidationFail
+			report.Summary = "validator verdict conflicts with its findings"
+		}
 		if parsed.Commands != nil {
 			report.Commands = parsed.Commands
 		}
@@ -554,6 +559,7 @@ func parseBranchValidationReport(raw string, now time.Time) *BranchValidationRep
 	if !ok {
 		report.Summary = "validator output did not contain a PASS/PASS WITH RISKS/FAIL verdict report"
 	} else {
+		report.Verdict = BranchValidationFail
 		report.Summary = "validator returned a verdict without a parseable JSON report body"
 	}
 	return report

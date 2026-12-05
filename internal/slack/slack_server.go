@@ -104,6 +104,7 @@ func NewSlackHTTPServerFromConfig(cfg pipeline.SlackServerConfig, gh interface {
 			Slack:      slackClient,
 		},
 		TeamDesk: &slackTeamDeskService{
+			Channels: cfg.TeamDeskChannels,
 			Discovery: pipeline.IssueDiscoveryService{
 				GitHub:        gh,
 				Workspaces:    workspaces,
@@ -238,6 +239,11 @@ func (s *SlackHTTPServer) handleCommand(w http.ResponseWriter, r *http.Request) 
 	values, err := url.ParseQuery(string(body))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid command payload"})
+		return
+	}
+	actor, mapped := s.Intake.Identity.Resolve(values.Get("user_id"))
+	if !mapped || actor.GitHubLogin == "" {
+		http.Error(w, "unauthorized Slack user", http.StatusForbidden)
 		return
 	}
 	req, err := intakeRequestFromSlackCommand(values)
@@ -476,7 +482,7 @@ func (s *SlackHTTPServer) verifiedBody(w http.ResponseWriter, r *http.Request) (
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return nil, false
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "read request body"})
 		return nil, false

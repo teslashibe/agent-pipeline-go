@@ -520,7 +520,16 @@ func sanitizeHostVerificationPath(value string) string {
 }
 
 func appendHostVerificationEnv(base []string, scratch, target string, source hostVerificationSource) []string {
-	env := sanitizeHostVerificationEnv(base)
+	// Project-owned commands can invoke repository code. Inherit only
+	// non-secret process settings and give tools a fresh per-command home.
+	env := []string{"HOME=" + scratch, "TMPDIR=" + scratch}
+	for _, item := range base {
+		key, _, _ := strings.Cut(item, "=")
+		switch key {
+		case "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SYSTEMROOT":
+			env = append(env, item)
+		}
+	}
 	env = append(env,
 		HostVerificationScratchEnv+"="+scratch,
 		HostVerificationTargetEnv+"="+target,

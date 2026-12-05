@@ -95,9 +95,6 @@ func (s IssueStackFinalValidationService) reconcileAdversarialFinal(ctx context.
 	// performed per reconcile tick, bounded by the persisted repair budget.
 	if adv.Verdict == BranchValidationFail || adv.Verdict == BranchValidationPassWithRisks {
 		open := openAdversarialFindings(adv, policy)
-		if len(open) == 0 && adv.Verdict == BranchValidationPassWithRisks {
-			return true, nil
-		}
 		if len(open) == 0 {
 			adv.Status = pipeline.IssueStackAdversarialHumanGate
 			stack.BlockingReason = "adversarial final failed without actionable findings"
@@ -304,9 +301,9 @@ func adversarialReportCleared(adv *pipeline.IssueStackAdversarialFinal) bool {
 		return false
 	}
 	if adv.Verdict == BranchValidationPass {
-		return true
+		return len(adv.Findings) == 0
 	}
-	if adv.Verdict != BranchValidationPassWithRisks {
+	if len(adv.Findings) == 0 || adv.Verdict != BranchValidationPassWithRisks {
 		return false
 	}
 	for _, f := range adv.Findings {

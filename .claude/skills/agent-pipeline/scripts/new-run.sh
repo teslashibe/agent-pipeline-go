@@ -23,6 +23,11 @@ WORKER="$BIN_DIR/agent-mcp-worker"
 RUN_NAME="${1:?RUN_NAME required}"; REPO="${2:?REPO required}"
 BASE_BRANCH="${3:?BASE_BRANCH required}"; FEATURE_BRANCH="${4:?FEATURE_BRANCH required}"
 REPO_DIR="${5:?REPO_DIR required}"
+if [[ ! "$RUN_NAME" =~ ^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$ ]]; then
+  echo "Invalid run name" >&2
+  exit 1
+fi
+umask 077
 shift 5
 [ "${1:-}" = "--" ] && shift   # drop the -- separator; rest are submit issue/depends args
 SUBMIT_ARGS=("$@")
@@ -57,12 +62,14 @@ STACKS="$ROOT/stacks"; PIPES="$ROOT/pipelines"; WT="$ROOT/worktrees"
 mkdir -p "$STACKS" "$PIPES" "$WT"
 
 # --- env.sh: the mirrored defaults ---------------------------------------
-cat > "$ROOT/env.sh" <<EOF
-export AGENT_PIPELINE_SOURCE_DIR=$PIPELINE_SOURCE_DIR
-export AGENT_REPO_DIR=$REPO_DIR
-export AGENT_STATE_DIR=$PIPES
-export AGENT_WORKTREE_PARENT=$WT
-export AGENT_WORKER_BIN=$WORKER
+{
+  printf 'export AGENT_PIPELINE_SOURCE_DIR=%q\n' "$PIPELINE_SOURCE_DIR"
+  printf 'export AGENT_REPO_DIR=%q\n' "$REPO_DIR"
+  printf 'export AGENT_STATE_DIR=%q\n' "$PIPES"
+  printf 'export AGENT_WORKTREE_PARENT=%q\n' "$WT"
+  printf 'export AGENT_WORKER_BIN=%q\n' "$WORKER"
+} > "$ROOT/env.sh" || exit 1
+cat >> "$ROOT/env.sh" <<'EOF'
 export AGENT_STACK_PLAN_MODEL=opus
 export AGENT_STACK_CODE_MODEL=opus
 export AGENT_STACK_REVIEW_MODEL=opus
@@ -99,15 +106,13 @@ echo "[new-run] submitting stack $STACK_ID ..."
 [ "${PIPESTATUS[0]}" -ne 0 ] && { echo "[new-run] submit failed" >&2; exit 1; }
 
 # --- run-supervise.sh + launch detached ----------------------------------
-cat > "$ROOT/run-supervise.sh" <<EOF
+cat > "$ROOT/run-supervise.sh" <<'EOF'
 #!/usr/bin/env bash
 set -uo pipefail
-source "$ROOT/env.sh"
-LOG="$ROOT/supervise.log"
-exec >>"\$LOG" 2>&1
-echo "[\$(date +%FT%T%z)] supervise watchdog start — claude/opus/high, 7 review iters, child auto-merge -> $FEATURE_BRANCH"
-"$STACK" supervise --respawn -state-dir "$STACKS" -stack-id "$STACK_ID" -interval 30s
-echo "[\$(date +%FT%T%z)] supervise watchdog exited code=\$?"
+ROOT="$(cd -- "$(dirname -- "$0")" && pwd)" || exit 1
+source "$ROOT/env.sh" || exit 1
+exec >>"$ROOT/supervise.log" 2>&1
+exec "$AGENT_PIPELINE_SOURCE_DIR/bin/agent-stack" supervise --respawn -state-dir "$ROOT/stacks" -stack-id "${ROOT##*/}" -interval 30s
 EOF
 chmod +x "$ROOT/run-supervise.sh"
 nohup bash "$ROOT/run-supervise.sh" >/dev/null 2>&1 &
